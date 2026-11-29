@@ -15,6 +15,7 @@ from sandloom.core.projections import (
     ProjectionRebuildResult,
     QueryProjectionDescriptor,
     monotonic_delete,
+    monotonic_update,
     monotonic_upsert,
 )
 from sandloom.core.projections.operations import (
@@ -54,6 +55,7 @@ __all__ = [
     "ProjectionRebuildResult",
     "QueryProjectionDescriptor",
     "monotonic_delete",
+    "monotonic_update",
     "monotonic_upsert",
     "purge_tombstones",
     "read_token",

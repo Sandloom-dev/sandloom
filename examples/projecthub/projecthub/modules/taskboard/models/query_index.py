@@ -10,7 +10,7 @@ version column so out-of-order / duplicate deliveries never roll a row back.
 
 import uuid
 
-from sqlalchemy import BigInteger, Index, String, Text, Uuid
+from sqlalchemy import BigInteger, Index, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sandloom.sdk import Base, TenantScoped, UpdatedAt
@@ -32,11 +32,16 @@ class ProjectTaskQueryIndex(TenantScoped, Base):
     project_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="unknown"
     )
-    project_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    project_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     updated_at: Mapped[UpdatedAt]
 
     __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "task_id",
+            name="uq_taskboard_ptqi_tenant_task",
+        ),
         # Serves the canonical list query: tenant + statuses, ordered by recency.
         Index(
             "ix_taskboard_ptqi_main",

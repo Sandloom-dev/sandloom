@@ -1,10 +1,9 @@
 """End-to-end taskboard projection test.
 
-Drives task/project events through the real projection consumers (durable claim
-+ version-guarded upsert) and asserts the cross-module read model converges and
-is served by one tenant-scoped query — including duplicate and out-of-order
-deliveries. The projects read contract is faked (``fake_contract``) so the
-test is hermetic.
+Drives task/project events through the declarative ``TASKBOARD_INDEX``
+projection consumers (durable claim + locked snapshot + version-guarded upsert)
+and asserts the cross-module read model converges and is served by one
+tenant-scoped query — including duplicate, out-of-order and racing deliveries.
 """
 
 import asyncio
@@ -15,11 +14,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from projecthub.modules.taskboard.consumers import (
-    PROJECTION_NAME,
-    on_project_updated,
-    on_task_upserted,
-)
+from projecthub.modules.taskboard.projections import TASKBOARD_INDEX
 from projecthub.modules.taskboard.services import TaskboardQueryService
 from projecthub.shared.contracts.projects_dto import ProjectState
 from projecthub.shared.contracts.projects_read_v2 import PROJECTS_READ_V2
@@ -27,7 +22,7 @@ from projecthub.shared.contracts.tasks_read_v1 import TASKS_READ_V1
 
 # ``db_engine`` (sandloom.sdk.testing plugin) builds the schema including the core
 # consumer-inbox table the durable consumers claim into.
-from sandloom.sdk.projections import (  # sandloom: advanced drive the L2 projection consumers
+from sandloom.sdk.projections import (  # sandloom: advanced drive projection consumers
     ProjectionConsumerDescriptor,
     make_consumer_callback,
 )
@@ -40,16 +35,6 @@ from sandloom.sdk.testing import (  # sandloom: advanced bind a unit, skip a rac
     fake_contract,
     skip_unless_db_feature,
 )
-
-
-class _StubProjectsRead:
-    """Stands in for the ``projects.read.v2`` contract."""
-
-    def __init__(self, projects: dict[str, ProjectState]) -> None:
-        self._projects = projects
-
-    async def get(self, project_id: uuid.UUID) -> ProjectState | None:
-        return self._projects.get(str(project_id))
 
 
 def _envelope(event_id: str, channel: str, payload: dict) -> dict:
@@ -73,19 +58,19 @@ def _committing_opener(sessionmaker: async_sessionmaker):  # noqa: ANN202
     return opener
 
 
-def _delivery(name: str, channel: str, handler, opener):  # noqa: ANN001, ANN202
-    """The consumer runtime of one handler: claim, tenant binding, ``db()``."""
-    return make_consumer_callback(
-        ProjectionConsumerDescriptor(
+def _delivery(channel: str, opener, *, name: str | None = None):  # noqa: ANN001, ANN202
+    """The consumer runtime of one declarative handler: claim, tenant, ``db()``."""
+    desc = next(c for c in TASKBOARD_INDEX.consumers() if c.source_channel == channel)
+    if name is not None:
+        desc = ProjectionConsumerDescriptor(
             name=name,
-            source_channel=channel,
-            projection=PROJECTION_NAME,
-            handler=handler,
-            bind_tenant_from="tenant_id",  # as the module registers it
-        ),
-        "default",
-        opener,
-    )
+            source_channel=desc.source_channel,
+            projection=desc.projection,
+            handler=desc.handler,
+            durable=desc.durable,
+            bind_tenant_from=desc.bind_tenant_from,
+        )
+    return make_consumer_callback(desc, "default", opener)
 
 
 @pytest_asyncio.fixture
@@ -93,26 +78,11 @@ async def callbacks(db_engine: AsyncEngine):
     sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
     opener = _committing_opener(sessionmaker)
     project_id = uuid.uuid4()
-    projects = {
-        str(project_id): ProjectState(
-            project_id=project_id,
-            tenant_id=uuid.uuid4(),  # the seeding reads only name/status/version
-            name="Dev Platform",
-            status="active",
-            version=1,
-        )
-    }
-    task_cb = _delivery(
-        "test.taskboard@task", "tasks.task.updated.v1", on_task_upserted, opener
-    )
+    task_cb = _delivery("tasks.task.updated.v1", opener, name="test.taskboard@task")
     project_cb = _delivery(
-        "test.taskboard@project",
-        "projects.project.updated.v1",
-        on_project_updated,
-        opener,
+        "projects.project.updated.v1", opener, name="test.taskboard@project"
     )
-    with fake_contract(PROJECTS_READ_V2, _StubProjectsRead(projects)):
-        yield task_cb, project_cb, sessionmaker, project_id
+    yield task_cb, project_cb, sessionmaker, project_id
 
 
 @pytest.mark.asyncio
@@ -131,9 +101,9 @@ async def test_projection_converges_and_is_served_by_one_query(callbacks) -> Non
             "version": version,
         }
 
-    # 1) Task created (v1) — denormalises current project fields via the contract.
+    # 1) Task created (v1) before project event — creates NULL-version placeholder.
     await task_cb(_envelope("t1", "tasks.task.updated.v1", task_payload(1, "active")))
-    # 2) Project renamed (v5) — fans out across existing task rows.
+    # 2) Project renamed (v5) — updates snapshot and fans out across task rows.
     await project_cb(
         _envelope(
             "p5",
@@ -218,46 +188,39 @@ async def _row(sessionmaker, task_id):  # noqa: ANN001, ANN202
 async def test_project_update_racing_a_task_insert_is_not_lost(
     db_engine: AsyncEngine,
 ) -> None:
-    """The review's race: the task handler reads the project over RPC (v1),
-    the project v2 event commits meanwhile (its fan-out UPDATE matches no row
-    yet), then the task row is inserted with v1 — stuck stale forever."""
+    """Task arrives before project (NULL-version placeholder, no RPC); project
+    v2 commits and fans out over the row, and a late stale v1 is ignored."""
     sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
     tenant_id, project_id, task_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     opener = _committing_opener(sessionmaker)
     project_cb = _delivery(
-        "test.taskboard@project-race",
-        "projects.project.updated.v1",
-        on_project_updated,
-        opener,
+        "projects.project.updated.v1", opener, name="test.taskboard@project-race"
     )
     task_cb = _delivery(
-        "test.taskboard@task-race",
-        "tasks.task.created.v1",
-        on_task_upserted,
-        opener,
+        "tasks.task.created.v1", opener, name="test.taskboard@task-race"
     )
 
-    class _RacingProjectsRead:
-        async def get(self, _pid: uuid.UUID) -> ProjectState:
-            # The project v2 event is applied AND committed while the task
-            # handler is between its RPC read and its insert.
-            await project_cb(
-                _envelope(
-                    "p2",
-                    "projects.project.updated.v1",
-                    _project_payload(project_id, tenant_id, 2),
-                )
-            )
-            return _project_state(project_id, tenant_id, 1)  # stale read
-
-    with fake_contract(PROJECTS_READ_V2, _RacingProjectsRead()):
-        await task_cb(
-            _envelope(
-                "t1",
-                "tasks.task.created.v1",
-                _task_payload(task_id, tenant_id, project_id),
-            )
+    await task_cb(
+        _envelope(
+            "t1",
+            "tasks.task.created.v1",
+            _task_payload(task_id, tenant_id, project_id),
         )
+    )
+    await project_cb(
+        _envelope(
+            "p2",
+            "projects.project.updated.v1",
+            _project_payload(project_id, tenant_id, 2),
+        )
+    )
+    await project_cb(
+        _envelope(
+            "p1",
+            "projects.project.updated.v1",
+            _project_payload(project_id, tenant_id, 1),
+        )
+    )
 
     row = await _row(sessionmaker, task_id)
     assert row is not None
@@ -273,9 +236,6 @@ async def test_project_update_waits_for_an_uncommitted_task_insert(
     then refresh the (now committed) row."""
     sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
     tenant_id, project_id, task_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    projects = _StubProjectsRead(
-        {str(project_id): _project_state(project_id, tenant_id, 1)}
-    )
     inserted = asyncio.Event()
     release = asyncio.Event()
 
@@ -290,46 +250,41 @@ async def test_project_update_waits_for_an_uncommitted_task_insert(
             await session.commit()
 
     task_cb = _delivery(
-        "test.taskboard@task-wait",
-        "tasks.task.created.v1",
-        on_task_upserted,
-        held_opener,
+        "tasks.task.created.v1", held_opener, name="test.taskboard@task-wait"
     )
     project_cb = _delivery(
-        "test.taskboard@project-wait",
         "projects.project.updated.v1",
-        on_project_updated,
         _committing_opener(sessionmaker),
+        name="test.taskboard@project-wait",
     )
     deliveries: list[asyncio.Task[None]] = []
     try:
-        with fake_contract(PROJECTS_READ_V2, projects):
-            deliveries.append(
-                asyncio.create_task(
-                    task_cb(
-                        _envelope(
-                            "t1",
-                            "tasks.task.created.v1",
-                            _task_payload(task_id, tenant_id, project_id),
-                        )
-                    )
-                )
-            )
-            await asyncio.wait_for(inserted.wait(), timeout=5)
-            project_delivery = asyncio.create_task(
-                project_cb(
+        deliveries.append(
+            asyncio.create_task(
+                task_cb(
                     _envelope(
-                        "p2",
-                        "projects.project.updated.v1",
-                        _project_payload(project_id, tenant_id, 2),
+                        "t1",
+                        "tasks.task.created.v1",
+                        _task_payload(task_id, tenant_id, project_id),
                     )
                 )
             )
-            deliveries.append(project_delivery)
-            await asyncio.sleep(0.3)
-            waited = not project_delivery.done()
-            release.set()
-            await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
+        )
+        await asyncio.wait_for(inserted.wait(), timeout=5)
+        project_delivery = asyncio.create_task(
+            project_cb(
+                _envelope(
+                    "p2",
+                    "projects.project.updated.v1",
+                    _project_payload(project_id, tenant_id, 2),
+                )
+            )
+        )
+        deliveries.append(project_delivery)
+        await asyncio.sleep(0.3)
+        waited = not project_delivery.done()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
     finally:
         release.set()
         for delivery in deliveries:
@@ -337,20 +292,17 @@ async def test_project_update_waits_for_an_uncommitted_task_insert(
     assert waited, "project handler did not serialise behind the task tx"
 
     row = await _row(sessionmaker, task_id)
+    assert row is not None
     assert (row.project_name, row.project_version) == ("Platform v2", 2)
 
 
 @pytest.mark.asyncio
-async def test_rebuild_refreshes_stale_project_fields(
-    db_uow, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_rebuild_refreshes_stale_project_fields(db_uow) -> None:
     """A row already stuck with stale project data is repaired by a rebuild
-    (project fields used to be insert-only, so rebuild never touched them)."""
+    (projects are rebuilt before tasks and re-fanned over existing rows)."""
     from sqlalchemy import insert
 
-    from projecthub.modules.taskboard import rebuilder as rebuilder_mod
     from projecthub.modules.taskboard.models import ProjectTaskQueryIndex
-    from projecthub.modules.taskboard.rebuilder import TaskboardRebuilder
 
     tenant_id, project_id, task_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     with unscoped():  # seed a stale row
@@ -369,10 +321,8 @@ async def test_rebuild_refreshes_stale_project_fields(
         )
 
     @asynccontextmanager
-    async def _open_uow(_database: str | None = None):
+    async def _open_uow():
         yield db_uow  # the test's unit: ``db()`` is already bound to it
-
-    monkeypatch.setattr(rebuilder_mod, "open_uow", _open_uow)
 
     class _Read:
         async def list_for_tenant(self, _tenant: uuid.UUID) -> list[ProjectState]:
@@ -382,14 +332,18 @@ async def test_rebuild_refreshes_stale_project_fields(
         async def list_for_tenant(self, _tenant: uuid.UUID) -> list[dict]:
             return [_task_payload(task_id, tenant_id, project_id, version=1)]
 
+    rebuilder = TASKBOARD_INDEX.rebuilder()
+    assert rebuilder is not None
+    rebuilder._open = _open_uow  # type: ignore[method-assign]
     with (
         fake_contract(PROJECTS_READ_V2, _Read()),
         fake_contract(TASKS_READ_V1, _Tasks()),
     ):
-        result = await TaskboardRebuilder().rebuild_tenant(tenant_id)
+        result = await rebuilder.rebuild_tenant(tenant_id)
     assert result.rows == 1
     with unscoped():  # test inspection across tenants
         row = await db_uow.get(ProjectTaskQueryIndex, task_id)
+    assert row is not None
     assert (row.project_name, row.project_status, row.project_version) == (
         "Platform v3",
         "archived",

@@ -1257,10 +1257,12 @@ Slug: `projection-contract` · kind: boot · status: active
 **What happened and why it matters**
 
 Projections converge only under one model: per-aggregate
-versions, one owning source group per column, full-state events, and delta
-events only where the durable inbox makes them exactly once.
+versions, one owning source per column, full-state events, delta
+events only where the durable inbox makes them exactly once, and
+denormalised fields serialised through a local locked snapshot with
+nullable versions and tenant-first keys (C-PROJ-06).
 
-**Fix:** give the target the conditional_write feature, start the key with tenant_id, let one source group own each column, and use delta mappers only for an in-database projection under the durable inbox
+**Fix:** give the target the conditional_write feature, start every key and snapshot_key with tenant_id, let one source own each column, use full_state mappers with nullable versions on Denormalized sources, and use delta mappers only for an in-database projection under the durable inbox
 
 ### SANDLOOM-B013
 

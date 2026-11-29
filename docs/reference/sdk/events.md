@@ -25,6 +25,7 @@ Public API 1.0 (spec §2.2, Appendix C).
 
 | Name | Kind | Summary |
 | --- | --- | --- |
+| [`decode`](#decode) | function | Decode a delivered `EventEnvelope` into `view` (a producer or a view): unknown payload keys are ignored at every depth and aliased fields... |
 | [`EventEnvelope`](#eventenvelope) | callable | A Mapping is a generic container for associating key/value pairs. |
 | [`EventMeta`](#eventmeta_1) | class | Delivery metadata of an event; mirrors the envelope, never part of the payload (`event.meta` on a delivered event). |
 | [`PoisonEventError`](#poisoneventerror) | exception | Raised by a consumer handler for an event that can NEVER be applied: the delivery is dead-lettered at once (CRITICAL log) instead of bein... |
@@ -126,6 +127,16 @@ id with `durable=True`. `tenant="derive"` binds the tenant from a
 `tenant=None` binds none. `name` defaults to the function name.
 
 ## Advanced names
+
+### `decode`
+
+```python
+def decode(view: type[E], envelope: EventEnvelope) -> E
+```
+
+Decode a delivered `EventEnvelope` into `view` (a producer or a
+view): unknown payload keys are ignored at every depth and aliased fields
+are read by their wire name.
 
 ### `EventEnvelope`
 
