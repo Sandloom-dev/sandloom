@@ -43,9 +43,27 @@ def upgrade() -> None:
         "taskboard_project_task_query_index",
         ["tenant_id", "task_id"],
     )
+    op.drop_index(
+        op.f("ix_taskboard_project_snapshot_tenant_id"),
+        table_name="taskboard_project_snapshot",
+    )
+    op.drop_index(
+        op.f("ix_taskboard_project_task_query_index_tenant_id"),
+        table_name="taskboard_project_task_query_index",
+    )
 
 
 def downgrade() -> None:
+    op.create_index(
+        op.f("ix_taskboard_project_task_query_index_tenant_id"),
+        "taskboard_project_task_query_index",
+        ["tenant_id"],
+    )
+    op.create_index(
+        op.f("ix_taskboard_project_snapshot_tenant_id"),
+        "taskboard_project_snapshot",
+        ["tenant_id"],
+    )
     op.drop_constraint(
         "uq_taskboard_ptqi_tenant_task",
         "taskboard_project_task_query_index",

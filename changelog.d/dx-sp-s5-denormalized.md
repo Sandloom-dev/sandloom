@@ -7,11 +7,4 @@
 ### Changed
 
 - Rewrote `examples/projecthub` taskboard on declarative `Projection(denormalize=...)` and S4 generated event views.
-
-### Upgrade note
-
-Apps that copied the earlier hand-written `taskboard` locked-snapshot pattern (`consumers.py` + `rebuilder.py` with `ProjectSnapshot`) can migrate to `Projection(..., denormalize=[Denormalized(...)], consumer_names={...})`:
-
-1. Add a migration making the snapshot's version column and the projection's denormalised version column nullable, and ensuring unique constraints exist on `("tenant_id", <aggregate_id>)` for both tables.
-2. Move the declaration to `<module>/projections.py` using `Denormalized(...)` and pass `consumer_names=` with your existing durable consumer names so the consumer inbox keeps its identity.
-3. Remove the hand-written `consumers.py`, `rebuilder.py`, and `_setup` projection registration; `define_module` discovers the projection automatically.
+- Upgrade note for apps that copied the earlier hand-written `taskboard` locked-snapshot pattern: add a migration making both denormalised version columns nullable with tenant-first unique constraints on `("tenant_id", <aggregate_id>)`, move the declaration to `<module>/projections.py` using `Denormalized(...)` and `consumer_names=` to keep existing durable inbox names, and remove hand-written `consumers.py`, `rebuilder.py`, and `_setup` registration.
