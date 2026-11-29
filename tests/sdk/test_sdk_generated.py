@@ -928,6 +928,7 @@ def test_plan_generates_the_l1_module_files(tmp_path: Path) -> None:
     targets = {f.path.relative_to(f.path.parents[1]).as_posix(): f for f in files}
     assert set(targets) == {
         "events/sdkfix_stats.counter.bumped.v1.json",
+        "events/sdkfix_stats_counter_bumped_v1.py",
         "sdkfix_stats/module.snapshot.json",
         "sdkfix_stats/routes.snapshot.json",
         "contracts/sdkfix_stats_quota_v1.py",

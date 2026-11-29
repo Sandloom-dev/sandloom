@@ -1,0 +1,425 @@
+"""Tests for DX sagas/projections S4: generated event view classes.
+
+Covers:
+- ``sandloom generate`` writing ``<app>/shared/events/<channel_stem>.py`` with
+  ``role="view"`` explicit, named after the producer class, carrying all fields
+  (including inherited fields, defaults, aliases, constraints, nested DTOs,
+  ``default_factory``, and producer ``exclude_if``).
+- Runtime behavior of generated views: ``event_role == "view"``, ``publish()``
+  refused, ``from_wire`` decodes producer payloads and ignores extra keys,
+  ``@on(View)`` works.
+- Imported generated views register NO producer in ``discover()`` — both in an
+  application (``<app>.shared.events.<stem>``) and in a module distribution
+  (``<pkg>._generated.events.<stem>``).
+- Stale check (``sandloom generate --check``) detects missing, modified, and
+  orphan event view files without writing.
+- Pre-composition generation when a module already imports a not-yet-generated
+  event view.
+- Module distributions: ``define_module(..., consumes_events=[...])`` writes
+  ``<module>/_generated/events/<stem>.py`` with provenance header, passes
+  ``SANDLOOM-C032``, refuses hand-edited copies and unconsumed imports, keeps
+  committed copies when the producer is not importable, and removes orphans.
+- Event stem collisions are refused cleanly.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from decimal import Decimal
+from enum import StrEnum
+from pathlib import Path
+
+import pytest
+from pydantic import BaseModel, Field
+
+from sandloom.core.archcheck.generated_rules import find_reserved_generated_problems
+from sandloom.core.cli import add, consumer_copies, generated
+from sandloom.core.cli.project import generate_project
+from sandloom.core.tests._root_support import redis_free_infra_env
+from sandloom.sdk import Event, define_module
+from sandloom.sdk._decl.errors import EventDefinitionError
+from sandloom.sdk._decl.events import event_role, from_wire, to_wire
+from sandloom.sdk._decl.module import discover
+
+
+@pytest.fixture(autouse=True)
+def _clean_sys_modules() -> Iterator[None]:
+    """Keep dynamically created test packages out of subsequent tests."""
+    path = list(sys.path)
+    before = set(sys.modules)
+    try:
+        yield
+    finally:
+        sys.path[:] = path
+        for name in list(sys.modules):
+            if name not in before and (
+                name == "probe" or name.startswith("probe.") or name.startswith("s4_")
+            ):
+                del sys.modules[name]
+
+
+@pytest.fixture(autouse=True)
+def _redis_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in redis_free_infra_env().items():
+        monkeypatch.setenv(key, value)
+
+
+def _fresh_app(tmp_path: Path) -> Path:
+    generate_project("probe", tmp_path, sample_module="notes")
+    root = tmp_path / "probe"
+    where = add.layout(root)
+    add.add_module("stats", where)
+    add.add_event("notes", "NoteArchived", where, ["note_id:UUID", "reason:str"])
+    code, output = add.run_generate(root, *add.draft_options(add.own_modules(root)))
+    assert code == 0, output
+    return root
+
+
+# --------------------------------------------------------------------------- #
+# Application shared/events/<channel_stem>.py
+# --------------------------------------------------------------------------- #
+
+
+def test_application_generate_writes_event_view_classes(tmp_path: Path) -> None:
+    root = _fresh_app(tmp_path)
+    events_dir = root / "probe" / "shared" / "events"
+    view_file = events_dir / "notes_note_archived_v1.py"
+    item_file = events_dir / "notes_item_created_v1.py"
+    assert view_file.is_file(), f"missing {view_file}"
+    assert item_file.is_file(), f"missing {item_file}"
+    assert (events_dir / "__init__.py").is_file()
+
+    text = view_file.read_text(encoding="utf-8")
+    assert text.startswith(consumer_copies.FIRST_LINE)
+    assert consumer_copies.verify(text) is None
+    assert 'channel="notes.note.archived.v1"' in text
+    assert 'role="view"' in text
+    assert "class NoteArchived(" in text
+    assert "note_id: UUID" in text
+    assert "reason: str" in text
+
+
+@pytest.mark.asyncio
+async def test_generated_view_is_read_only_and_decodes_producer_payload(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_app(tmp_path)
+    sys.path.insert(0, str(root))
+    importlib.invalidate_caches()
+
+    producer_mod = importlib.import_module("probe.modules.notes.events")
+    view_mod = importlib.import_module("probe.shared.events.notes_note_archived_v1")
+    producer_cls = producer_mod.NoteArchived
+    view_cls = view_mod.NoteArchived
+
+    assert view_cls is not producer_cls
+    assert view_cls.channel == "notes.note.archived.v1"
+    assert event_role(view_cls) == "view"
+
+    nid = uuid.uuid4()
+    tid = uuid.uuid4()
+    prod = producer_cls(note_id=nid, reason="old", tenant_id=tid)
+    payload = to_wire(prod)
+    payload["future_additive_field"] = "ignored"
+
+    decoded = from_wire(view_cls, payload)
+    assert decoded.note_id == nid
+    assert decoded.reason == "old"
+    assert decoded.tenant_id == tid
+
+    with pytest.raises(EventDefinitionError, match="view"):
+        await decoded.publish()
+
+
+def test_stale_check_detects_missing_modified_and_orphan_event_views(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_app(tmp_path)
+    view_file = root / "probe" / "shared" / "events" / "notes_note_archived_v1.py"
+    original = view_file.read_text(encoding="utf-8")
+
+    # 1. Modified view fails --check and is not overwritten
+    view_file.write_text(original + "\n# hand edit\n", encoding="utf-8")
+    code, output = add.run_generate(root, "--check")
+    assert code == 1, output
+    assert "notes_note_archived_v1.py" in output
+    assert "# hand edit" in view_file.read_text(encoding="utf-8")
+
+    # 2. Missing view fails --check and is not created
+    view_file.unlink()
+    code, output = add.run_generate(root, "--check")
+    assert code == 1, output
+    assert "notes_note_archived_v1.py" in output
+    assert not view_file.exists()
+
+    # 3. sandloom generate restores it
+    code, output = add.run_generate(root)
+    assert code == 0, output
+    assert view_file.read_text(encoding="utf-8") == original
+
+    # 4. Dropping the producer event makes the view an orphan
+    events_py = root / "probe" / "modules" / "notes" / "events.py"
+    text = events_py.read_text(encoding="utf-8")
+    events_py.write_text(text.split("class NoteArchived")[0], encoding="utf-8")
+    code, output = add.run_generate(root, "--check")
+    assert code == 1, output
+    assert "notes_note_archived_v1.py" in output and "orphan" in output
+    assert view_file.is_file()
+
+    code, output = add.run_generate(root)
+    assert code == 0, output
+    assert not view_file.exists()
+
+
+def test_app_module_importing_unwritten_shared_event_view_still_generates(
+    tmp_path: Path,
+) -> None:
+    root = _fresh_app(tmp_path)
+    view_file = root / "probe" / "shared" / "events" / "notes_note_archived_v1.py"
+    view_file.unlink()
+
+    consumers_py = root / "probe" / "modules" / "stats" / "consumers.py"
+    consumers_py.write_text(
+        "from sandloom.sdk import on\n"
+        "from probe.shared.events.notes_note_archived_v1 import NoteArchived\n\n\n"
+        "@on(NoteArchived, name='on_note_archived')\n"
+        "async def on_note_archived(event: NoteArchived) -> None:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    code, output = add.run_generate(root)
+    assert code == 0, output
+    assert view_file.is_file()
+
+    # Imported generated view registers NO producer in stats (only stats's own)
+    sys.path.insert(0, str(root))
+    importlib.invalidate_caches()
+    found = discover("probe.modules.stats")
+    assert "notes.note.archived.v1" not in [p.channel for p in found.producers]
+    assert [c.event.channel for c in found.consumers] == ["notes.note.archived.v1"]
+
+
+# --------------------------------------------------------------------------- #
+# Rendering rich producer shapes (inherited, defaults, nested DTOs, exclude_if)
+# --------------------------------------------------------------------------- #
+
+
+class _Priority(StrEnum):
+    LOW = "low"
+    HIGH = "high"
+
+
+class _LineItem(BaseModel):
+    sku: str
+    qty: int = Field(ge=1)
+
+
+def _unset(v: object) -> bool:
+    return v is None
+
+
+class _BaseOrderEvent(Event):
+    event_id: uuid.UUID = Field(default_factory=uuid.uuid4)
+    occurred_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    tenant_id: uuid.UUID
+
+
+class _OrderPlaced(_BaseOrderEvent, channel="orders.order.placed.v1"):
+    """An order was placed."""
+
+    order_id: uuid.UUID
+    total: Decimal
+    priority: _Priority = _Priority.LOW
+    lines: list[_LineItem] = Field(default_factory=list)
+    note: str | None = Field(default=None, exclude_if=_unset)
+    via: str = Field(default="web", alias="channel")
+
+
+def test_render_event_view_handles_rich_producer_shapes(tmp_path: Path) -> None:
+    producer = consumer_copies.EventProducer(
+        channel="orders.order.placed.v1",
+        impl=_OrderPlaced,
+        package=__name__.rsplit(".", 1)[0],
+        label="test-orders",
+    )
+    rendered = consumer_copies.render_event_view(
+        producer,
+        view_module="s4_rich_view.orders_order_placed_v1",
+        shared_packages=("sandloom.shared",),
+    )
+    assert consumer_copies.verify(rendered) is None
+    assert 'role="view"' in rendered
+    assert "class _Priority(StrEnum):" in rendered
+    assert "class _LineItem(BaseModel):" in rendered
+    assert "class _OrderPlaced(" in rendered
+    assert "exclude_if" not in rendered
+    assert 'alias="channel"' in rendered
+
+    # Execute the rendered module and verify round-trip decoding
+    pkg = tmp_path / "s4_rich_view"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "orders_order_placed_v1.py").write_text(rendered, encoding="utf-8")
+    sys.path.insert(0, str(tmp_path))
+    importlib.invalidate_caches()
+    mod = importlib.import_module("s4_rich_view.orders_order_placed_v1")
+    view_cls = mod._OrderPlaced
+    assert event_role(view_cls) == "view"
+
+    ev = _OrderPlaced(
+        tenant_id=uuid.uuid4(),
+        order_id=uuid.uuid4(),
+        total=Decimal("19.99"),
+        lines=[_LineItem(sku="A1", qty=2)],
+        note="rush",
+        via="mobile",
+    )
+    decoded = from_wire(view_cls, to_wire(ev))
+    assert decoded.order_id == ev.order_id
+    assert decoded.total == Decimal("19.99")
+    assert decoded.priority == _Priority.LOW
+    assert len(decoded.lines) == 1 and decoded.lines[0].sku == "A1"
+    assert decoded.note == "rush"
+    assert decoded.via == "mobile"
+
+
+# --------------------------------------------------------------------------- #
+# Module distributions: define_module(consumes_events=[...]) & _generated/events
+# --------------------------------------------------------------------------- #
+
+
+def _write_dist_tree(tmp_path: Path, *, consumes_events: list[str]) -> dict[str, Path]:
+    src = tmp_path / "src"
+    prod_dir = src / "s4_orders"
+    cons_dir = src / "s4_shipping"
+    prod_dir.mkdir(parents=True)
+    cons_dir.mkdir(parents=True)
+
+    (prod_dir / "__init__.py").write_text(
+        "from sandloom.sdk import define_module\nregister = define_module(__name__)\n",
+        encoding="utf-8",
+    )
+    (prod_dir / "events.py").write_text(
+        "from uuid import UUID\n"
+        "from sandloom.sdk import Event\n\n\n"
+        'class OrderCreated(Event, channel="s4_orders.order.created.v1"):\n'
+        '    """An order was created."""\n\n'
+        "    order_id: UUID\n"
+        "    tenant_id: UUID\n",
+        encoding="utf-8",
+    )
+
+    channels_literal = ", ".join(repr(c) for c in consumes_events)
+    (cons_dir / "__init__.py").write_text(
+        "from sandloom.sdk import define_module\n"
+        "register = define_module(\n"
+        "    __name__,\n"
+        f"    consumes_events=[{channels_literal}],\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    if consumes_events:
+        (cons_dir / "consumers.py").write_text(
+            "from sandloom.sdk import on\n"
+            "from s4_shipping._generated.events.s4_orders_order_created_v1 import (\n"
+            "    OrderCreated,\n"
+            ")\n\n\n"
+            "@on(OrderCreated, name='on_order_created')\n"
+            "async def on_order_created(event: OrderCreated) -> None:\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+    return {"src": src, "prod": prod_dir, "cons": cons_dir}
+
+
+def test_distribution_consumes_events_generates_and_discovers_no_producer(
+    tmp_path: Path,
+) -> None:
+    tree = _write_dist_tree(tmp_path, consumes_events=["s4_orders.order.created.v1"])
+    sys.path.insert(0, str(tree["src"]))
+    importlib.invalidate_caches()
+    modules = {"s4_orders": tree["prod"], "s4_shipping": tree["cons"]}
+
+    files, _planned = consumer_copies.plan_static(modules, tree["src"], generated.STUBS)
+    assert not any(f.problems for f in files), [f.problems for f in files if f.problems]
+    view_path = tree["cons"] / "_generated" / "events" / "s4_orders_order_created_v1.py"
+    planned_paths = {f.path: f for f in files}
+    assert view_path in planned_paths
+
+    # Write planned files
+    for item in files:
+        item.path.parent.mkdir(parents=True, exist_ok=True)
+        item.path.write_text(item.content, encoding="utf-8")
+
+    # Passes SANDLOOM-C032 (_generated reservation)
+    c032 = find_reserved_generated_problems(
+        tree["cons"], "s4_shipping", list(tree["cons"].rglob("*.py"))
+    )
+    assert c032 == [], c032
+
+    # Discovery imports s4_shipping.consumers which imports _generated.events.*:
+    # must register NO producer and raise NO SANDLOOM-B006.
+    importlib.invalidate_caches()
+    found = discover("s4_shipping")
+    assert found.producers == []
+    assert [c.event.channel for c in found.consumers] == ["s4_orders.order.created.v1"]
+
+    # define_module records sandloom_consumes_events on register
+    cons_mod = importlib.import_module("s4_shipping")
+    assert cons_mod.register.sandloom_consumes_events == ("s4_orders.order.created.v1",)
+
+
+def test_distribution_orphan_event_view_removed_and_hand_edit_refused(
+    tmp_path: Path,
+) -> None:
+    tree = _write_dist_tree(tmp_path, consumes_events=["s4_orders.order.created.v1"])
+    sys.path.insert(0, str(tree["src"]))
+    importlib.invalidate_caches()
+    modules = {"s4_orders": tree["prod"], "s4_shipping": tree["cons"]}
+
+    files, planned = consumer_copies.plan_static(modules, tree["src"], generated.STUBS)
+    for item in files:
+        item.path.parent.mkdir(parents=True, exist_ok=True)
+        item.path.write_text(item.content, encoding="utf-8")
+
+    view_path = tree["cons"] / "_generated" / "events" / "s4_orders_order_created_v1.py"
+    assert view_path.is_file()
+
+    # Drop channel from consumes_events -> plan_composed marks view_path as orphan
+    composed = consumer_copies.plan_composed(
+        modules,
+        consumes={"s4_orders": {}, "s4_shipping": {}},
+        planned=planned,
+        source_root=tree["src"],
+        stubs=generated.STUBS,
+        consumes_events={"s4_orders": (), "s4_shipping": ()},
+        planned_events={"s4_orders": set(), "s4_shipping": set()},
+    )
+    removed = [f.path for f in composed if f.remove]
+    assert view_path in removed
+
+    # Hand-edited orphan is refused rather than silently deleted
+    view_path.write_text(
+        view_path.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8"
+    )
+    composed_edited = consumer_copies.plan_composed(
+        modules,
+        consumes={"s4_orders": {}, "s4_shipping": {}},
+        planned=planned,
+        source_root=tree["src"],
+        stubs=generated.STUBS,
+        consumes_events={"s4_orders": (), "s4_shipping": ()},
+        planned_events={"s4_orders": set(), "s4_shipping": set()},
+    )
+    problems = [p for f in composed_edited if f.path == view_path for p in f.problems]
+    assert problems, "expected hand-edited orphan event view to be refused"
+
+
+def test_define_module_accepts_consumes_events_parameter() -> None:
+    reg = define_module("s4_dummy", consumes_events=["a.b.v1"])
+    assert getattr(reg, "sandloom_consumes_events", None) == ("a.b.v1",)

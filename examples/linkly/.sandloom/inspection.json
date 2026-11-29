@@ -29,3 +29,4 @@
 ["@list","unresolved"]
 ["@map","wire_documents"]
 ["wire_documents","linkly/shared/events/links.created.v1.json",{"kind":"generated_wire","sha256":"de13666126b386a7bfb96a85e76b25df10abbc8f8ce087406bb0f9dc0009bcad"}]
+["wire_documents","linkly/shared/events/links_created_v1.py",{"kind":"generated_wire","sha256":"2424e6314f22e22716b5830da54516398b80a407b5c59c5a4ce9854be8660dcc"}]

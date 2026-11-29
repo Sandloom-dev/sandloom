@@ -113,11 +113,10 @@ def _walk(module: ModuleType) -> Iterator[ModuleType]:
         pkgutil.walk_packages(path, prefix=module.__name__ + "."), key=lambda i: i.name
     )
     for info in infos:
-        if ".tests" in info.name[len(module.__name__) :] or info.name.endswith(
-            ".tests"
-        ):
+        rest = info.name[len(module.__name__) :]
+        if ".tests" in rest or info.name.endswith(".tests"):
             continue
-        if ".migrations" in info.name[len(module.__name__) :]:
+        if ".migrations" in rest or "._generated" in rest:
             continue
         yield importlib.import_module(info.name)
 
@@ -140,13 +139,14 @@ def _submodule_kind(module: str, package: str) -> str | None:
 
 
 def _owned_modules(package: str) -> list[ModuleType]:
-    """Every imported module of ``package`` (tests and migrations excluded)."""
+    """Every imported module of ``package`` (tests, migrations and generated
+    copies excluded)."""
     out = []
     for name in sorted(sys.modules):
         if not within(name, package):
             continue
         rest = name[len(package) :]
-        if ".tests" in rest or ".migrations" in rest:
+        if ".tests" in rest or ".migrations" in rest or "._generated" in rest:
             continue
         module = sys.modules.get(name)
         if module is not None:
@@ -552,6 +552,7 @@ def define_module(
     console_auth: Mapping[str, str] | None = None,
     settings: type[BaseModel] | None = None,
     generates: Mapping[str, Callable[[Any], str]] | None = None,
+    consumes_events: Sequence[str] = (),
 ) -> Callable[[ModuleAPI], Any]:
     """Build a module's ``register(core)`` from its declarations (spec §5.7).
 
@@ -615,9 +616,16 @@ def define_module(
     OpenAPI, routes, each loaded module's ``admin.py`` resources). ``sandloom
     test`` fails when a file is stale (SANDLOOM-T016). The admin console
     declares its manifest this way.
+
+    ``consumes_events`` declares the event channels a module distribution
+    consumes through generated views in ``<module>/_generated/events/``
+    (ADR-0013): ``sandloom generate`` writes one ``role="view"`` class per
+    declared channel before composition. Applications already receive every
+    composed producer's view in ``<app>.shared/events/``.
     """
     pkg = package or caller_module(1)
     generated_files = dict(generates or {})
+    consumed_event_channels = tuple(consumes_events)
     if pkg == "__main__":
         raise TypeError(
             "define_module() could not infer the module package; call it as "
@@ -677,6 +685,7 @@ def define_module(
     register.__doc__ = f"Register the {short} module (declared via define_module)."
     # Read by the tooling (``sandloom test``'s generated files): an L1 module.
     register.__dict__["sandloom_l1"] = True
+    register.__dict__["sandloom_consumes_events"] = consumed_event_channels
     return register
 
 

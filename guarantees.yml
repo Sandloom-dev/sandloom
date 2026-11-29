@@ -4492,9 +4492,11 @@ guarantees:
   gap_size: S
 - id: G-CONTRACT-25
   statement: 'Generated consumer artifacts live in the distribution that consumes them: a module keeps the stubs,
-    DTO copies and expectation files of the contracts it consumes in its own _generated/contracts/ package,
-    an application in <app>.shared/contracts/; the producer''s module.snapshot.json, shipped in its wheel,
-    is the published event schema. The kernel ships none: sandloom/shared holds no generated contract stub,
+    DTO copies and expectation files of the contracts it consumes in its own _generated/contracts/ package
+    and generated role="view" event classes for consumes_events in _generated/events/,
+    an application in <app>.shared/contracts/ and <app>.shared/events/; the producer''s module.snapshot.json, shipped in its wheel,
+    is the published event schema. Imported generated event views never register a producer.
+    The kernel ships none: sandloom/shared holds no generated contract stub,
     DTO copy, event schema or module helper (membership.py is gone) and is never a generation target.
     _generated/ is reserved: sandloom check refuses a hand-written or edited file in it and an import of
     another module''s _generated package (SANDLOOM-C032), while the generator''s own files pass.'
@@ -4508,6 +4510,8 @@ guarantees:
   - tests/architecture/test_generated_reservation.py::test_a_hand_written_or_edited_file_is_refused
   - tests/architecture/test_generated_reservation.py::test_an_import_of_another_modules_generated_package_is_refused
   - tests/architecture/test_generated_reservation.py::test_sandloom_check_runs_the_rule
+  - src/sandloom/core/tests/test_dx_sp_s4.py::test_application_generate_writes_event_view_classes
+  - src/sandloom/core/tests/test_dx_sp_s4.py::test_distribution_consumes_events_generates_and_discovers_no_producer
 - id: G-COMPAT-01
   statement: 'Each bundled module commits contracts.snapshot.json equal to the rendered describe documents
     of its registered contracts; a stale or missing snapshot fails the suite. For L1 modules, sandloom

@@ -1471,17 +1471,24 @@ def test_generate_removes_the_schema_of_an_event_no_module_declares_any_more(
     schemas = root / "probe" / "shared" / "events"
     gone = schemas / "notes.note.archived.v1.json"
     kept = schemas / "notes.item.created.v1.json"
+    gone_view = schemas / "notes_note_archived_v1.py"
+    kept_view = schemas / "notes_item_created_v1.py"
     assert gone.is_file() and kept.is_file()
+    assert gone_view.is_file() and kept_view.is_file()
     _drop_note_archived(root)
     code, output = add.run_generate(root, "--check")
     assert code == 1, output
     assert "notes.note.archived.v1.json" in output and "orphan" in output, output
+    assert "notes_note_archived_v1.py" in output, output
     assert "notes.item.created.v1.json" not in output, output
-    assert gone.is_file()  # --check never writes
+    assert "notes_item_created_v1.py" not in output, output
+    assert gone.is_file() and gone_view.is_file()  # --check never writes
     code, output = add.run_generate(root)
     assert code == 0, output
     assert "removed" in output and "notes.note.archived.v1.json" in output, output
+    assert "notes_note_archived_v1.py" in output, output
     assert not gone.exists() and kept.is_file()
+    assert not gone_view.exists() and kept_view.is_file()
     code, output = add.run_generate(root, "--check")
     assert code == 0, output
 
