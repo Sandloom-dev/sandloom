@@ -45,6 +45,9 @@ from sqlalchemy import (
     event,
     inspect,
 )
+from sqlalchemy import (
+    text as sa_text,
+)
 from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import (
@@ -81,6 +84,7 @@ from sqlalchemy.sql.selectable import (
     Join,
     SelectBase,
     TableClause,
+    TextualSelect,
     Values,
 )
 from sqlalchemy.sql.type_api import TypeEngine
@@ -157,6 +161,42 @@ def scoped(stmt: Any, model: Any) -> Any:
     when no tenant is bound.
     """
     return stmt.where(tenant_filter(model))
+
+
+def scoped_text(
+    sql: str,
+    *,
+    param: str = "tenant_id",
+    **params: Any,
+) -> TextClause:
+    """Build a raw SQL ``TextClause`` with the bound tenant already bound.
+
+    Use this for reporting SQL (CTEs, window functions) over ``TenantScoped``
+    tables instead of wrapping ``text()`` in ``unscoped()``.
+
+    Fails closed:
+    - raises :class:`MissingTenantError` if no tenant is bound;
+    - raises :class:`UnsafeTenantOperationError` if ``sql`` does not reference
+      ``:<param>`` or if ``params`` attempts to pass ``param``;
+    - at execution, the tenant guard refuses execution parameters that override
+      ``param`` and refuses reusing the statement under a different (or unbound)
+      tenant.
+    """
+    tid = _plain_uuid(current_tenant_id())
+    if param in params:
+        raise UnsafeTenantOperationError(
+            f"scoped_text() binds {param!r} from the current tenant context; "
+            "do not pass it as a keyword argument"
+        )
+    clause = sa_text(sql)
+    if param not in clause._bindparams:
+        raise UnsafeTenantOperationError(
+            f"scoped_text() requires the SQL text to reference :{param} so "
+            "the bound tenant parameter is used in the query"
+        )
+    bound = clause.bindparams(bindparam(param, value=tid, type_=Uuid()), **params)
+    _SCOPED_TEXT[bound] = param
+    return bound
 
 
 def _is_tenant_class(cls: Any) -> bool:
@@ -948,6 +988,9 @@ _APPROVED: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
 #: check / RLS).
 _CRITERION = 1
 _TRUSTED = 2
+_SCOPED_TEXT_APPROVAL = 3
+#: ``scoped_text()`` clauses mapped to their bound tenant parameter name.
+_SCOPED_TEXT: weakref.WeakKeyDictionary[TextClause, str] = weakref.WeakKeyDictionary()
 #: ``InstanceState.info`` key: the ``tenant_id`` the row carried when the
 #: instance was READ from the database, or when a flush that inserted it
 #: succeeded. A forged, merged-without-load or unpickled instance carries none;
@@ -1736,11 +1779,7 @@ def check_tenant_reach(
         return
     if bypass_active():
         return
-    approval = _approval_of(context.invoked_statement)
-    if approval == _CRITERION:
-        _check_criterion(context)
-        return
-    if approval == _TRUSTED:
+    if _approval_admitted(context):
         return
     if _tenant_upsert_admitted(context, compiled, reach, upsert_builder):
         return
@@ -1779,6 +1818,62 @@ def _check_unrecorded(compiled: Compiled, reach: frozenset[str]) -> None:
         "guard's compiler read. Use ORM statements over the entity, or explicit "
         "unscoped() for trusted system access (schema DDL included)"
     )
+
+
+def _approval_admitted(context: Any) -> bool:
+    """Handle ORM-approved statements and ``scoped_text()`` clauses at the cursor."""
+    approval = _approval_of(context.invoked_statement)
+    if approval == _CRITERION:
+        _check_criterion(context)
+        return True
+    if (
+        approval == _SCOPED_TEXT_APPROVAL
+        or _scoped_text_param(context.invoked_statement) is not None
+    ):
+        _check_scoped_text(context)
+        return True
+    return approval == _TRUSTED
+
+
+def _scoped_text_param(statement: Any) -> str | None:
+    """The bound tenant parameter name of a :func:`scoped_text` statement
+    (directly, or wrapped in ``.columns(...)``), else ``None``."""
+    try:
+        param = _SCOPED_TEXT.get(statement)
+    except TypeError:
+        return None
+    if param is not None:
+        return param
+    if isinstance(statement, TextualSelect) and isinstance(
+        statement.element, TextClause
+    ):
+        try:
+            return _SCOPED_TEXT.get(statement.element)
+        except TypeError:
+            return None
+    return None
+
+
+def _check_scoped_text(context: Any) -> None:
+    """A :func:`scoped_text` approval holds only while a tenant is bound and
+    every parameter set carries that exact bound tenant in the statement's
+    bound tenant parameter."""
+    param = _scoped_text_param(context.invoked_statement)
+    tid = _bound_tenant()
+    if tid is None:
+        raise _missing_tenant("a scoped_text() statement", "")
+    params = _params_of(context)
+    if (
+        param is None
+        or not params
+        or not all(_is_bound_tenant(row.get(param), tid) for row in params)
+    ):
+        raise UnsafeTenantOperationError(
+            f"the tenant parameter {param!r} of scoped_text() is missing or "
+            "carries a value other than the bound tenant (execution parameters "
+            "cannot override it, and a statement built under another tenant "
+            "cannot be reused)"
+        )
 
 
 def _check_criterion(context: Any) -> None:
@@ -2478,6 +2573,14 @@ def _build_tenant_criteria() -> Any:
 _tenant_criteria: Any = None
 
 
+def _params_override_key(parameters: Any, key: str) -> bool:
+    """The caller's execution parameters supply ``key`` directly."""
+    if not parameters:
+        return False
+    rows = parameters if isinstance(parameters, (list, tuple)) else (parameters,)
+    return any(isinstance(row, Mapping) and key in row for row in rows)
+
+
 def _params_override_tenant(parameters: Any) -> bool:
     """The caller's parameters name the guard's tenant bind: SQLAlchemy lets a
     passed parameter win over the bind's callable, so it would pick the tenant."""
@@ -2683,6 +2786,16 @@ def install_tenant_guard() -> None:  # noqa: C901
         if state.is_column_load:
             _verify_column_load(state)
             return
+        scoped_param = _scoped_text_param(state.statement)
+        if scoped_param is not None:
+            if _params_override_key(state.parameters, scoped_param):
+                raise UnsafeTenantOperationError(
+                    f"the execution parameters name {scoped_param!r}, the bound "
+                    "tenant parameter of scoped_text(): a caller-supplied value "
+                    "would pick the tenant. Pass only your statement's own parameters"
+                )
+            _approve(state.statement, _SCOPED_TEXT_APPROVAL)
+            return
         tenant_mappers = [
             mapper
             for mapper in state.all_mappers
@@ -2831,5 +2944,6 @@ __all__ = [
     "unscoped",
     "tenant_filter",
     "scoped",
+    "scoped_text",
     "install_tenant_guard",
 ]
