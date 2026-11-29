@@ -14,6 +14,7 @@ docs: docs/reference/sdk/events.md; signatures: sandloom docs <name>
 from sandloom.sdk._decl.events import (
     Event,
     EventMeta,
+    decode,
     on,
 )
 from sandloom.sdk._prim.events import (
@@ -28,6 +29,7 @@ __all__ = [
     "EventEnvelope",
     "EventMeta",
     "PoisonEventError",
+    "decode",
     "on",
     "publish_event",
     "publish_event_versions",

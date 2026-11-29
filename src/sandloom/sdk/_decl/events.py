@@ -274,6 +274,13 @@ def from_wire(cls: type[E], payload: Mapping[str, Any]) -> E:
     return cast("E", entry[1].validate_python(payload))
 
 
+def decode(view: type[E], envelope: EventEnvelope) -> E:
+    """Decode a delivered ``EventEnvelope`` into ``view`` (a producer or a
+    view): unknown payload keys are ignored at every depth and aliased fields
+    are read by their wire name."""
+    return from_wire(view, envelope["payload"])
+
+
 def prepare(cls: type[Event]) -> SchemaValidator:
     """Check ``cls`` against the closed set of wire shapes and build its
     reader, once per core schema of the class, at class definition (and
@@ -582,6 +589,7 @@ __all__ = [
     "EventMeta",
     "EventRole",
     "consumer_callback",
+    "decode",
     "event_role",
     "from_wire",
     "is_concrete",
