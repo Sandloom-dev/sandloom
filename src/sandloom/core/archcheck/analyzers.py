@@ -2107,9 +2107,7 @@ def _package_of(py_path: Path, source_root: Path | None) -> list[str]:
 
 
 _SQL_BARE_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
-_SQL_QUOTED_IDENTIFIER = re.compile(
-    r'"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|\[([^\]]*)\]'
-)
+_SQL_QUOTED_IDENTIFIER = re.compile(r'"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|\[([^\]]*)\]')
 _SQL_UNICODE_IDENTIFIER = re.compile(r'u&"', re.IGNORECASE)
 _SQL_UNREADABLE = 'u&"'
 

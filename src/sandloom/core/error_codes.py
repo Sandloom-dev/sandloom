@@ -453,7 +453,7 @@ exemption (no matching table any more) also fails.
             "explicit unscoped() block for cross-tenant system work"
         ),
         "text(), DDL() and literal_column() statements that name a TenantScoped "
-        "table (or whose SQL is dynamic / uses an unreadable U&\"...\" identifier), "
+        'table (or whose SQL is dynamic / uses an unreadable U&"..." identifier), '
         "as well as exec_driver_sql and Model.__table__, are not tenant-filtered "
         "by the ORM guard. Static text()/DDL()/literal_column() that names no "
         "TenantScoped table passes without unscoped(). For tenant-scoped raw SQL "

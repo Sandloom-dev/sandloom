@@ -87,7 +87,7 @@ def test_c015_allows_raw_sql_naming_only_global_tables(tmp_path: Path) -> None:
                 "service.py": (
                     "from sqlalchemy import text\n\n"
                     "async def top_countries(db):\n"
-                    '    stmt = text(\n'
+                    "    stmt = text(\n"
                     '        "WITH ranked AS ("\n'
                     '        "  SELECT code, ROW_NUMBER() OVER (ORDER BY code) AS rn "\n'
                     '        "  FROM countries"\n'
@@ -315,7 +315,9 @@ def test_scoped_text_requires_placeholder_in_sql() -> None:
         with pytest.raises(UnsafeTenantOperationError, match=":tenant_id"):
             scoped_text("SELECT * FROM orders")
         with pytest.raises(UnsafeTenantOperationError, match=":org_id"):
-            scoped_text("SELECT * FROM orders WHERE tenant_id = :tenant_id", param="org_id")
+            scoped_text(
+                "SELECT * FROM orders WHERE tenant_id = :tenant_id", param="org_id"
+            )
 
 
 def test_scoped_text_rejects_tenant_param_in_kwargs() -> None:
@@ -385,7 +387,11 @@ def test_scoped_text_runtime_cte_and_cursor_guard() -> None:
             session.commit()
 
         # Global table text() passes without unscoped()
-        codes = session.execute(text("SELECT code FROM raw_sql_global_codes")).scalars().all()
+        codes = (
+            session.execute(text("SELECT code FROM raw_sql_global_codes"))
+            .scalars()
+            .all()
+        )
         assert codes == ["US"]
 
         # scoped_text() with CTE + window function runs without unscoped()

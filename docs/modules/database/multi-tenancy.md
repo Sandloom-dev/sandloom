@@ -140,11 +140,12 @@ bound, the statement raises `MissingTenantError` or
 Raw `text()` and Core statements carry no ORM criteria. Core SQL on a
 recognised tenant table is refused when it cannot be safely scoped. Static
 `text()`, `DDL()`, and `literal_column()` calls that name no `TenantScoped`
-table (for example reporting SQL over global tables) pass `sandloom check`
-without `unscoped()`. Raw SQL that names a `TenantScoped` table, is built
-dynamically, or uses an unreadable `U&"..."` identifier — as well as
-`exec_driver_sql` and `Model.__table__` — is flagged by
-[SANDLOOM-C015](../../reference/error-codes.md#sandloom-c015). The portability
+table pass `sandloom check` without `unscoped()`. That covers reporting SQL over
+global tables.
+
+[SANDLOOM-C015](../../reference/error-codes.md#sandloom-c015) flags raw SQL that
+names a `TenantScoped` table or uses an unreadable `U&"..."` identifier. It also
+flags dynamic SQL, `exec_driver_sql`, and `Model.__table__`. The portability
 marker `# sandloom: raw-sql` reviews dialect text, not tenant reach, so it does
 not lift that check. The attribute spelling `tc.unscoped()` counts only when `tc`
 is an import of a `sandloom` module.
@@ -154,24 +155,18 @@ tables, use `scoped_text()` instead of lifting the guard with `unscoped()`:
 
 ```python
 from sandloom.sdk.tenant import scoped_text  # sandloom: advanced tenant-scoped raw SQL
-
-stmt = scoped_text(
-    "WITH ranked AS ("
-    "  SELECT id, title, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS rn "
-    "  FROM tickets_tickets WHERE tenant_id = :tenant_id AND status = :status"
-    ") SELECT id, title, rn FROM ranked",
-    status="open",
-)
+stmt = scoped_text("SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM tickets_tickets WHERE tenant_id = :tenant_id AND status = :status", status="open")
 rows = (await db().execute(stmt)).all()
 ```
 
-`scoped_text()` fails closed if no tenant is bound (`MissingTenantError`),
-requires the SQL text to reference `:tenant_id` (or `param="..."`), rejects
-overriding that parameter in kwargs or `execute()` parameters, and is verified
-at the cursor so a statement built under one tenant cannot be reused under
-another. Reserve `unscoped()` for deliberate cross-tenant system work, or
-enable [row-level security](#postgresql-row-level-security-optional). For
-explicit, hard-to-misuse ORM reads:
+`scoped_text()` fails closed with `MissingTenantError` if no tenant is bound. It
+requires the SQL text to reference `:tenant_id` (or `param="..."`) and rejects
+overriding that parameter in kwargs or `execute()` parameters. The cursor guard
+checks the parameter at execution, so a statement built under one tenant cannot
+be reused under another. Reserve `unscoped()` for deliberate cross-tenant system
+work, or enable
+[row-level security](#postgresql-row-level-security-optional). For explicit,
+hard-to-misuse ORM reads:
 
 ```python
 from sandloom.sdk.tenant import current_tenant_id, scoped, tenant_filter  # sandloom: advanced explicit scope
