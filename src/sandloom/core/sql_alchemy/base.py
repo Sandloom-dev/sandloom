@@ -8,7 +8,7 @@ defined at the bottom of the relational layer so the kernel's own tables
 from typing import Any
 
 from sqlalchemy import event, inspect
-from sqlalchemy.orm import DeclarativeBase, Mapper
+from sqlalchemy.orm import DeclarativeBase, Mapper, RelationshipProperty
 
 
 class Base(DeclarativeBase):
@@ -21,6 +21,14 @@ class Base(DeclarativeBase):
     also one that declares its own ``__mapper_args__`` (polymorphic
     inheritance); a model that names ``eager_defaults=False`` there keeps
     that choice.
+
+    ``raise_on_sql``: relationships default to ``lazy="raise_on_sql"`` rather
+    than SQLAlchemy's ``"select"``, so an unloaded relationship raises
+    ``InvalidRequestError`` before an async session can emit hidden SQL and
+    fail with ``MissingGreenlet`` (or trigger an N+1 loop). Load relationships
+    explicitly per query with ``selectinload(...)`` / ``joinedload(...)``, or
+    declare an explicit strategy such as ``lazy="selectin"`` / ``lazy="joined"``
+    / ``lazy="write_only"`` / ``lazy="raise"`` on the ``relationship()``.
     """
 
 
@@ -60,6 +68,32 @@ def _eager_defaults(mapper: Mapper[Any], class_: type) -> None:
     one inherited from ``Base`` and would lose the setting."""
     if mapper.eager_defaults == "auto":
         mapper.eager_defaults = True
+
+
+@event.listens_for(Base, "before_mapper_configured", propagate=True)
+def _raise_on_sql_relationships(mapper: Mapper[Any], class_: type) -> None:
+    """Default ``relationship()`` loading on ``Base`` models to
+    ``"raise_on_sql"`` so implicit lazy loads raise ``InvalidRequestError``
+    instead of hitting ``MissingGreenlet`` under async sessions or causing
+    N+1 queries. Explicit strategies (``selectin``, ``joined``, ``subquery``,
+    ``write_only``, ``raise``, ``dynamic``, ...) are preserved.
+    """
+    for prop in mapper.iterate_properties:
+        if not isinstance(prop, RelationshipProperty):
+            continue
+        if prop.lazy in ("select", True):
+            prop.lazy = "raise_on_sql"
+            prop.strategy_key = (("lazy", "raise_on_sql"),)
+        if prop.backref is not None:
+            if isinstance(prop.backref, str):
+                prop.backref = (prop.backref, {"lazy": "raise_on_sql"})
+            else:
+                backref_key, backref_kw = prop.backref
+                if backref_kw.get("lazy", "select") in ("select", True):
+                    prop.backref = (
+                        backref_key,
+                        {**backref_kw, "lazy": "raise_on_sql"},
+                    )
 
 
 __all__ = ["Base", "base_mappers"]
