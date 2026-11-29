@@ -32,6 +32,7 @@ later hand-off raises `NotImplementedError` naming it.
 | [`ConditionalWriteStore`](#conditionalwritestore) | class | Driver feature `conditional_write` (spec §2.3). |
 | [`ConsistencyToken`](#consistencytoken) | class | A verified token (spec §2.3). |
 | [`delta`](#delta) | function | A mapper of delta events (column increments); allowed only for a relational projection applied under the durable inbox (§6.4 item 4). |
+| [`Denormalized`](#denormalized) | class | A source aggregate whose fields fan out onto matching projection rows through a local, version-guarded snapshot table (C-PROJ-06). |
 | [`make_consumer_callback`](#make_consumer_callback) | function | Wrap a projection consumer descriptor into an event-bus callback. |
 | [`Mapper`](#mapper) | class | Maps an event to the projection fields its group owns. |
 | [`monotonic_delete`](#monotonic_delete) | async function | Persist a versioned tombstone, including when deletion arrives first. |
@@ -76,6 +77,8 @@ class Projection(
     rebuild_from: BoundContractMethod | tuple[str, str] | None = None,
     lag_slo_s: float = 5.0,
     at_least_once: bool = False,
+    denormalize: Sequence[Denormalized] = (),
+    consumer_names: Mapping[type[Event] | str, str] | None = None,
 ) -> None
 ```
 
@@ -168,6 +171,23 @@ async def apply(self, group: SourceGroup, event: Event, mapper: Mapper[Any]) -> 
 
 Apply one event to the projection through `db()` (the consumer's
 unit).
+
+#### `Projection.apply_denormalized`
+
+```python
+async def apply_denormalized(
+    self,
+    denorm: Denormalized,
+    event: Event,
+    mapper: Mapper[Any],
+    *,
+    fan_out_current: bool = False,
+) -> bool
+```
+
+Apply one denormalized source event through `db()`: upsert the
+local snapshot first (taking its row lock), then fan out over matching
+projection rows via `monotonic_update`.
 
 ### `SourceGroup`
 
@@ -308,6 +328,37 @@ def delta(fn: Callable[[E], Mapping[str, Any]]) -> Mapper[E]
 
 A mapper of delta events (column increments); allowed only for a
 relational projection applied under the durable inbox (§6.4 item 4).
+
+### `Denormalized`
+
+```python
+class Denormalized(
+    snapshot: type[TenantScoped],
+    snapshot_key: tuple[str, ...],
+    events: Mapping[type[Event], Mapper[Any]],
+    aggregate_key: str,
+    version_field: str,
+    snapshot_version_column: str,
+    version_column: str,
+    join_on: Mapping[str, str],
+    fields: Mapping[str, str],
+    defaults: Mapping[str, Any] = <factory>,
+    tenant_from: str = 'tenant_id',
+    rebuild_from: BoundContractMethod | tuple[str, str] | None = None,
+) -> None
+```
+
+A source aggregate whose fields fan out onto matching projection rows
+through a local, version-guarded snapshot table (C-PROJ-06).
+
+Both writers serialise on the snapshot row (lock order: snapshot -> rows):
+
+* A source event upserts `snapshot` (`monotonic_upsert` guarded by
+  `snapshot_version_column`), then refreshes matching projection rows
+  (`monotonic_update` guarded by `version_column`).
+* A primary projection event locks `snapshot` (`SELECT ... FOR UPDATE`;
+  inserting a placeholder with `NULL` version when absent, with no RPC)
+  and copies its current values and version into the row it upserts.
 
 ### `make_consumer_callback`
 

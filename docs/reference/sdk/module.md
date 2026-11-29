@@ -73,6 +73,7 @@ def define_module(
     console_auth: Mapping[str, str] | None = None,
     settings: type[BaseModel] | None = None,
     generates: Mapping[str, Callable[[Any], str]] | None = None,
+    consumes_events: Sequence[str] = (),
 ) -> Callable[[ModuleAPI], Any]
 ```
 
@@ -140,6 +141,12 @@ the composed app as data (`sandloom.sdk.module.GenerationInput`:
 OpenAPI, routes, each loaded module's `admin.py` resources). `sandloom
 test` fails when a file is stale (SANDLOOM-T016). The admin console
 declares its manifest this way.
+
+`consumes_events` declares the event channels a module distribution
+consumes through generated views in `<module>/_generated/events/`
+(ADR-0013): `sandloom generate` writes one `role="view"` class per
+declared channel before composition. Applications already receive every
+composed producer's view in `<app>.shared/events/`.
 
 ## Advanced names
 

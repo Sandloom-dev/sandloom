@@ -104,7 +104,12 @@ so they are producers defined next to the projection. In a real projection:
 3. **Several aggregates in one row** (a member and their plan): one
    `SourceGroup` per aggregate, each with its own version column and its own
    owned columns.
-4. Change the model, then write a new revision with
+4. **Denormalised fields that fan out across rows** (a project's name on
+   every task row): add a `Denormalized(...)` entry in `denormalize=[...]`
+   with a local snapshot model. Keep `snapshot_key` tenant-first and make
+   both version columns nullable. Pass `consumer_names={...}` when migrating
+   an existing projection to keep its durable inbox names.
+5. Change the model, then write a new revision with
    [`sandloom migrate new`](../database/write-migration.md); edit the generated migration
    only while it has never been applied anywhere.
 

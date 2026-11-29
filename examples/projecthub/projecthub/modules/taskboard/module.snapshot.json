@@ -19,7 +19,6 @@
   "consumes": [
     {
       "methods": [
-        "get",
         "list_for_tenant"
       ],
       "name": "projects.read.v2",

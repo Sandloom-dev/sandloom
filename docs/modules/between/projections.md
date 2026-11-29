@@ -58,13 +58,16 @@ of truth.
    `deleted_at` under the same version guard; reads filter it; a later
    full-state event of a newer version clears it. Tombstones must outlive the
    whole replay horizon (below).
-6. **A denormalised field from another aggregate** must not be "read over
-   RPC, then inserted": a source event can commit in between and its update
-   matches no row yet. Keep a local, version-guarded snapshot of the source,
-   upsert it in the source's consumer (which locks the row) and
-   `SELECT ... FOR UPDATE` it in the other writer before copying its values.
-   The projecthub example's taskboard `ProjectSnapshot` is the worked case
-   (`examples/projecthub`).
+6. **A denormalised field from another aggregate** must not be read over RPC
+   before inserting. A source event can commit in between, and its update
+   matches no row yet. Declare a `Denormalized(...)` entry in
+   `Projection(..., denormalize=[...])` backed by a local, version-guarded
+   snapshot table. Both writers lock the snapshot row first (snapshot then
+   rows). When a primary event arrives before the source, Sandloom inserts a
+   placeholder snapshot with a `NULL` version and no RPC. Source events
+   upsert the snapshot and fan out with `monotonic_update`. Rebuilds apply
+   denormalised sources before primary rows. See the projecthub taskboard
+   example (`examples/projecthub`).
 
 ### Declare
 
@@ -201,8 +204,10 @@ list` shows the registered projections.
       overwrites another tenant's row on a key collision.
     - **Registration (C-PROJ-05).** Each source channel gets a durable
       consumer namespaced by the module; operating commands are C-PROJ-03.
-    - **Denormalised fields (C-PROJ-06).** Correct only with the locked local
-      snapshot pattern.
+    - **Denormalised fields (C-PROJ-06).** Declared via `Denormalized(...)`
+      in `Projection(denormalize=...)` with a local locked snapshot table.
+      Lock order is always snapshot then rows, and placeholders use a `NULL`
+      version.
     - **Labels.** A projection effect in the consumer's own database with the
       inbox is exactly-once effect; a full-state apply in another store is
       `no_dup` only through a conditional write. Visibility is eventual.

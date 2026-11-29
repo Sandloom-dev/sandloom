@@ -38,8 +38,19 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
-from typing import Any, ClassVar, Generic, Literal, ParamSpec, Protocol, TypeVar, cast
+from typing import (
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    NoReturn,
+    ParamSpec,
+    Protocol,
+    TypeVar,
+    cast,
+)
 from uuid import UUID
 
 from fastapi import Request, Response, params
@@ -61,6 +72,7 @@ from sandloom.sdk._prim.projections import (
     ProjectionRebuildResult,
     QueryProjectionDescriptor,
     monotonic_delete,
+    monotonic_update,
     monotonic_upsert,
     read_token,
 )
@@ -172,6 +184,35 @@ class SourceGroup:
     tenant_from: str = "tenant_id"
 
 
+@dataclass(frozen=True)
+class Denormalized:
+    """A source aggregate whose fields fan out onto matching projection rows
+    through a local, version-guarded snapshot table (C-PROJ-06).
+
+    Both writers serialise on the snapshot row (lock order: snapshot -> rows):
+
+    * A source event upserts ``snapshot`` (``monotonic_upsert`` guarded by
+      ``snapshot_version_column``), then refreshes matching projection rows
+      (``monotonic_update`` guarded by ``version_column``).
+    * A primary projection event locks ``snapshot`` (``SELECT ... FOR UPDATE``;
+      inserting a placeholder with ``NULL`` version when absent, with no RPC)
+      and copies its current values and version into the row it upserts.
+    """
+
+    snapshot: type[TenantScoped]
+    snapshot_key: tuple[str, ...]
+    events: Mapping[type[Event], Mapper[Any]]
+    aggregate_key: str
+    version_field: str
+    snapshot_version_column: str
+    version_column: str
+    join_on: Mapping[str, str]
+    fields: Mapping[str, str]
+    defaults: Mapping[str, Any] = dataclass_field(default_factory=dict)
+    tenant_from: str = "tenant_id"
+    rebuild_from: BoundContractMethod | tuple[str, str] | None = None
+
+
 def _columns(model: type[Any]) -> set[str]:
     table = getattr(model, "__table__", None)
     return {c.name for c in table.columns} if table is not None else set()
@@ -203,6 +244,8 @@ class Projection:
         rebuild_from: BoundContractMethod | tuple[str, str] | None = None,
         lag_slo_s: float = 5.0,
         at_least_once: bool = False,
+        denormalize: Sequence[Denormalized] = (),
+        consumer_names: Mapping[type[Event] | str, str] | None = None,
     ) -> None:
         self.name = name
         self.key = tuple(key)
@@ -214,6 +257,8 @@ class Projection:
         self.rebuild_from = rebuild_from
         self.lag_slo_s = float(lag_slo_s)
         self.at_least_once = bool(at_least_once)
+        self.denormalize = tuple(denormalize)
+        self.consumer_names = dict(consumer_names or {})
         setattr(self, OWNER_ATTR, caller_module(1))
         self._validate()
 
@@ -221,7 +266,7 @@ class Projection:
         return f"Projection({self.name!r})"
 
     # -- validation (SANDLOOM-B012) -------------------------------------------
-    def _fail(self, problem: str, fix: str) -> None:
+    def _fail(self, problem: str, fix: str) -> NoReturn:
         raise ProjectionDefinitionError(f"projection {self.name!r}: {problem}", fix=fix)
 
     def _validate(self) -> None:
@@ -236,12 +281,14 @@ class Projection:
         if not self.groups:
             self._fail("needs at least one SourceGroup", "groups=[SourceGroup(...)]")
         columns = _columns(self.model) if self.model is not None else None
-        owner: dict[str, int] = {}
+        owner: dict[str, int | str] = {}
         versions: set[str] = set()
         for index, group in enumerate(self.groups):
             self._validate_group(index, group, owner, versions)
             for event, mapper in group.events.items():
                 self._validate_event(group, event, mapper, columns)
+        self._validate_all_denormalized(owner, versions, columns)
+        self._validate_consumer_names()
         if columns is None:
             return  # a store target is schemaless
         needed = set(self.key) | set(owner) | versions | set(self.insert_only)
@@ -272,7 +319,11 @@ class Projection:
             )
 
     def _validate_group(
-        self, index: int, group: SourceGroup, owner: dict[str, int], versions: set[str]
+        self,
+        index: int,
+        group: SourceGroup,
+        owner: dict[str, int | str],
+        versions: set[str],
     ) -> None:
         if group.version_column in versions:
             self._fail(
@@ -357,6 +408,297 @@ class Projection:
                 "modules/between/projections.md)",
             )
 
+    def _validate_all_denormalized(
+        self,
+        owner: dict[str, int | str],
+        versions: set[str],
+        columns: set[str] | None,
+    ) -> None:
+        if not self.denormalize:
+            return
+        if self.store is not None or self.model is None:
+            self._fail(
+                "denormalize= requires a relational model= target",
+                "pass model=<TenantScoped> when using denormalize=",
+            )
+        model_cols = columns or set()
+        for index, denorm in enumerate(self.denormalize):
+            snap_cols = self._validate_denorm_snapshot(
+                index, denorm, versions, model_cols
+            )
+            self._validate_denorm_mapping(index, denorm, owner, model_cols, snap_cols)
+            self._validate_denorm_events(index, denorm)
+
+    def _validate_denorm_snapshot(
+        self,
+        index: int,
+        denorm: Any,
+        versions: set[str],
+        columns: set[str],
+    ) -> set[str]:
+        if not isinstance(denorm, Denormalized):
+            self._fail(
+                f"denormalize[{index}] is not a Denormalized declaration",
+                "pass Denormalized(...) entries in denormalize=[...]",
+            )
+        snap_table = getattr(denorm.snapshot, "__table__", None)
+        if snap_table is None:
+            self._fail(
+                f"denormalize[{index}]: snapshot {denorm.snapshot!r} is not an ORM "
+                "model",
+                "pass a TenantScoped SQLAlchemy model as snapshot=",
+            )
+        if denorm.snapshot is self.model:
+            self._fail(
+                f"denormalize[{index}]: snapshot cannot be the projection's own model",
+                "keep denormalised source state in its own local snapshot table",
+            )
+        snap_cols = {c.name for c in snap_table.columns}
+        if not denorm.snapshot_key or denorm.snapshot_key[0] != "tenant_id":
+            self._fail(
+                f"denormalize[{index}]: snapshot_key {denorm.snapshot_key!r} must "
+                "start with 'tenant_id'",
+                'snapshot_key=("tenant_id", "<aggregate id>")',
+            )
+        missing_snap_key = sorted(set(denorm.snapshot_key) - snap_cols)
+        if missing_snap_key:
+            self._fail(
+                f"denormalize[{index}]: snapshot {denorm.snapshot.__name__} has no "
+                f"key column(s) {missing_snap_key}",
+                "add the key columns to the snapshot model or fix snapshot_key",
+            )
+        self._validate_denorm_versions(
+            index, denorm, snap_table, snap_cols, versions, columns
+        )
+        return snap_cols
+
+    def _validate_denorm_versions(
+        self,
+        index: int,
+        denorm: Denormalized,
+        snap_table: Any,
+        snap_cols: set[str],
+        versions: set[str],
+        columns: set[str],
+    ) -> None:
+        if denorm.snapshot_version_column not in snap_cols:
+            self._fail(
+                f"denormalize[{index}]: snapshot {denorm.snapshot.__name__} has no "
+                f"version column {denorm.snapshot_version_column!r}",
+                "add a nullable integer version column to the snapshot model",
+            )
+        if not snap_table.c[denorm.snapshot_version_column].nullable:
+            self._fail(
+                f"denormalize[{index}]: snapshot version column "
+                f"{denorm.snapshot_version_column!r} must be nullable so a "
+                "placeholder row carries NULL version",
+                f"make {denorm.snapshot.__name__}.{denorm.snapshot_version_column} "
+                "nullable=True",
+            )
+        if denorm.version_column in versions:
+            self._fail(
+                f"version column {denorm.version_column!r} is used by two groups",
+                "give each source group and denormalized source its own version column",
+            )
+        versions.add(denorm.version_column)
+        model_table = cast(Any, self.model).__table__
+        if denorm.version_column not in columns:
+            self._fail(
+                f"denormalize[{index}]: {getattr(self.model, '__name__', self.model)} "
+                f"has no version column {denorm.version_column!r}",
+                "add a nullable integer version column to the projection model",
+            )
+        if not model_table.c[denorm.version_column].nullable:
+            self._fail(
+                f"denormalize[{index}]: projection version column "
+                f"{denorm.version_column!r} must be nullable so rows inserted from "
+                "a placeholder snapshot carry NULL version",
+                f"make {getattr(self.model, '__name__', self.model)}."
+                f"{denorm.version_column} nullable=True",
+            )
+
+    def _validate_denorm_mapping(
+        self,
+        index: int,
+        denorm: Denormalized,
+        owner: dict[str, int | str],
+        columns: set[str],
+        snap_cols: set[str],
+    ) -> None:
+        self._validate_denorm_join(index, denorm, columns)
+        if not denorm.fields:
+            self._fail(
+                f"denormalize[{index}]: fields cannot be empty",
+                'fields={"<projection column>": "<snapshot column>"}',
+            )
+        label = f"denormalize[{index}]"
+        for proj_col, snap_col in denorm.fields.items():
+            self._validate_denorm_field(
+                index, denorm, label, proj_col, snap_col, owner, snap_cols
+            )
+        for default_col in denorm.defaults:
+            if default_col not in snap_cols:
+                self._fail(
+                    f"denormalize[{index}]: default column {default_col!r} is not on "
+                    f"snapshot {denorm.snapshot.__name__}",
+                    "set defaults only for snapshot columns",
+                )
+            if default_col == denorm.snapshot_version_column:
+                self._fail(
+                    f"denormalize[{index}]: defaults cannot set "
+                    f"{denorm.snapshot_version_column!r}; placeholder version is "
+                    "always NULL",
+                    "remove the version column from defaults",
+                )
+
+    def _validate_denorm_join(
+        self, index: int, denorm: Denormalized, columns: set[str]
+    ) -> None:
+        if not denorm.join_on:
+            self._fail(
+                f"denormalize[{index}]: join_on cannot be empty",
+                'join_on={"<projection fk column>": "<snapshot key column>"}',
+            )
+        for proj_col, snap_col in denorm.join_on.items():
+            if proj_col not in columns:
+                self._fail(
+                    f"denormalize[{index}]: join_on column {proj_col!r} is not on "
+                    f"{getattr(self.model, '__name__', self.model)}",
+                    "name an existing foreign-key column on the projection model",
+                )
+            if snap_col not in denorm.snapshot_key:
+                self._fail(
+                    f"denormalize[{index}]: join_on target {snap_col!r} is not in "
+                    f"snapshot_key {denorm.snapshot_key!r}",
+                    "map each projection join column to a column of snapshot_key",
+                )
+        if ({"tenant_id"} | set(denorm.join_on.values())) != set(denorm.snapshot_key):
+            self._fail(
+                f"denormalize[{index}]: join_on plus 'tenant_id' must cover "
+                f"snapshot_key {denorm.snapshot_key!r}",
+                "map every non-tenant column of snapshot_key in join_on",
+            )
+
+    def _validate_denorm_field(
+        self,
+        index: int,
+        denorm: Denormalized,
+        label: str,
+        proj_col: str,
+        snap_col: str,
+        owner: dict[str, int | str],
+        snap_cols: set[str],
+    ) -> None:
+        if proj_col in owner:
+            self._fail(
+                f"column {proj_col!r} is owned by groups {owner[proj_col]} and {label}",
+                "every column has exactly one owning source (§6.4)",
+            )
+        if proj_col in self.insert_only:
+            self._fail(
+                f"column {proj_col!r} is both owned and insert_only",
+                "a column is owned by a source or seeded insert_only",
+            )
+        if proj_col in self.key:
+            self._fail(
+                f"denormalize[{index}]: denormalized column {proj_col!r} cannot "
+                "be part of the projection key",
+                "denormalize non-key columns only",
+            )
+        owner[proj_col] = label
+        if snap_col not in snap_cols:
+            self._fail(
+                f"denormalize[{index}]: snapshot {denorm.snapshot.__name__} has "
+                f"no column {snap_col!r}",
+                "add the column to the snapshot model or fix fields=",
+            )
+        if (
+            snap_col == denorm.snapshot_version_column
+            or snap_col in denorm.snapshot_key
+        ):
+            self._fail(
+                f"denormalize[{index}]: snapshot column {snap_col!r} is a key or "
+                "version column, not a payload field",
+                "map payload columns in fields=",
+            )
+
+    def _validate_denorm_events(self, index: int, denorm: Denormalized) -> None:
+        if not denorm.events:
+            self._fail(
+                f"denormalize[{index}] has no events",
+                "events={Event: full_state(...)}",
+            )
+        for event, mapper in denorm.events.items():
+            if not (isinstance(event, type) and issubclass(event, Event)) or not (
+                is_concrete(event)
+            ):
+                self._fail(f"{event!r} is not an Event class with a channel", "")
+            kind = getattr(mapper, "kind", None)
+            if kind != "full_state":
+                self._fail(
+                    f"denormalize[{index}]: {event.__name__} uses a {kind!r} mapper; "
+                    "Denormalized accepts full_state mappers only (delta and "
+                    "tombstone are refused)",
+                    "wrap the mapper with full_state(lambda e: {...})",
+                )
+            for req_field in (denorm.aggregate_key, denorm.version_field):
+                if req_field not in event.model_fields:
+                    self._fail(
+                        f"{event.__name__} has no field {req_field!r}",
+                        "aggregate_key / version_field name fields of every event "
+                        "in the denormalized source",
+                    )
+            if not _uuid_field(event, denorm.tenant_from):
+                self._fail(
+                    f"{event.__name__} has no UUID field {denorm.tenant_from!r} "
+                    "naming the row's tenant",
+                    "name the event's tenant field: "
+                    'Denormalized(..., tenant_from="...")',
+                )
+            version = event.model_fields[denorm.version_field]
+            if not version.is_required():
+                self._fail(
+                    f"{event.__name__}.{denorm.version_field} is optional, so an "
+                    "event without it cannot be ordered against the snapshot",
+                    "project an event whose version field is required",
+                )
+
+    def _validate_consumer_names(self) -> None:
+        if not self.consumer_names:
+            return
+        all_events: list[type[Event]] = [
+            event for group in self.groups for event in group.events
+        ] + [event for denorm in self.denormalize for event in denorm.events]
+        known_events = set(all_events)
+        known_channels = {e.channel for e in all_events}
+        for key, name in self.consumer_names.items():
+            if not isinstance(name, str) or not name:
+                self._fail(
+                    f"consumer_names[{key!r}]={name!r} must be a non-empty string",
+                    "map each event class or channel string to a durable consumer name",
+                )
+            if key not in known_events and key not in known_channels:
+                self._fail(
+                    f"consumer_names names unknown source {key!r}",
+                    "use an Event class or channel string from groups or denormalize",
+                )
+        seen: set[str] = set()
+        for event in all_events:
+            resolved = self._consumer_name(event)
+            if resolved in seen:
+                self._fail(
+                    f"duplicate consumer name {resolved!r}",
+                    "give every source event a unique durable consumer name",
+                )
+            seen.add(resolved)
+
+    def _consumer_name(self, event: type[Event]) -> str:
+        return (
+            self.consumer_names.get(event)
+            or self.consumer_names.get(event.channel)
+            or f"{self.name}@{event.channel}"
+        )
+
     # -- the L2 form ------------------------------------------------------------
     def channels(self) -> tuple[str, ...]:
         """The source channels, in declaration order."""
@@ -364,14 +706,20 @@ class Projection:
         for group in self.groups:
             for event in group.events:
                 seen.setdefault(event.channel, None)
+        for denorm in self.denormalize:
+            for event in denorm.events:
+                seen.setdefault(event.channel, None)
         return tuple(seen)
 
     def descriptor(self, owner_module: str) -> QueryProjectionDescriptor:
+        rebuildable = self.rebuild_from is not None or any(
+            d.rebuild_from is not None for d in self.denormalize
+        )
         return QueryProjectionDescriptor(
             name=self.name,
             owner_module=owner_module,
             source_events=self.channels(),
-            rebuildable=self.rebuild_from is not None,
+            rebuildable=rebuildable,
             purge=self._purger(),
             token_entries=self.token_entries,
         )
@@ -509,7 +857,7 @@ class Projection:
             for event, mapper in group.events.items():
                 out.append(
                     ProjectionConsumerDescriptor(
-                        name=f"{self.name}@{event.channel}",
+                        name=self._consumer_name(event),
                         source_channel=event.channel,
                         projection=self.name,
                         handler=self._handler(group, event, mapper),
@@ -521,10 +869,28 @@ class Projection:
                         ),
                     )
                 )
+        for denorm in self.denormalize:
+            for event, mapper in denorm.events.items():
+                out.append(
+                    ProjectionConsumerDescriptor(
+                        name=self._consumer_name(event),
+                        source_channel=event.channel,
+                        projection=self.name,
+                        handler=self._denorm_handler(denorm, event, mapper),
+                        durable=not self.at_least_once,
+                        bind_tenant_from=(
+                            wire_name(event, denorm.tenant_from)
+                            if _uuid_field(event, denorm.tenant_from)
+                            else None
+                        ),
+                    )
+                )
         return out
 
     def rebuilder(self) -> ProjectionRebuilderFromContract | None:
-        if self.rebuild_from is None:
+        if self.rebuild_from is None and not any(
+            d.rebuild_from is not None for d in self.denormalize
+        ):
             return None
         return ProjectionRebuilderFromContract(self)
 
@@ -560,6 +926,122 @@ class Projection:
             c: (v(event) if callable(v) else v) for c, v in self.insert_only.items()
         }
 
+    async def _lock_snapshot(
+        self, denorm: Denormalized, snap_key: Mapping[str, Any]
+    ) -> Any:
+        """Lock ``denorm.snapshot`` for ``snap_key`` (``SELECT ... FOR UPDATE``).
+
+        When no snapshot row exists yet, inserts a placeholder with
+        ``denorm.defaults`` and ``NULL`` version (``ON CONFLICT DO NOTHING``),
+        then locks and returns the row (no RPC).
+        """
+        tenant = snap_key.get("tenant_id")
+        bound = current_tenant_id_optional()
+        if tenant is None or (bound is not None and tenant != bound):
+            raise ProjectionDefinitionError(
+                f"projection {self.name!r}: the snapshot row's tenant_id is missing "
+                "or does not match the bound tenant"
+            )
+        session = db()
+        snap_model = cast(Any, denorm.snapshot)
+        snap_cols = list(dict.fromkeys(denorm.fields.values()))
+        stmt = (
+            select(
+                *(getattr(snap_model, c) for c in snap_cols),
+                getattr(snap_model, denorm.snapshot_version_column),
+            )
+            .where(*(getattr(snap_model, k) == v for k, v in snap_key.items()))
+            .with_for_update()
+        )
+        found = (await session.execute(stmt)).first()
+        if found is not None:
+            return found
+        placeholder_row = {
+            **snap_key,
+            **denorm.defaults,
+            denorm.snapshot_version_column: None,
+        }
+        placeholder = (
+            conflict_insert(snap_model.__table__, session=session)
+            .values(**placeholder_row)
+            .on_conflict_do_nothing(index_elements=list(denorm.snapshot_key))
+        )
+        with unscoped():
+            await session.execute(placeholder)
+        return (await session.execute(stmt)).first()
+
+    def _denorm_row(
+        self, denorm: Denormalized, event: Event, mapper: Mapper[Any]
+    ) -> tuple[dict[str, Any], dict[str, Any], int]:
+        fields = dict(mapper(event))
+        snap_key: dict[str, Any] = {}
+        for column in denorm.snapshot_key:
+            if column in fields:
+                snap_key[column] = fields.pop(column)
+            elif column == "tenant_id" and denorm.tenant_from != "tenant_id":
+                snap_key[column] = getattr(event, denorm.tenant_from)
+            elif hasattr(event, column):
+                snap_key[column] = getattr(event, column)
+            else:
+                raise ProjectionDefinitionError(
+                    f"projection {self.name!r}: snapshot key column {column!r} is "
+                    f"neither mapped nor a field of {type(event).__name__}"
+                )
+        allowed = set(denorm.fields.values())
+        foreign = sorted(set(fields) - allowed)
+        if foreign:
+            raise ProjectionDefinitionError(
+                f"projection {self.name!r}: the denormalized mapper of "
+                f"{type(event).__name__} writes {foreign}, which is not in fields"
+            )
+        version = int(getattr(event, denorm.version_field))
+        return snap_key, fields, version
+
+    async def _populate_denormalized(
+        self,
+        key: Mapping[str, Any],
+        values: dict[str, Any],
+        seed: dict[str, Any],
+        event: Event,
+        mapper: Mapper[Any],
+    ) -> None:
+        """Lock each denormalized snapshot in declaration order (snapshot ->
+        rows) and copy its current values and version into ``values``/``seed``."""
+        target = values if mapper.kind == "full_state" else seed
+        for denorm in self.denormalize:
+            snap_key = self._join_snapshot_key(denorm, key, values, seed, event)
+            if snap_key is None:
+                continue
+            snap = await self._lock_snapshot(denorm, snap_key)
+            for proj_col, snap_col in denorm.fields.items():
+                target[proj_col] = getattr(snap, snap_col)
+            target[denorm.version_column] = getattr(
+                snap, denorm.snapshot_version_column
+            )
+
+    @staticmethod
+    def _join_snapshot_key(
+        denorm: Denormalized,
+        key: Mapping[str, Any],
+        values: Mapping[str, Any],
+        seed: Mapping[str, Any],
+        event: Event,
+    ) -> dict[str, Any] | None:
+        snap_key: dict[str, Any] = {"tenant_id": key["tenant_id"]}
+        for proj_col, snap_col in denorm.join_on.items():
+            if proj_col in values:
+                val = values[proj_col]
+            elif proj_col in key:
+                val = key[proj_col]
+            elif proj_col in seed:
+                val = seed[proj_col]
+            else:
+                val = getattr(event, proj_col, None)
+            if val is None:
+                return None
+            snap_key[snap_col] = val
+        return snap_key
+
     @_writes_through_db
     async def apply(
         self, group: SourceGroup, event: Event, mapper: Mapper[Any]
@@ -569,6 +1051,9 @@ class Projection:
         key, values, version = self._row(group, event, mapper)
         if self.store is not None:
             return await self._apply_store(key, values, group, version, event, mapper)
+        seed = self._seed(event)
+        if self.denormalize:
+            await self._populate_denormalized(key, values, seed, event, mapper)
         model = self.model
         tombstones = any(m.kind == "tombstone" for m in group.events.values())
         if mapper.kind == "full_state":
@@ -580,7 +1065,7 @@ class Projection:
                 values=values,
                 version_column=group.version_column,
                 incoming_version=version,
-                insert_only=self._seed(event) or None,
+                insert_only=seed or None,
             )
         if mapper.kind == "tombstone":
             return await monotonic_delete(
@@ -589,10 +1074,76 @@ class Projection:
                 version_column=group.version_column,
                 incoming_version=version,
                 values=values or None,
-                insert_only=self._seed(event) or None,
+                insert_only=seed or None,
                 deleted_column=self.deleted_column,
             )
         return await self._apply_delta(key, values, group, version, event)
+
+    async def apply_denormalized(
+        self,
+        denorm: Denormalized,
+        event: Event,
+        mapper: Mapper[Any],
+        *,
+        fan_out_current: bool = False,
+    ) -> bool:
+        """Apply one denormalized source event through ``db()``: upsert the
+        local snapshot first (taking its row lock), then fan out over matching
+        projection rows via ``monotonic_update``."""
+        applied, _ = await self._apply_denormalized_with_count(
+            denorm, event, mapper, fan_out_current=fan_out_current
+        )
+        return applied
+
+    async def _apply_denormalized_with_count(
+        self,
+        denorm: Denormalized,
+        event: Event,
+        mapper: Mapper[Any],
+        *,
+        fan_out_current: bool = False,
+    ) -> tuple[bool, int]:
+        snap_key, snap_values, version = self._denorm_row(denorm, event, mapper)
+        applied = await monotonic_upsert(
+            denorm.snapshot,
+            key=snap_key,
+            values=snap_values,
+            version_column=denorm.snapshot_version_column,
+            incoming_version=version,
+        )
+        if not applied:
+            if not fan_out_current:
+                return False, 0
+            snap = await self._lock_snapshot(denorm, snap_key)
+            snap_version = getattr(snap, denorm.snapshot_version_column)
+            if snap_version is None:
+                return False, 0
+            fan_values = {
+                proj_col: getattr(snap, snap_col)
+                for proj_col, snap_col in denorm.fields.items()
+            }
+            fan_version = int(snap_version)
+        else:
+            fan_values = {
+                proj_col: snap_values[snap_col]
+                for proj_col, snap_col in denorm.fields.items()
+            }
+            fan_version = version
+        match = {
+            "tenant_id": snap_key["tenant_id"],
+            **{
+                proj_col: snap_key[snap_col]
+                for proj_col, snap_col in denorm.join_on.items()
+            },
+        }
+        updated = await monotonic_update(
+            self.model,
+            match=match,
+            values=fan_values,
+            version_column=denorm.version_column,
+            incoming_version=fan_version,
+        )
+        return applied, updated
 
     async def _apply_store(
         self,
@@ -683,6 +1234,17 @@ class Projection:
         apply_event.__module__ = str(getattr(self, OWNER_ATTR))
         return apply_event
 
+    def _denorm_handler(
+        self, denorm: Denormalized, event_cls: type[Event], mapper: Mapper[Any]
+    ) -> Callable[[EventEnvelope], Awaitable[None]]:
+        async def apply_event(envelope: EventEnvelope) -> None:
+            event = from_wire(event_cls, envelope.get("payload") or {})
+            await self.apply_denormalized(denorm, event, mapper)
+
+        apply_event.__qualname__ = f"Projection({self.name}).{event_cls.__name__}"
+        apply_event.__module__ = str(getattr(self, OWNER_ATTR))
+        return apply_event
+
 
 class ProjectionRebuilderFromContract:
     """The ``ProjectionRebuilder`` of a projection with ``rebuild_from``:
@@ -706,8 +1268,9 @@ class ProjectionRebuilderFromContract:
         file's module)."""
         return open_uow_for_module(str(getattr(self.projection, OWNER_ATTR)))
 
-    def _call(self) -> BoundContractMethod:
-        source = self.projection.rebuild_from
+    def _call_source(
+        self, source: BoundContractMethod | tuple[str, str] | None
+    ) -> BoundContractMethod:
         if callable(source):
             return source
         if isinstance(source, tuple) and len(source) == 2:
@@ -717,6 +1280,9 @@ class ProjectionRebuilderFromContract:
             f"projection {self.projection.name!r}: rebuild_from={source!r} is "
             "neither a contract method nor (contract name, method name)"
         )
+
+    def _call(self) -> BoundContractMethod:
+        return self._call_source(self.projection.rebuild_from)
 
     def _decode(self, item: Any) -> tuple[SourceGroup, Event, Mapper[Any]]:
         for group in self.projection.groups:
@@ -737,21 +1303,62 @@ class ProjectionRebuilderFromContract:
             f"projection {self.projection.name!r}: cannot apply rebuild item {item!r}"
         )
 
+    def _decode_denorm(
+        self, denorm: Denormalized, item: Any
+    ) -> tuple[Event, Mapper[Any]]:
+        for event_cls, mapper in denorm.events.items():
+            if isinstance(item, event_cls):
+                return item, mapper
+        if isinstance(item, Mapping) and len(denorm.events) == 1:
+            event_cls, mapper = next(iter(denorm.events.items()))
+            return event_cls.model_validate(dict(item)), mapper
+        raise ProjectionDefinitionError(
+            f"projection {self.projection.name!r}: cannot apply denormalized "
+            f"rebuild item {item!r}"
+        )
+
     async def rebuild_tenant(
         self, tenant_id: UUID, *, aggregate: str | None = None
     ) -> ProjectionRebuildResult:
-        call = self._call()
         rows = 0
         with bind_tenant(tenant_id):
-            items = await call(tenant_id)
+            denorm_batches: list[tuple[Denormalized, Iterable[Any]]] = []
+            for denorm in self.projection.denormalize:
+                if denorm.rebuild_from is not None:
+                    denorm_call = self._call_source(denorm.rebuild_from)
+                    denorm_batches.append((denorm, await denorm_call(tenant_id)))
+            primary_items: Iterable[Any] = ()
+            if self.projection.rebuild_from is not None:
+                primary_items = await self._call()(tenant_id)
             async with self._open():
-                for item in items:
+                # Rebuild B (denormalized snapshots) BEFORE A (primary rows),
+                # fanning out current snapshot values so stale rows are repaired.
+                fan_out_rows = 0
+                for denorm, items in denorm_batches:
+                    for item in items:
+                        event, mapper = self._decode_denorm(denorm, item)
+                        if aggregate is not None and (
+                            str(getattr(event, denorm.aggregate_key)) != aggregate
+                        ):
+                            continue
+                        (
+                            _,
+                            updated,
+                        ) = await self.projection._apply_denormalized_with_count(
+                            denorm, event, mapper, fan_out_current=True
+                        )
+                        fan_out_rows += updated
+                primary_rows = 0
+                for item in primary_items:
                     group, event, mapper = self._decode(item)
                     if aggregate is not None and (
                         str(getattr(event, group.aggregate_key)) != aggregate
                     ):
                         continue
-                    rows += int(await self.projection.apply(group, event, mapper))
+                    primary_rows += int(
+                        await self.projection.apply(group, event, mapper)
+                    )
+                rows = max(primary_rows, fan_out_rows)
         return ProjectionRebuildResult(projection=self.projection.name, rows=rows)
 
     async def _tenants(self) -> list[UUID]:
@@ -1081,6 +1688,7 @@ def projection_of(value: Any) -> Projection | None:
 
 __all__ = [
     "BoundContractMethod",
+    "Denormalized",
     "Mapper",
     "Projection",
     "ProjectionRebuilderFromContract",

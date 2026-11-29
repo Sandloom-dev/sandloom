@@ -24,8 +24,10 @@ is pinned in ``tests/sdk/test_sdk_projection_ops.py``.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -36,22 +38,32 @@ from _hypothesis_profile import examples
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import DateTime, Integer, String, Table, Uuid
+from sqlalchemy import DateTime, Integer, String, Table, Uuid, select
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from sandloom.sdk import Event, TenantScoped
+from sandloom.sdk import db as unit_db
+from sandloom.sdk.data import conflict_insert
 from sandloom.sdk.effects import durable_inbox
 from sandloom.sdk.errors import ProjectionDefinitionError
+from sandloom.sdk.events import EventEnvelope, decode
 from sandloom.sdk.projections import (
+    Denormalized,
     Mapper,
     Projection,
+    ProjectionConsumerDescriptor,
     ProjectionView,
     SourceGroup,
     delta,
     full_state,
+    make_consumer_callback,
+    monotonic_update,
+    monotonic_upsert,
     tombstone,
 )
 from sandloom.sdk.tenant import bind_tenant, unscoped
+from sandloom.sdk.testing import bind_test_uow
 from sandloom.sdk.testing.fixtures import *  # noqa: F403
 
 DB_LAWS = settings(
@@ -507,3 +519,745 @@ async def test_deltas_under_the_inbox_count_each_event_exactly_once(
         row = await _row(index_db, tenant, item)
     assert row is not None
     assert (row.likes, row.like_version) == (len(versions), max(versions))
+
+
+# --------------------------------------------------------------------------- #
+# decode(view, envelope) + Denormalized snapshot race laws (C-PROJ-06)
+# --------------------------------------------------------------------------- #
+
+
+class LawsDenormSnapshot(_LawsBase, TenantScoped):
+    __tablename__ = "laws_denorm_parent_snapshot"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    parent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    name: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class LawsDenormChild(_LawsBase, TenantScoped):
+    __tablename__ = "laws_denorm_child_index"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    title: Mapped[str] = mapped_column(String(50), nullable=False)
+    child_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    child_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    parent_name: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    parent_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unknown"
+    )
+    parent_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class DenormParentSaved(Event, channel="lawsproj.parent.saved.v1"):
+    parent_id: UUID
+    tenant_id: UUID
+    name: str
+    status: str
+    version: int
+
+
+class DenormChildSaved(Event, channel="lawsproj.child.saved.v1"):
+    child_id: UUID
+    tenant_id: UUID
+    parent_id: UUID
+    title: str
+    status: str
+    version: int
+
+
+def test_decode_reads_envelope_payload_and_ignores_unknown_keys() -> None:
+    tenant_id, parent_id = uuid4(), uuid4()
+    envelope = cast(
+        EventEnvelope,
+        {
+            "id": "e1",
+            "channel": DenormParentSaved.channel,
+            "payload": {
+                "parent_id": str(parent_id),
+                "tenant_id": str(tenant_id),
+                "name": "Alpha",
+                "status": "active",
+                "version": 3,
+                "unknown_future_field": {"nested": True},
+            },
+        },
+    )
+    decoded = decode(DenormParentSaved, envelope)
+    assert decoded == DenormParentSaved(
+        parent_id=parent_id,
+        tenant_id=tenant_id,
+        name="Alpha",
+        status="active",
+        version=3,
+    )
+
+
+def _committing_opener(sessionmaker: async_sessionmaker[Any]) -> Any:
+    @asynccontextmanager
+    async def opener(_name: str) -> AsyncIterator[Any]:
+        async with sessionmaker() as session:
+            try:
+                with bind_test_uow(session):
+                    yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    return opener
+
+
+def _denorm_delivery(name: str, channel: str, handler: Any, opener: Any) -> Any:
+    return make_consumer_callback(
+        ProjectionConsumerDescriptor(
+            name=name,
+            source_channel=channel,
+            projection="lawsproj.denorm",
+            handler=handler,
+            bind_tenant_from="tenant_id",
+        ),
+        "default",
+        opener,
+    )
+
+
+async def _ensure_denorm_tables(engine: AsyncEngine) -> None:
+    def create(sync: Any) -> None:
+        with unscoped():
+            _LawsBase.metadata.create_all(
+                sync,
+                tables=[
+                    cast(Table, LawsDenormSnapshot.__table__),
+                    cast(Table, LawsDenormChild.__table__),
+                ],
+            )
+
+    async with engine.begin() as conn:
+        await conn.run_sync(create)
+
+
+async def _hand_lock_snapshot(tenant_id: UUID, parent_id: UUID) -> Any:
+    """Lock the snapshot row, inserting a NULL-version placeholder when absent."""
+    session = unit_db()
+    stmt = (
+        select(
+            LawsDenormSnapshot.name,
+            LawsDenormSnapshot.status,
+            LawsDenormSnapshot.version,
+        )
+        .where(
+            LawsDenormSnapshot.tenant_id == tenant_id,
+            LawsDenormSnapshot.parent_id == parent_id,
+        )
+        .with_for_update()
+    )
+    snap = (await session.execute(stmt)).first()
+    if snap is not None:
+        return snap
+    placeholder = (
+        conflict_insert(cast(Table, LawsDenormSnapshot.__table__), session=session)
+        .values(
+            tenant_id=tenant_id,
+            parent_id=parent_id,
+            name="",
+            status="unknown",
+            version=None,
+        )
+        .on_conflict_do_nothing(index_elements=["tenant_id", "parent_id"])
+    )
+    with unscoped():
+        await session.execute(placeholder)
+    return (await session.execute(stmt)).first()
+
+
+async def _hand_on_parent(envelope: EventEnvelope) -> None:
+    parent = decode(DenormParentSaved, envelope)
+    applied = await monotonic_upsert(
+        LawsDenormSnapshot,
+        key={"tenant_id": parent.tenant_id, "parent_id": parent.parent_id},
+        values={"name": parent.name, "status": parent.status},
+        version_column="version",
+        incoming_version=parent.version,
+    )
+    if not applied:
+        return
+    await monotonic_update(
+        LawsDenormChild,
+        match={"tenant_id": parent.tenant_id, "parent_id": parent.parent_id},
+        values={"parent_name": parent.name, "parent_status": parent.status},
+        version_column="parent_version",
+        incoming_version=parent.version,
+    )
+
+
+async def _hand_on_child(envelope: EventEnvelope) -> None:
+    child = decode(DenormChildSaved, envelope)
+    snap = await _hand_lock_snapshot(child.tenant_id, child.parent_id)
+    await monotonic_upsert(
+        LawsDenormChild,
+        key={"tenant_id": child.tenant_id, "child_id": child.child_id},
+        values={
+            "title": child.title,
+            "child_status": child.status,
+            "parent_id": child.parent_id,
+            "parent_name": snap.name,
+            "parent_status": snap.status,
+            "parent_version": snap.version,
+        },
+        version_column="child_version",
+        incoming_version=child.version,
+    )
+
+
+def _parent_envelope(
+    event_id: str, tenant_id: UUID, parent_id: UUID, version: int
+) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "channel": DenormParentSaved.channel,
+        "payload": {
+            "tenant_id": str(tenant_id),
+            "parent_id": str(parent_id),
+            "name": f"Platform v{version}",
+            "status": "active" if version < 3 else "archived",
+            "version": version,
+        },
+    }
+
+
+def _child_envelope(
+    event_id: str,
+    tenant_id: UUID,
+    parent_id: UUID,
+    child_id: UUID,
+    version: int = 1,
+    status: str = "active",
+) -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "channel": DenormChildSaved.channel,
+        "payload": {
+            "tenant_id": str(tenant_id),
+            "parent_id": str(parent_id),
+            "child_id": str(child_id),
+            "title": "Ship it",
+            "status": status,
+            "version": version,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_denorm_hand_parent_update_racing_child_insert_is_not_lost(
+    db_engine: AsyncEngine,
+) -> None:
+    """Child arrives before parent (placeholder with NULL version); parent v2
+    commits concurrently and fans out, so the child row converges to v2."""
+    await _ensure_denorm_tables(db_engine)
+    sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
+    opener = _committing_opener(sessionmaker)
+    tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
+
+    parent_cb = _denorm_delivery(
+        "laws.denorm@parent-race", DenormParentSaved.channel, _hand_on_parent, opener
+    )
+    child_cb = _denorm_delivery(
+        "laws.denorm@child-race", DenormChildSaved.channel, _hand_on_child, opener
+    )
+
+    # Child arrives first (snapshot absent -> placeholder with NULL version),
+    # then parent v2 arrives and updates both snapshot and child row.
+    await child_cb(_child_envelope("c1", tenant_id, parent_id, child_id, version=1))
+    await parent_cb(_parent_envelope("p2", tenant_id, parent_id, version=2))
+    # Stale parent v1 arrives late -> ignored.
+    await parent_cb(_parent_envelope("p1", tenant_id, parent_id, version=1))
+
+    async with sessionmaker() as session:
+        with unscoped():
+            row = await session.get(LawsDenormChild, (tenant_id, child_id))
+    assert row is not None
+    assert (row.parent_name, row.parent_version) == ("Platform v2", 2)
+
+
+@pytest.mark.asyncio
+async def test_denorm_hand_parent_update_waits_for_uncommitted_child_insert(
+    db_engine: AsyncEngine,
+) -> None:
+    """Child inserts a row while holding the snapshot lock; parent v2 arrives
+    before child commits and MUST wait on the snapshot lock, then refresh the
+    newly committed child row."""
+    await _ensure_denorm_tables(db_engine)
+    sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
+    tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
+    inserted = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def held_opener(_name: str) -> AsyncIterator[Any]:
+        async with sessionmaker() as session:
+            with bind_test_uow(session):
+                yield session
+            inserted.set()
+            await release.wait()
+            await session.commit()
+
+    child_cb = _denorm_delivery(
+        "laws.denorm@child-wait", DenormChildSaved.channel, _hand_on_child, held_opener
+    )
+    parent_cb = _denorm_delivery(
+        "laws.denorm@parent-wait",
+        DenormParentSaved.channel,
+        _hand_on_parent,
+        _committing_opener(sessionmaker),
+    )
+
+    deliveries: list[asyncio.Task[None]] = []
+    try:
+        deliveries.append(
+            asyncio.create_task(
+                child_cb(
+                    _child_envelope("c1-w", tenant_id, parent_id, child_id, version=1)
+                )
+            )
+        )
+        await asyncio.wait_for(inserted.wait(), timeout=5)
+        parent_task = asyncio.create_task(
+            parent_cb(_parent_envelope("p2-w", tenant_id, parent_id, version=2))
+        )
+        deliveries.append(parent_task)
+        await asyncio.sleep(0.3)
+        waited = not parent_task.done()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
+    finally:
+        release.set()
+        for task in deliveries:
+            task.cancel()
+
+    assert waited, "parent handler did not serialise behind the child tx"
+    async with sessionmaker() as session:
+        with unscoped():
+            row = await session.get(LawsDenormChild, (tenant_id, child_id))
+    assert row is not None
+    assert (row.parent_name, row.parent_version) == ("Platform v2", 2)
+
+
+# --------------------------------------------------------------------------- #
+# Declarative Denormalized projection laws (C-PROJ-06, SANDLOOM-B012)
+# --------------------------------------------------------------------------- #
+
+
+class _NonNullableSnapshot(_LawsBase, TenantScoped):
+    __tablename__ = "laws_denorm_non_null_snapshot"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    parent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    name: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+DENORM_PROJECTION = Projection(
+    "lawsproj.denorm",
+    key=("tenant_id", "child_id"),
+    model=LawsDenormChild,
+    groups=[
+        SourceGroup(
+            events={
+                DenormChildSaved: full_state(
+                    lambda e: {
+                        "title": e.title,
+                        "child_status": e.status,
+                        "parent_id": e.parent_id,
+                    }
+                )
+            },
+            aggregate_key="child_id",
+            version_field="version",
+            version_column="child_version",
+            owns=("title", "child_status", "parent_id"),
+        )
+    ],
+    denormalize=[
+        Denormalized(
+            snapshot=LawsDenormSnapshot,
+            snapshot_key=("tenant_id", "parent_id"),
+            events={
+                DenormParentSaved: full_state(
+                    lambda e: {"name": e.name, "status": e.status}
+                )
+            },
+            aggregate_key="parent_id",
+            version_field="version",
+            snapshot_version_column="version",
+            version_column="parent_version",
+            join_on={"parent_id": "parent_id"},
+            fields={"parent_name": "name", "parent_status": "status"},
+            defaults={"name": "", "status": "unknown"},
+        )
+    ],
+    consumer_names={
+        DenormChildSaved: "laws.denorm@child",
+        DenormParentSaved.channel: "laws.denorm@parent",
+    },
+)
+
+
+def _decl_consumer_cb(
+    projection: Projection, channel: str, opener: Any, *, name: str | None = None
+) -> Any:
+    desc = next(c for c in projection.consumers() if c.source_channel == channel)
+    if name is not None:
+        desc = ProjectionConsumerDescriptor(
+            name=name,
+            source_channel=desc.source_channel,
+            projection=desc.projection,
+            handler=desc.handler,
+            durable=desc.durable,
+            bind_tenant_from=desc.bind_tenant_from,
+        )
+    return make_consumer_callback(desc, "default", opener)
+
+
+def test_denormalized_consumer_names_override_and_validation() -> None:
+    by_channel = {c.source_channel: c.name for c in DENORM_PROJECTION.consumers()}
+    assert by_channel == {
+        DenormChildSaved.channel: "laws.denorm@child",
+        DenormParentSaved.channel: "laws.denorm@parent",
+    }
+
+    # Unknown source in consumer_names is refused (B012).
+    with pytest.raises(ProjectionDefinitionError) as refused:
+        Projection(
+            "lawsproj.bad_names",
+            key=("tenant_id", "child_id"),
+            model=LawsDenormChild,
+            groups=DENORM_PROJECTION.groups,
+            consumer_names={"unknown.channel.v1": "x"},
+        )
+    assert refused.value.sandloom_code == "SANDLOOM-B012"
+
+    # Duplicate consumer names are refused (B012).
+    with pytest.raises(ProjectionDefinitionError) as refused_dup:
+        Projection(
+            "lawsproj.dup_names",
+            key=("tenant_id", "child_id"),
+            model=LawsDenormChild,
+            groups=DENORM_PROJECTION.groups,
+            denormalize=DENORM_PROJECTION.denormalize,
+            consumer_names={
+                DenormChildSaved: "same.name",
+                DenormParentSaved: "same.name",
+            },
+        )
+    assert refused_dup.value.sandloom_code == "SANDLOOM-B012"
+
+
+@pytest.mark.parametrize("bad_kind", ["delta", "tombstone"])
+def test_denormalized_refuses_delta_and_tombstone_mappers(bad_kind: str) -> None:
+    wrap = delta if bad_kind == "delta" else tombstone
+    with pytest.raises(ProjectionDefinitionError) as refused:
+        Projection(
+            "lawsproj.bad_mapper",
+            key=("tenant_id", "child_id"),
+            model=LawsDenormChild,
+            groups=DENORM_PROJECTION.groups,
+            denormalize=[
+                Denormalized(
+                    snapshot=LawsDenormSnapshot,
+                    snapshot_key=("tenant_id", "parent_id"),
+                    events={
+                        DenormParentSaved: wrap(
+                            lambda e: {"name": e.name, "status": e.status}
+                        )
+                    },
+                    aggregate_key="parent_id",
+                    version_field="version",
+                    snapshot_version_column="version",
+                    version_column="parent_version",
+                    join_on={"parent_id": "parent_id"},
+                    fields={"parent_name": "name", "parent_status": "status"},
+                )
+            ],
+        )
+    assert refused.value.sandloom_code == "SANDLOOM-B012"
+
+
+def test_denormalized_b012_validation_rules() -> None:
+    # snapshot_key must start with tenant_id.
+    with pytest.raises(ProjectionDefinitionError) as bad_key:
+        Projection(
+            "lawsproj.bad_snap_key",
+            key=("tenant_id", "child_id"),
+            model=LawsDenormChild,
+            groups=DENORM_PROJECTION.groups,
+            denormalize=[
+                Denormalized(
+                    snapshot=LawsDenormSnapshot,
+                    snapshot_key=("parent_id",),
+                    events={
+                        DenormParentSaved: full_state(
+                            lambda e: {"name": e.name, "status": e.status}
+                        )
+                    },
+                    aggregate_key="parent_id",
+                    version_field="version",
+                    snapshot_version_column="version",
+                    version_column="parent_version",
+                    join_on={"parent_id": "parent_id"},
+                    fields={"parent_name": "name", "parent_status": "status"},
+                )
+            ],
+        )
+    assert bad_key.value.sandloom_code == "SANDLOOM-B012"
+
+    # Snapshot version column must be nullable (NULL placeholder version).
+    with pytest.raises(ProjectionDefinitionError) as non_null:
+        Projection(
+            "lawsproj.non_null_snap",
+            key=("tenant_id", "child_id"),
+            model=LawsDenormChild,
+            groups=DENORM_PROJECTION.groups,
+            denormalize=[
+                Denormalized(
+                    snapshot=_NonNullableSnapshot,
+                    snapshot_key=("tenant_id", "parent_id"),
+                    events={
+                        DenormParentSaved: full_state(
+                            lambda e: {"name": e.name, "status": e.status}
+                        )
+                    },
+                    aggregate_key="parent_id",
+                    version_field="version",
+                    snapshot_version_column="version",
+                    version_column="parent_version",
+                    join_on={"parent_id": "parent_id"},
+                    fields={"parent_name": "name", "parent_status": "status"},
+                )
+            ],
+        )
+    assert non_null.value.sandloom_code == "SANDLOOM-B012"
+
+    # Denormalized fields cannot collide with SourceGroup.owns.
+    with pytest.raises(ProjectionDefinitionError) as overlap:
+        Projection(
+            "lawsproj.overlap",
+            key=("tenant_id", "child_id"),
+            model=LawsDenormChild,
+            groups=DENORM_PROJECTION.groups,
+            denormalize=[
+                Denormalized(
+                    snapshot=LawsDenormSnapshot,
+                    snapshot_key=("tenant_id", "parent_id"),
+                    events={
+                        DenormParentSaved: full_state(
+                            lambda e: {"name": e.name, "status": e.status}
+                        )
+                    },
+                    aggregate_key="parent_id",
+                    version_field="version",
+                    snapshot_version_column="version",
+                    version_column="parent_version",
+                    join_on={"parent_id": "parent_id"},
+                    fields={"title": "name"},
+                )
+            ],
+        )
+    assert overlap.value.sandloom_code == "SANDLOOM-B012"
+
+
+@pytest.mark.asyncio
+async def test_denorm_decl_placeholder_and_fanout_converge(
+    db_engine: AsyncEngine,
+) -> None:
+    """Declarative Denormalized: child arrives before parent (placeholder with
+    NULL version, no RPC), parent v2 arrives and fans out, late v1 ignored."""
+    await _ensure_denorm_tables(db_engine)
+    sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
+    opener = _committing_opener(sessionmaker)
+    tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
+
+    child_cb = _decl_consumer_cb(
+        DENORM_PROJECTION, DenormChildSaved.channel, opener, name="decl@child-p"
+    )
+    parent_cb = _decl_consumer_cb(
+        DENORM_PROJECTION, DenormParentSaved.channel, opener, name="decl@parent-p"
+    )
+
+    await child_cb(_child_envelope("dc1", tenant_id, parent_id, child_id, version=1))
+    async with sessionmaker() as session:
+        with unscoped():
+            snap = await session.get(LawsDenormSnapshot, (tenant_id, parent_id))
+            row = await session.get(LawsDenormChild, (tenant_id, child_id))
+    assert snap is not None and snap.version is None
+    assert row is not None and row.parent_version is None
+
+    await parent_cb(_parent_envelope("dp2", tenant_id, parent_id, version=2))
+    await parent_cb(_parent_envelope("dp1", tenant_id, parent_id, version=1))
+
+    async with sessionmaker() as session:
+        with unscoped():
+            row = await session.get(LawsDenormChild, (tenant_id, child_id))
+    assert row is not None
+    assert (row.parent_name, row.parent_version) == ("Platform v2", 2)
+
+
+@pytest.mark.asyncio
+async def test_denorm_decl_parent_update_waits_for_uncommitted_child_insert(
+    db_engine: AsyncEngine,
+) -> None:
+    """Declarative Denormalized lock order (snapshot -> rows): a parent update
+    serialises behind an uncommitted child insert holding the snapshot lock."""
+    await _ensure_denorm_tables(db_engine)
+    sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
+    tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
+    inserted = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def held_opener(_name: str) -> AsyncIterator[Any]:
+        async with sessionmaker() as session:
+            with bind_test_uow(session):
+                yield session
+            inserted.set()
+            await release.wait()
+            await session.commit()
+
+    child_cb = _decl_consumer_cb(
+        DENORM_PROJECTION, DenormChildSaved.channel, held_opener, name="decl@child-w"
+    )
+    parent_cb = _decl_consumer_cb(
+        DENORM_PROJECTION,
+        DenormParentSaved.channel,
+        _committing_opener(sessionmaker),
+        name="decl@parent-w",
+    )
+
+    deliveries: list[asyncio.Task[None]] = []
+    try:
+        deliveries.append(
+            asyncio.create_task(
+                child_cb(
+                    _child_envelope("dc1-w", tenant_id, parent_id, child_id, version=1)
+                )
+            )
+        )
+        await asyncio.wait_for(inserted.wait(), timeout=5)
+        parent_task = asyncio.create_task(
+            parent_cb(_parent_envelope("dp2-w", tenant_id, parent_id, version=2))
+        )
+        deliveries.append(parent_task)
+        await asyncio.sleep(0.3)
+        waited = not parent_task.done()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
+    finally:
+        release.set()
+        for task in deliveries:
+            task.cancel()
+
+    assert waited, "declarative parent handler did not serialise behind child tx"
+    async with sessionmaker() as session:
+        with unscoped():
+            row = await session.get(LawsDenormChild, (tenant_id, child_id))
+    assert row is not None
+    assert (row.parent_name, row.parent_version) == ("Platform v2", 2)
+
+
+@pytest.mark.asyncio
+async def test_denorm_decl_rebuild_applies_b_before_a_and_repairs_stale_rows(
+    db_engine: AsyncEngine,
+) -> None:
+    """Rebuild applies B (denormalized snapshot) BEFORE A (primary rows) and
+    repairs a row stuck with stale denormalized fields."""
+    await _ensure_denorm_tables(db_engine)
+    sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
+    tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
+    order: list[str] = []
+
+    async def list_parents(_tid: UUID) -> list[DenormParentSaved]:
+        order.append("B_fetch")
+        return [
+            DenormParentSaved(
+                parent_id=parent_id,
+                tenant_id=tenant_id,
+                name="Platform v3",
+                status="archived",
+                version=3,
+            )
+        ]
+
+    async def list_children(_tid: UUID) -> list[DenormChildSaved]:
+        order.append("A_fetch")
+        return [
+            DenormChildSaved(
+                child_id=child_id,
+                tenant_id=tenant_id,
+                parent_id=parent_id,
+                title="Ship it",
+                status="active",
+                version=1,
+            )
+        ]
+
+    rebuildable = Projection(
+        "lawsproj.denorm_rebuild",
+        key=("tenant_id", "child_id"),
+        model=LawsDenormChild,
+        groups=DENORM_PROJECTION.groups,
+        rebuild_from=list_children,
+        denormalize=[
+            Denormalized(
+                snapshot=LawsDenormSnapshot,
+                snapshot_key=("tenant_id", "parent_id"),
+                events=DENORM_PROJECTION.denormalize[0].events,
+                aggregate_key="parent_id",
+                version_field="version",
+                snapshot_version_column="version",
+                version_column="parent_version",
+                join_on={"parent_id": "parent_id"},
+                fields={"parent_name": "name", "parent_status": "status"},
+                defaults={"name": "", "status": "unknown"},
+                rebuild_from=list_parents,
+            )
+        ],
+    )
+
+    # Seed a stale child row (parent_version=1).
+    async with sessionmaker() as session:
+        with unscoped():
+            session.add(
+                LawsDenormChild(
+                    tenant_id=tenant_id,
+                    child_id=child_id,
+                    title="Ship it",
+                    child_status="active",
+                    child_version=1,
+                    parent_id=parent_id,
+                    parent_name="Platform v1",
+                    parent_status="active",
+                    parent_version=1,
+                )
+            )
+            await session.commit()
+
+    rebuilder = rebuildable.rebuilder()
+    assert rebuilder is not None
+    rebuilder._open = lambda: _committing_opener(sessionmaker)("default")  # type: ignore[method-assign]
+    result = await rebuilder.rebuild_tenant(tenant_id)
+    assert result.rows == 1
+    assert order == ["B_fetch", "A_fetch"]
+
+    async with sessionmaker() as session:
+        with unscoped():
+            row = await session.get(LawsDenormChild, (tenant_id, child_id))
+    assert row is not None
+    assert (row.parent_name, row.parent_status, row.parent_version) == (
+        "Platform v3",
+        "archived",
+        3,
+    )
