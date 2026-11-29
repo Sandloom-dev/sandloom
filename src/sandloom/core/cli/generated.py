@@ -1543,7 +1543,7 @@ def _consumer_plan(
             consumes[entry.name] = {
                 u.name: tuple(u.methods) for u in entry.contracts_consumed
             }
-            reg = getattr(importlib.import_module(entry.name), "register", None)
+            reg = getattr(sys.modules.get(entry.name), "register", None)
             consumes_events[entry.name] = tuple(
                 getattr(reg, "sandloom_consumes_events", ()) or ()
             )

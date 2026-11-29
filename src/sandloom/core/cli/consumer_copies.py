@@ -271,10 +271,12 @@ def importable_providers(
     return found
 
 
-def _contracts_module(package: str) -> tuple[ModuleType | None, str | None]:
-    """``(the package's contracts submodule, why it could not be imported)``:
+def _contracts_module(
+    package: str, sub: str = "contracts"
+) -> tuple[ModuleType | None, str | None]:
+    """``(the package's ``sub`` submodule, why it could not be imported)``:
     ``(None, None)`` for a package with none."""
-    target = f"{package}.contracts"
+    target = f"{package}.{sub}"
     try:
         if importlib.util.find_spec(target) is None:
             return None, None
@@ -387,16 +389,8 @@ def _event_producer_channel(value: Any, package: str) -> str | None:
 
 
 def _events_module(package: str) -> ModuleType | None:
-    target = f"{package}.events"
-    try:
-        if importlib.util.find_spec(target) is None:
-            return None
-    except (ImportError, ValueError):
-        return None
-    try:
-        return importlib.import_module(target)
-    except (ImportError, RuntimeError, ValueError, TypeError, AttributeError):
-        return None
+    module, _why = _contracts_module(package, "events")
+    return module
 
 
 def event_producers_of(package: str) -> dict[str, EventProducer]:
