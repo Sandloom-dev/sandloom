@@ -1,0 +1,3 @@
+### Changed
+
+- **Split the Guarantees & capabilities reference page into domain pages** (reference-guarantees-split). `tools/checks/guarantees.py render` now writes `docs/reference/guarantees.md` as a 37-line index page linking to six domain and status pages under `docs/reference/guarantees/` (`data-and-tenancy`, `events-and-effects`, `security-and-http`, `modules-and-contracts`, `infrastructure-and-operations`, and `gaps-and-infrastructure`), reducing the largest rendered page from 1,806 lines to 420 lines. `tools/checks/guarantees.py check` and `tests/architecture/test_guarantee_ledger.py` verify every split page and require every ledger area to be assigned to a page.
