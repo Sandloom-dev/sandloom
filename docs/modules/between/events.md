@@ -170,37 +170,36 @@ refused ([SANDLOOM-B015](../../reference/error-codes.md#sandloom-b015)).
 
 #### Generated event views
 
-Instead of hand-writing a view class in every consumer, you can import the
-view `sandloom generate` writes for each producer channel:
+Instead of hand-writing a view class in every consumer, import the view
+`sandloom generate` writes for each producer channel:
 
 - **In an application:** `sandloom generate` writes
-  `<app>/shared/events/<channel_stem>.py` (for example,
-  `myapp/shared/events/tasks_task_created_v1.py`) with a single `Event`
-  subclass named after the producer, carrying all of its fields and an
-  explicit `role="view"`. Consumers, projections and sagas import it directly
+  `<app>/shared/events/<channel_stem>.py`, such as
+  `myapp/shared/events/tasks_task_created_v1.py`. Each file holds one `Event`
+  subclass named after the producer, with all its fields and `role="view"`.
+  Consumers import it directly
   (`from myapp.shared.events.tasks_task_created_v1 import TaskCreated`).
-- **In a module distribution:** declare the channels the module consumes in
+- **In a module distribution:** declare the channels in
   `define_module(__name__, consumes_events=["orders.order.created.v1"])`.
   `sandloom generate` writes `<module>/_generated/events/<channel_stem>.py`
   with a provenance header before composition (ADR-0013).
-- Imported generated views never register a producer, cannot call `.publish()`,
-  and are checked for staleness by `sandloom generate --check` / `sandloom test`.
+- Imported generated views never register a producer and cannot call `.publish()`.
+  `sandloom generate --check` and `sandloom test` check them for staleness.
 
 #### Zero-framework alternative: shared abstract base
 
-If you want to share field definitions across several events or views without
-generated files, define an abstract `Event` subclass **without** `channel=`:
+To share field definitions without generated files, define an abstract `Event`
+subclass **without** `channel=`:
 
 ```python
 class TaskPayload(Event):
     task_id: UUID
     tenant_id: UUID
-    title: str
 ```
 
-A subclass without `channel=` is never registered as a producer and cannot be
+A subclass without `channel=` is never registered as a producer. It cannot be
 published or subscribed to directly; concrete producers and views inherit its
-fields and supply their own `channel=`.
+fields and supply `channel=`.
 
 ### Consume
 
