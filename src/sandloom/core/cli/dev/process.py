@@ -91,7 +91,10 @@ def spawn(
     shutdown. ``dev run`` receives the hang-up itself and stops the app server
     (and its background processes) in order. The hang-up is ignored in this
     process only while the child starts: an ignored signal is inherited over
-    ``exec``, a handler is not."""
+    ``exec``, a handler is not. Trade-off: if ``dev run`` itself is killed
+    outright (``SIGKILL``), the app server also ignores a later terminal
+    hang-up and keeps holding the port until the next ``dev run`` of that
+    checkout stops it through the run marker."""
     if sys.platform == "win32":
         return _popen(argv, env=env, cwd=cwd, background=False)
     previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)

@@ -291,7 +291,11 @@ def _composition_root(ctx: Context, env_text: str) -> str:
 
 
 def composition_selection(
-    ctx: Context, env_text: str, checkout: Path | None = None
+    ctx: Context,
+    env_text: str,
+    checkout: Path | None = None,
+    *,
+    command: str = "dev up",
 ) -> CompositionSelection:
     """The driver selection (``DEFAULT_INFRA``) of the app's composition root,
     read in ``checkout`` (default: the repository root) by a child process:
@@ -302,7 +306,7 @@ def composition_selection(
     refusal = (
         f"cannot read DEFAULT_INFRA of the composition root {name!r}: %s. "
         "Fix the import (or SANDLOOM_COMPOSITION_ROOT in .env), then run "
-        "`uv run sandloom dev up` again"
+        f"`uv run sandloom {command}` again"
     )
     try:
         proc = _process.run(
@@ -330,7 +334,7 @@ def composition_selection(
             what += f": {drop_urls(tail)}"
         else:
             what += (
-                " (`uv run sandloom --debug dev up` or `SANDLOOM_DEBUG=1`"
+                f" (`uv run sandloom --debug {command}` or `SANDLOOM_DEBUG=1`"
                 " shows its last error line)"
             )
         raise DevError(refusal % what)
@@ -687,8 +691,10 @@ def stop_leftovers(ctx: Context) -> None:
     # during the wait may have handed its pid to another process.
     recorded = _recorded_children(ctx.root)
     killed: list[int] = []
+    stopped: list[str] = []
     for name, pid in leftovers.items():
         if not pid_alive(pid):
+            stopped.append(f"{name} (pid {pid})")
             continue
         actual = _process.started_at(pid, ctx.environ)
         if (
@@ -704,15 +710,17 @@ def stop_leftovers(ctx: Context) -> None:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
         killed.append(pid)
+        stopped.append(f"{name} (pid {pid})")
     # Bounded: a process in uninterruptible sleep outlasts SIGKILL for a while,
     # and the port check that follows must not wait for it.
     end = time.monotonic() + LEFTOVER_KILL_SECONDS
     while time.monotonic() < end and any(pid_alive(p) for p in killed):
         time.sleep(0.05)
-    ctx.warn(
-        "a previous dev run did not shut down; stopped what it left running: "
-        + ", ".join(f"{name} (pid {pid})" for name, pid in leftovers.items())
-    )
+    if stopped:
+        ctx.warn(
+            "a previous dev run did not shut down; stopped what it left running: "
+            + ", ".join(stopped)
+        )
 
 
 def _sha(text: str) -> str:
@@ -2177,7 +2185,7 @@ def _solo_infra(ctx: Context, env: Mapping[str, str], instance: str) -> str | No
     # The composition's own selection is under INFRA: its worker_pool or its
     # driver counts too. Read (a child process) only when INFRA settled nothing.
     selected = (
-        composition_selection(ctx, _env_text_of(ctx.root), ctx.root)
+        composition_selection(ctx, _env_text_of(ctx.root), ctx.root, command="dev run")
         .infra.get("taskqueue", {})
         .get(instance, {})
     )
