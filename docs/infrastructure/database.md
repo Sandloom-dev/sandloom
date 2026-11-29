@@ -402,8 +402,11 @@ Before production, write the revision against PostgreSQL
 (`sandloom migrate new <module> "<message>"`), where the checks run.
 `sandloom migrate upgrade-all` and `upgrade-core` refuse a chain that does
 not create a model's table or index, before they apply anything
-(SANDLOOM-T002). Production refuses SQLite (SANDLOOM-B029). The generated
-README says the same.
+(SANDLOOM-T002). Production refuses SQLite (SANDLOOM-B029). A generated app's
+`.github/workflows/ci.yml` starts PostgreSQL (`postgres:16`) and runs
+`sandloom test --ci --full` against it by default through the committed
+`.env.test`, so migrations and PostgreSQL-only checks still run in CI even when
+local development uses SQLite. The generated README says the same.
 
 ### The CI lanes
 
