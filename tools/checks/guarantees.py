@@ -6,7 +6,7 @@ that prove it. ``tests/architecture/test_guarantee_ledger.py`` keeps it
 honest (see ``check``); a simplification wave runs the enforcing tests first::
 
     uv run python tools/checks/guarantees.py check      # the gate, standalone
-    uv run python tools/checks/guarantees.py render     # rewrite docs/reference/guarantees.md
+    uv run python tools/checks/guarantees.py render     # rewrite docs/reference/guarantees.md and guarantees/*.md
     uv run python tools/checks/guarantees.py nodeids    # the enforcing backend tests
     uv run python tools/checks/guarantees.py paths      # what to pass to pytest
     uv run pytest -m guarantees $(uv run python tools/checks/guarantees.py paths)
@@ -34,6 +34,7 @@ BACKEND = Path(__file__).resolve().parents[2]
 REPO = BACKEND
 LEDGER = BACKEND / "guarantees.yml"
 REFERENCE = REPO / "docs" / "reference" / "guarantees.md"
+REFERENCE_DIR = REPO / "docs" / "reference" / "guarantees"
 ADR_DIR = REPO / "docs" / "adr"
 #: Where an enforcing test's node id may start (see ``pytest_paths``).
 PYTEST_ROOTS = ("src/", "tests/", "packages/")
@@ -546,6 +547,11 @@ def check(ledger: Ledger | None = None, adr_dir: Path = ADR_DIR) -> list[str]:
         if entry.id in seen:
             problems.append(f"{where}: duplicate id")
         seen[entry.id] = entry.kind
+        area = m["prefix"].split("-", 1)[1]
+        if area not in _AREA_TO_PAGE:
+            problems.append(
+                f"{where}: area {area!r} is not assigned to a page in GUARANTEE_PAGES"
+            )
         numbers.setdefault(m["prefix"], set()).add(int(m["num"]))
         if not entry.statement:
             problems.append(f"{where}: missing statement")
@@ -698,7 +704,115 @@ def _source_problems(where: str, source: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Reference page
+# Reference pages
+
+_GENERATED_BANNER = (
+    "<!-- GENERATED from guarantees.yml by "
+    "`uv run python tools/checks/guarantees.py render` — do not edit by hand. -->"
+)
+
+
+@dataclass(frozen=True)
+class GuaranteePage:
+    """One domain page under ``docs/reference/guarantees/``."""
+
+    slug: str
+    title: str
+    summary: str
+    areas: tuple[str, ...]
+
+
+GUARANTEE_PAGES: tuple[GuaranteePage, ...] = (
+    GuaranteePage(
+        slug="data-and-tenancy",
+        title="Data, tenancy & units",
+        summary="Tenant isolation, RLS, units of work, module stores and migrations.",
+        areas=("TENANT", "RLS", "UOW", "UNIT", "MSTORE", "MIGRATE"),
+    ),
+    GuaranteePage(
+        slug="events-and-effects",
+        title="Events, effects & sagas",
+        summary=(
+            "Outbox, inbox, idempotency, commands, events, projections, tasks and sagas."
+        ),
+        areas=(
+            "OUTBOX",
+            "EFFECT",
+            "INBOX",
+            "CMD",
+            "IDEM",
+            "TASK",
+            "WINDOW",
+            "EVENT",
+            "SAGA",
+            "PROJ",
+            "WORKER",
+        ),
+    ),
+    GuaranteePage(
+        slug="security-and-http",
+        title="Security, HTTP & billing",
+        summary=(
+            "Authentication, revocation, route policy, authorization, audit, HTTP and billing."
+        ),
+        areas=(
+            "AUTH",
+            "REVOKE",
+            "BLOCK",
+            "OPCLASS",
+            "ROUTE",
+            "SENS",
+            "AUTHZ",
+            "GUARD",
+            "HTTP",
+            "AUDIT",
+            "BILLING",
+        ),
+    ),
+    GuaranteePage(
+        slug="modules-and-contracts",
+        title="Modules, contracts & RPC",
+        summary=(
+            "Contracts, compatibility, service RPC, module isolation, kernel layers, SDK and codegen."
+        ),
+        areas=(
+            "CONTRACT",
+            "COMPAT",
+            "RPC",
+            "MODULE",
+            "KERNEL",
+            "SDK",
+            "DECL",
+            "SPLIT",
+            "GEN",
+        ),
+    ),
+    GuaranteePage(
+        slug="infrastructure-and-operations",
+        title="Infrastructure, config & operations",
+        summary=(
+            "Infra drivers, configuration, profiles, accepted risks, ops, deploy, observability and testing."
+        ),
+        areas=(
+            "INFRA",
+            "CONFIG",
+            "PROFILE",
+            "RISK",
+            "OPS",
+            "DEPLOY",
+            "OBS",
+            "CONSOLE",
+            "TEST",
+        ),
+    ),
+)
+
+_AREA_TO_PAGE: dict[str, GuaranteePage] = {
+    area: page for page in GUARANTEE_PAGES for area in page.areas
+}
+
+STATUS_PAGE_SLUG = "gaps-and-infrastructure"
+STATUS_PAGE_TITLE = "Gaps, removed & infrastructure"
 
 
 def _md(text: str) -> str:
@@ -711,65 +825,100 @@ def _id(entry_id: str) -> str:
     return f'<span class="sl-id">{entry_id}</span>'
 
 
-def render(ledger: Ledger | None = None) -> str:
-    ledger = ledger or load()
-    entries = ledger.entries
+def _entry_area(entry: Entry) -> str:
+    return entry.id.rsplit("-", 1)[0].split("-", 1)[1]
+
+
+def _render_entry_group(title: str, group: list[Entry]) -> list[str]:
+    if not group:
+        return []
+    lines: list[str] = [f"## {title}", ""]
+    prefixes: dict[str, list[Entry]] = {}
+    for entry in group:
+        prefixes.setdefault(entry.id.rsplit("-", 1)[0], []).append(entry)
+    for prefix, items in prefixes.items():
+        lines += [
+            f"### {prefix}",
+            "",
+            "| Id | Statement | Enforced by |",
+            "| --- | --- | --- |",
+        ]
+        for entry in items:
+            enforcement: list[str] = []
+            enforcement += [f"`{_short(t)}`" for t in entry.tests]
+            enforcement += [f"rule `{r}`" for r in entry.rules]
+            enforcement += [f"import contract `{c}`" for c in entry.import_contracts]
+            if entry.gap:
+                enforcement.append(f"**gap ({entry.gap_size})**: {_md(entry.gap)}")
+            lines.append(
+                f"| {_id(entry.id)} | {_md(entry.statement)} | {'<br>'.join(enforcement)} |"
+            )
+        lines.append("")
+    return lines
+
+
+def _render_domain_page(page: GuaranteePage, entries: list[Entry]) -> str:
     guarantees = [e for e in entries if e.kind == "guarantee"]
     capabilities = [e for e in entries if e.kind == "capability"]
     gaps = [e for e in entries if e.gap]
     lines = [
         "---",
-        "title: Guarantees & Capabilities",
+        f"title: {page.title}",
         "---",
         "",
-        "<!-- GENERATED from guarantees.yml by "
-        "`uv run python tools/checks/guarantees.py render` — do not edit by hand. -->",
+        _GENERATED_BANNER,
         "",
-        "# Guarantees & capabilities ledger",
+        f"# {page.title}",
         "",
-        "Every guarantee Sandloom promises and every capability a user can rely on, with the",
-        "tests, `sandloom check` rules and import contracts that prove it. The ledger",
-        "(`guarantees.yml`) is a CI gate "
-        "(`tests/architecture/test_guarantee_ledger.py`): an enforcing test that",
-        "disappears, an entry deleted without a `removed:` record, or a new ADR section",
-        "without an entry fails the build.",
+        f"{page.summary} Part of the [Guarantees & capabilities ledger](../guarantees.md).",
         "",
         f"**{len(guarantees)} guarantees, {len(capabilities)} capabilities, "
         f"{len(gaps)} recorded gaps.**",
         "",
-        "Run exactly the enforcing tests (from the repository root):",
+    ]
+    lines += _render_entry_group("Guarantees", guarantees)
+    lines += _render_entry_group("Capabilities", capabilities)
+    lines += ["## Sources", "", "| Id | Source |", "| --- | --- |"]
+    for entry in entries:
+        lines.append(
+            f"| {_id(entry.id)} | {'<br>'.join(_md(s) for s in entry.sources)} |"
+        )
+    lines += [
         "",
-        "```bash",
-        f"uv run pytest -m guarantees {' '.join(pytest_paths(ledger))}",
-        "```",
+        "## Related reading",
+        "",
+        "- [Guarantees & capabilities overview](../guarantees.md)",
+        f"- [{STATUS_PAGE_TITLE}]({STATUS_PAGE_SLUG}.md)",
+        "- [Guarantee boundaries](../../advanced/guarantees.md)",
+        "- [Error catalogue](../error-codes.md)",
         "",
     ]
-    for title, group in (("Guarantees", guarantees), ("Capabilities", capabilities)):
-        lines += [f"## {title}", ""]
-        prefixes: dict[str, list[Entry]] = {}
-        for entry in group:
-            prefixes.setdefault(entry.id.rsplit("-", 1)[0], []).append(entry)
-        for prefix, items in prefixes.items():
-            lines += [
-                f"### {prefix}",
-                "",
-                "| Id | Statement | Enforced by |",
-                "| --- | --- | --- |",
-            ]
-            for entry in items:
-                enforcement: list[str] = []
-                enforcement += [f"`{_short(t)}`" for t in entry.tests]
-                enforcement += [f"rule `{r}`" for r in entry.rules]
-                enforcement += [
-                    f"import contract `{c}`" for c in entry.import_contracts
-                ]
-                if entry.gap:
-                    enforcement.append(f"**gap ({entry.gap_size})**: {_md(entry.gap)}")
-                lines.append(
-                    f"| {_id(entry.id)} | {_md(entry.statement)} | {'<br>'.join(enforcement)} |"
-                )
-            lines.append("")
-    lines += ["## Gaps", ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_status_page(ledger: Ledger) -> str:
+    entries = ledger.entries
+    gaps = [e for e in entries if e.gap]
+    rows = [(rest, entry) for entry in entries for rest in entry.rests_on]
+    rows.sort(key=lambda row: (row[0].capability, row[0].instance))
+    lines = [
+        "---",
+        f"title: {STATUS_PAGE_TITLE}",
+        "---",
+        "",
+        _GENERATED_BANNER,
+        "",
+        f"# {STATUS_PAGE_TITLE}",
+        "",
+        "Open gaps, removed entries and the infrastructure capability matrix for the "
+        "[Guarantees & capabilities ledger](../guarantees.md).",
+        "",
+        f"**{len(gaps)} recorded gaps, {len(ledger.removed)} removed entries, "
+        f"{len(rows)} infrastructure requirements.**",
+        "",
+        "## Gaps",
+        "",
+    ]
     if gaps:
         lines += ["| Id | Size | Missing |", "| --- | --- | --- |"]
         for entry in sorted(
@@ -799,8 +948,10 @@ def render(ledger: Ledger | None = None) -> str:
             )
     else:
         lines.append("Nothing has been removed.")
-    lines += ["", "## Infrastructure", ""]
     lines += [
+        "",
+        "## Infrastructure",
+        "",
         "The infra capability each guarantee rests on, grouped by capability",
         "(and instance): the operations it calls and the features the driver must",
         "declare (`without` names a feature that must be absent). An id that is not",
@@ -809,8 +960,6 @@ def render(ledger: Ledger | None = None) -> str:
         "| Capability (instance) | Id | Operations | Features | Note |",
         "| --- | --- | --- | --- | --- |",
     ]
-    rows = [(rest, entry) for entry in entries for rest in entry.rests_on]
-    rows.sort(key=lambda row: (row[0].capability, row[0].instance))
     for rest, entry in rows:
         name = f"`{rest.capability}`" + (
             f" (`{rest.instance}`)" if rest.instance else ""
@@ -822,12 +971,73 @@ def render(ledger: Ledger | None = None) -> str:
             f"| {', '.join(f'`{_md(o)}`' for o in rest.operations)} "
             f"| {', '.join(features)} | {_md(rest.note)} |"
         )
-    lines += ["", "## Sources", ""]
-    lines += ["| Id | Source |", "| --- | --- |"]
-    for entry in entries:
+    lines += [
+        "",
+        "## Related reading",
+        "",
+        "- [Guarantees & capabilities overview](../guarantees.md)",
+        "- [Guarantee boundaries](../../advanced/guarantees.md)",
+        "- [Error catalogue](../error-codes.md)",
+        "",
+    ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_index_page(ledger: Ledger, by_page: dict[str, list[Entry]]) -> str:
+    entries = ledger.entries
+    guarantees = [e for e in entries if e.kind == "guarantee"]
+    capabilities = [e for e in entries if e.kind == "capability"]
+    gaps = [e for e in entries if e.gap]
+    infra_count = sum(len(e.rests_on) for e in entries)
+    lines = [
+        "---",
+        "title: Guarantees & Capabilities",
+        "---",
+        "",
+        _GENERATED_BANNER,
+        "",
+        "# Guarantees & capabilities ledger",
+        "",
+        "Every guarantee Sandloom promises and every capability a user can rely on, with the",
+        "tests, `sandloom check` rules and import contracts that prove it. The ledger",
+        "(`guarantees.yml`) is a CI gate "
+        "(`tests/architecture/test_guarantee_ledger.py`): an enforcing test that",
+        "disappears, an entry deleted without a `removed:` record, or a new ADR section",
+        "without an entry fails the build.",
+        "",
+        f"**{len(guarantees)} guarantees, {len(capabilities)} capabilities, "
+        f"{len(gaps)} recorded gaps.**",
+        "",
+        "Run exactly the enforcing tests (from the repository root):",
+        "",
+        "```bash",
+        f"uv run pytest -m guarantees {' '.join(pytest_paths(ledger))}",
+        "```",
+        "",
+        "## Ledger sections",
+        "",
+        "| Section | Prefixes | Entries |",
+        "| --- | --- | --- |",
+    ]
+    for page in GUARANTEE_PAGES:
+        page_entries = by_page[page.slug]
+        g_count = sum(1 for e in page_entries if e.kind == "guarantee")
+        c_count = sum(1 for e in page_entries if e.kind == "capability")
+        seen_prefixes: list[str] = []
+        for entry in page_entries:
+            prefix = entry.id.rsplit("-", 1)[0]
+            if prefix not in seen_prefixes:
+                seen_prefixes.append(prefix)
+        prefix_list = ", ".join(f"`{p}`" for p in seen_prefixes)
         lines.append(
-            f"| {_id(entry.id)} | {'<br>'.join(_md(s) for s in entry.sources)} |"
+            f"| [{page.title}](guarantees/{page.slug}.md) | {prefix_list} "
+            f"| {g_count} guarantees, {c_count} capabilities |"
         )
+    lines.append(
+        f"| [{STATUS_PAGE_TITLE}](guarantees/{STATUS_PAGE_SLUG}.md) "
+        "| Gaps, removed, `rests_on` "
+        f"| {len(gaps)} gaps, {len(ledger.removed)} removed, {infra_count} infra rows |"
+    )
     lines += [
         "",
         "## Related reading",
@@ -837,6 +1047,71 @@ def render(ledger: Ledger | None = None) -> str:
         "",
     ]
     return "\n".join(lines).rstrip() + "\n"
+
+
+def render_pages(ledger: Ledger | None = None) -> dict[Path, str]:
+    """Every generated guarantee reference page (index + per-domain + status)."""
+    ledger = ledger or load()
+    by_page: dict[str, list[Entry]] = {page.slug: [] for page in GUARANTEE_PAGES}
+    for entry in ledger.entries:
+        page = _AREA_TO_PAGE.get(_entry_area(entry))
+        if page is None:
+            raise ValueError(
+                f"{entry.id}: area {_entry_area(entry)!r} is not in GUARANTEE_PAGES"
+            )
+        by_page[page.slug].append(entry)
+
+    pages: dict[Path, str] = {REFERENCE: _render_index_page(ledger, by_page)}
+    for page in GUARANTEE_PAGES:
+        pages[REFERENCE_DIR / f"{page.slug}.md"] = _render_domain_page(
+            page, by_page[page.slug]
+        )
+    pages[REFERENCE_DIR / f"{STATUS_PAGE_SLUG}.md"] = _render_status_page(ledger)
+    return pages
+
+
+def render(ledger: Ledger | None = None) -> str:
+    """The index page (`docs/reference/guarantees.md`)."""
+    return render_pages(ledger)[REFERENCE]
+
+
+def write_rendered(ledger: Ledger | None = None) -> list[Path]:
+    """Write every generated guarantee reference page and remove stale ones."""
+    pages = render_pages(ledger)
+    REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+    for path, content in pages.items():
+        path.write_text(content, encoding="utf-8")
+    for existing in sorted(REFERENCE_DIR.glob("*.md")):
+        if existing not in pages:
+            existing.unlink()
+    return sorted(pages)
+
+
+def check_rendered(ledger: Ledger | None = None) -> list[str]:
+    """Problems in the rendered reference pages (empty list = fresh)."""
+    pages = render_pages(ledger)
+    problems: list[str] = []
+    for path, expected in sorted(pages.items()):
+        rel = path.relative_to(REPO).as_posix()
+        if not path.is_file():
+            problems.append(
+                f"{rel} is missing — run `uv run python tools/checks/guarantees.py render`"
+            )
+            continue
+        actual = path.read_text(encoding="utf-8")
+        if actual != expected:
+            problems.append(
+                f"{rel} is stale — run `uv run python tools/checks/guarantees.py render`"
+            )
+    if REFERENCE_DIR.is_dir():
+        for existing in sorted(REFERENCE_DIR.glob("*.md")):
+            if existing not in pages:
+                rel = existing.relative_to(REPO).as_posix()
+                problems.append(
+                    f"{rel} is stale (no longer generated) — run "
+                    "`uv run python tools/checks/guarantees.py render`"
+                )
+    return problems
 
 
 def _short(nodeid: str) -> str:
@@ -851,8 +1126,10 @@ def _short(nodeid: str) -> str:
 
 def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "check"
-    if cmd == "check":
+    if cmd in ("check", "--check"):
         problems = check()
+        if not problems:
+            problems = check_rendered()
         for p in problems:
             print(p)
         if not problems:
@@ -860,8 +1137,14 @@ def main(argv: list[str]) -> int:
             print(f"ledger ok: {len(ledger.entries)} entries")
         return 1 if problems else 0
     if cmd == "render":
-        REFERENCE.write_text(render(), encoding="utf-8")
-        print(f"wrote {REFERENCE.relative_to(REPO)}")
+        if "--check" in argv[1:]:
+            problems = check_rendered()
+            for p in problems:
+                print(p)
+            return 1 if problems else 0
+        written = write_rendered()
+        for path in written:
+            print(f"wrote {path.relative_to(REPO)}")
         return 0
     if cmd == "nodeids":
         print("\n".join(backend_nodeids(load())))

@@ -89,6 +89,7 @@ GENERATED_PREFIXES = (
     "docs/reference/configuration-tiers.md",  # tools/docs/gen_config_reference.py
     "docs/reference/routes.md",  # tools/docs/gen_reference_pages.py
     "docs/reference/guarantees.md",  # tools/checks/guarantees.py render
+    "docs/reference/guarantees/",  # tools/checks/guarantees.py render
 )
 _GENERATED_HEADER = re.compile(r"^\s*<!--\s*generated\b", re.IGNORECASE)
 

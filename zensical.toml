@@ -214,6 +214,12 @@ Reference = [
     "reference/routes.md",
     "reference/event-contracts.md",
     "reference/guarantees.md",
+    "reference/guarantees/data-and-tenancy.md",
+    "reference/guarantees/events-and-effects.md",
+    "reference/guarantees/security-and-http.md",
+    "reference/guarantees/modules-and-contracts.md",
+    "reference/guarantees/infrastructure-and-operations.md",
+    "reference/guarantees/gaps-and-infrastructure.md",
 ]
 Optional = [
     "contributing/index.md",
@@ -460,7 +466,15 @@ Reference = [
     { "Configuration tiers" = "reference/configuration-tiers.md" },
     { Routes = "reference/routes.md" },
     { "Event contracts" = "reference/event-contracts.md" },
-    { "Guarantees and capabilities" = "reference/guarantees.md" },
+    { "Guarantees and capabilities" = [
+        { Overview = "reference/guarantees.md" },
+        { "Data, tenancy & units" = "reference/guarantees/data-and-tenancy.md" },
+        { "Events, effects & sagas" = "reference/guarantees/events-and-effects.md" },
+        { "Security, HTTP & billing" = "reference/guarantees/security-and-http.md" },
+        { "Modules, contracts & RPC" = "reference/guarantees/modules-and-contracts.md" },
+        { "Infrastructure, config & operations" = "reference/guarantees/infrastructure-and-operations.md" },
+        { "Gaps, removed & infrastructure" = "reference/guarantees/gaps-and-infrastructure.md" },
+    ] },
 ]
 
 [[project.nav]]

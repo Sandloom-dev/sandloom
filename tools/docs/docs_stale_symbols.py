@@ -149,6 +149,7 @@ EXEMPT_PREFIXES = (
     # code docstrings and error-code texts (sandloom.core, sandloom.sdk); stale names
     # there are fixed in the source, which `sandloom docs` / the hooks regenerate.
     "docs/reference/guarantees.md",
+    "docs/reference/guarantees/",
     "docs/reference/sdk/",
     "docs/reference/error-codes.md",
     # An old -> new mapping by design, and history.

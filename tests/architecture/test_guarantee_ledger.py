@@ -11,7 +11,8 @@ prove it (``tools/checks/guarantees.py`` holds the checker). This test fails whe
   ``adr_sections`` does not map to ledger ids (or mark ``informational``) — a
   new ADR, or a new section of one, needs its ledger entries in the same change;
 - an entry has no enforcement and is not recorded as a ``gap``;
-- ``docs/reference/guarantees.md`` is stale (regenerate with
+- ``docs/reference/guarantees.md`` or any page under
+  ``docs/reference/guarantees/`` is stale (regenerate with
   ``uv run python tools/checks/guarantees.py render``).
 
 A change that removes or infers a declaration keeps this green and shows the
@@ -65,12 +66,35 @@ def test_ledger_is_green() -> None:
 
 
 def test_reference_page_is_fresh() -> None:
-    expected = ledger_mod.render()
-    actual = ledger_mod.REFERENCE.read_text(encoding="utf-8")
-    assert actual == expected, (
-        "docs/reference/guarantees.md is stale — run "
-        "`uv run python tools/checks/guarantees.py render`"
+    problems = ledger_mod.check_rendered()
+    assert not problems, "\n".join(problems)
+
+
+def test_guarantee_pages_cover_every_area_without_duplicates() -> None:
+    seen: list[str] = [
+        area for page in ledger_mod.GUARANTEE_PAGES for area in page.areas
+    ]
+    assert len(seen) == len(set(seen)), "duplicate area in GUARANTEE_PAGES"
+    pages = ledger_mod.render_pages()
+    assert ledger_mod.REFERENCE in pages
+    for page in ledger_mod.GUARANTEE_PAGES:
+        assert ledger_mod.REFERENCE_DIR / f"{page.slug}.md" in pages
+    assert ledger_mod.REFERENCE_DIR / f"{ledger_mod.STATUS_PAGE_SLUG}.md" in pages
+
+
+def test_detects_unmapped_guarantee_area(raw: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(raw)
+    mutated["guarantees"].append(
+        {
+            "id": "G-UNMAPPED-01",
+            "statement": "synthetic entry for an area not in GUARANTEE_PAGES",
+            "sources": ["docs/reference/guarantees.md"],
+            "gap": "test",
+            "gap_size": "S",
+        }
     )
+    mutated["issued"]["G-UNMAPPED"] = 1
+    assert any("is not assigned to a page" in p for p in _problems(mutated))
 
 
 def test_ledger_is_not_empty(raw: dict[str, Any]) -> None:
