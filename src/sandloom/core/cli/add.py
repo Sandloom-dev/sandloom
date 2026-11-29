@@ -1365,25 +1365,53 @@ class _ProducerField:
     default: str | None = None
 
 
-_SCALAR_DEFAULTS: dict[str, type] = {"str": str, "int": int, "float": float}
+_SCALAR_DEFAULTS: dict[str, type] = {"str": str, "int": int}
 
 
 def _schema_default(kind: str, spec: dict[str, Any]) -> str | None:
     """A JSON-schema ``default`` as Python source, only for the scalar kinds
-    whose literal is the same text; anything else is computed."""
+    whose literal is the same text; anything else cannot be copied."""
     if "default" not in spec:
         return None
     value = spec["default"]
     if kind == "bool":
         return repr(value) if isinstance(value, bool) else None
+    if kind == "float":
+        return repr(float(value)) if type(value) in (int, float) else None
     scalar = _SCALAR_DEFAULTS.get(kind)
     if scalar is not None and type(value) is scalar:
         return repr(value)
     return None
 
 
+def _field_call_default(node: ast.expr) -> ast.expr | None:
+    """The default expression of a ``Field(...)`` call, else ``None``."""
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    name = (
+        func.id
+        if isinstance(func, ast.Name)
+        else func.attr
+        if isinstance(func, ast.Attribute)
+        else None
+    )
+    if name != "Field":
+        return None
+    for kw in node.keywords:
+        if kw.arg == "default":
+            return kw.value
+    if node.args:
+        return node.args[0]
+    return None
+
+
 def _literal_default(node: ast.expr) -> str | None:
-    """The source of a default that is a plain literal; ``None`` otherwise."""
+    """The source of a default that is a plain literal (or ``Field(default=...)``
+    with one); ``None`` otherwise."""
+    target = _field_call_default(node)
+    if target is not None:
+        node = target
     try:
         ast.literal_eval(node)
     except (ValueError, TypeError):  # not a literal; an unhashable set member
@@ -1431,13 +1459,14 @@ def _producer_fields(where: Layout, channel: str) -> tuple[list[_ProducerField],
                 if spec.get("format") == "uuid"
                 else names.get(spec.get("type"), "str")
             )
+            defaulted = prop not in required and "default" in spec
             fields.append(
                 _ProducerField(
                     prop,
                     kind,
                     prop in required,
-                    prop not in required,
-                    None if prop in required else _schema_default(kind, spec),
+                    defaulted,
+                    _schema_default(kind, spec) if defaulted else None,
                 )
             )
         return fields, exported.name
@@ -1453,12 +1482,14 @@ def _view_of_producer(
     without one is refused; a producer class makes all its fields required). A
     defaulted field is written with the producer's default (a view field
     without one is SANDLOOM-C025); one whose default is computed cannot be
-    written, so the generator refuses. ``--field`` may only name fields the
-    producer sends (a field it does not send is required in the view, and every
-    payload of the channel then fails), and narrows the optional ones of a
-    hand-written schema. With no ``--field``, all the producer's fields;
-    ``skipped`` names the optional ones whose computed default cannot be copied
-    (a view may leave an optional field out)."""
+    written, so the generator refuses. An optional property of a hand-written
+    exported schema with no ``default`` key becomes ``T | None = None``.
+    ``--field`` may only name fields the producer sends with a matching type
+    (a field it does not send fails every payload, and a different type fails
+    SANDLOOM-C025), and narrows the optional ones of a hand-written schema.
+    With no ``--field``, all the producer's fields; ``skipped`` names the
+    optional ones whose default cannot be copied (a view may leave an optional
+    field out)."""
     by_name = {field.name: field for field in found}
     unknown = [name for name, _ in given if name not in by_name]
     if unknown:
@@ -1467,6 +1498,21 @@ def _view_of_producer(
             f"{'it' if len(unknown) == 1 else 'them'}; its fields are "
             f"{', '.join(by_name)}. A view field the producer never sends fails "
             "every payload of the channel: add it to the event first"
+        )
+    mismatched = [
+        (name, annotation, by_name[name].annotation)
+        for name, annotation in given
+        if annotation != by_name[name].annotation
+    ]
+    if mismatched:
+        parts = [
+            f"{name} is {expected} in {source}, not {got}"
+            for name, got, expected in mismatched
+        ]
+        raise GeneratorError(
+            f"--field {', '.join(f'{n}:{g}' for n, g, _ in mismatched)}: "
+            f"{'; '.join(parts)}. Drop --field or match the producer's type "
+            "(a different type fails SANDLOOM-C025)"
         )
     named = dict(given)
     view: list[tuple[str, str, str | None]] = []
@@ -1479,20 +1525,21 @@ def _view_of_producer(
                 "requires the field and a view field needs a default "
                 "(SANDLOOM-C025). Write the view by hand"
             )
-        if not field.required and field.default is None:
+        if not field.required and field.defaulted and field.default is None:
             if field.name in named:
                 raise GeneratorError(
-                    f"--field {field.name}: the producer ({source}) computes its "
-                    "default, which a generated view cannot copy; write the field "
-                    "in the view by hand, with its default"
+                    f"--field {field.name}: the producer ({source}) gives it a "
+                    "default a generated view cannot copy; write the field in "
+                    "the view by hand, with its default"
                 )
             if not named:
                 skipped.append(field.name)
             continue
         if field.required or field.name in named or not named:
-            view.append(
-                (field.name, named.get(field.name, field.annotation), field.default)
-            )
+            if not field.required and not field.defaulted:
+                view.append((field.name, f"{field.annotation} | None", "None"))
+            else:
+                view.append((field.name, field.annotation, field.default))
     return view, skipped
 
 
@@ -1564,7 +1611,11 @@ def add_consumer(
         + '    """Runs once per event (durable), with the event\'s tenant bound."""\n'
     )
     imports = sorted(
-        {imp for _, a, _ in view_fields if (imp := FIELD_TYPES.get(a, ("", None))[1])}
+        {
+            imp
+            for _, a, _ in view_fields
+            if (imp := FIELD_TYPES.get(a.removesuffix(" | None"), ("", None))[1])
+        }
     )
     path = directory / "consumers.py"
     needed = [*imports, "from sandloom.sdk import Event, on"]
@@ -1613,7 +1664,7 @@ def _consumer_test(cls: str, handler: str, view_fields: list[tuple[str, str]]) -
     arguments: list[str] = []
     marked = False
     for field, annotation in view_fields:
-        sample = _SAMPLES.get(annotation)
+        sample = _SAMPLES.get(annotation.removesuffix(" | None"))
         if sample is None:  # a type with no sample: marked, never guessed
             arguments.append(f"{field}=None,  # a {annotation} value for {field}")
             marked = True

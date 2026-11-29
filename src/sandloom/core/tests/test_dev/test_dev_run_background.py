@@ -1301,8 +1301,95 @@ def test_a_leftover_that_is_another_process_by_the_time_of_the_kill_is_spared(
     commands.stop_leftovers(ctx)
     assert len(calls) == 2  # once to name it, once before the kill
     assert stubborn.poll() is None
-    warning = _err(ctx)
-    assert f"worker (pid {stubborn.pid})" in warning and "left alone" in warning
+    lines = _err(ctx).splitlines()
+    assert len(lines) == 1
+    assert f"worker (pid {stubborn.pid})" in lines[0] and "left alone" in lines[0]
+    assert "stopped what it left running" not in _err(ctx)
+
+
+def test_the_stopped_line_lists_only_leftovers_that_were_actually_stopped(
+    ctx: commands.Context,
+    sleepers: Callable[..., subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one leftover is stopped and another is spared on the pre-SIGKILL
+    recheck, the final summary names only the one that was stopped."""
+    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.3)
+    spared = sleepers(ignore_sigterm=True)
+    stopped = sleepers()
+    _write_marker(
+        ctx,
+        {
+            "worker": (spared.pid, _started(spared)),
+            "beat": (stopped.pid, _started(stopped)),
+        },
+    )
+    real = process.started_at
+    spared_checks = 0
+
+    def reused(pid: int, env: object) -> float | None:
+        nonlocal spared_checks
+        found = real(pid, os.environ)
+        if pid == spared.pid:
+            spared_checks += 1
+            return found if spared_checks == 1 else (found or 0) - 3600
+        return found
+
+    monkeypatch.setattr(process, "started_at", reused)
+    commands.stop_leftovers(ctx)
+    assert spared.poll() is None
+    _eventually(lambda: stopped.poll() is not None, "the stopped beat")
+    lines = _err(ctx).splitlines()
+    assert len(lines) == 2
+    assert f"worker (pid {spared.pid})" in lines[0] and "left alone" in lines[0]
+    assert lines[1].startswith(
+        "warning: a previous dev run did not shut down; stopped what it left running: "
+    )
+    assert f"beat (pid {stopped.pid})" in lines[1]
+    assert f"worker (pid {spared.pid})" not in lines[1]
+
+
+def test_stop_leftovers_waits_for_the_killed_pid_to_exit(
+    ctx: commands.Context,
+    sleepers: Callable[..., subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After SIGKILL, ``stop_leftovers`` waits until the process is gone before
+    returning to the port check that follows."""
+    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.2)
+    monkeypatch.setattr(commands, "LEFTOVER_KILL_SECONDS", 5.0)
+    stubborn = sleepers(ignore_sigterm=True)
+    _write_marker(ctx, {"worker": (stubborn.pid, _started(stubborn))})
+
+    real_kill = os.kill
+    real_alive = commands.pid_alive
+    killed = False
+    post_kill_polls = 0
+    lingering_polls = 3
+
+    def spy_kill(pid: int, sig: int) -> None:
+        nonlocal killed
+        real_kill(pid, sig)
+        if pid == stubborn.pid and sig == signal.SIGKILL:
+            killed = True
+
+    def spy_alive(pid: int) -> bool:
+        nonlocal post_kill_polls
+        if killed and pid == stubborn.pid:
+            post_kill_polls += 1
+            if post_kill_polls <= lingering_polls:
+                return True
+        return real_alive(pid)
+
+    monkeypatch.setattr(os, "kill", spy_kill)
+    monkeypatch.setattr(commands, "pid_alive", spy_alive)
+    commands.stop_leftovers(ctx)
+
+    assert killed
+    assert post_kill_polls > lingering_polls
+    assert not real_alive(stubborn.pid)
+    _eventually(lambda: stubborn.poll() is not None, "the kill")
+    assert stubborn.returncode == -signal.SIGKILL
 
 
 def test_the_wait_after_a_kill_is_bounded(
