@@ -5008,6 +5008,10 @@
       "kind": "function",
       "signature": "(stmt:POSITIONAL_OR_KEYWORD|Any, model:POSITIONAL_OR_KEYWORD|Any) -> Any"
     },
+    "scoped_text": {
+      "kind": "function",
+      "signature": "(sql:POSITIONAL_OR_KEYWORD|str, param:KEYWORD_ONLY|str='tenant_id', params:VAR_KEYWORD|Any) -> TextClause"
+    },
     "tenant_filter": {
       "kind": "function",
       "signature": "(model:POSITIONAL_OR_KEYWORD|Any) -> Any"

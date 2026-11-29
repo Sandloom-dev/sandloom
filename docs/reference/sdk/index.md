@@ -104,7 +104,7 @@ These 12 names are what a saga, a projection or a task needs. A business module 
 | [`sandloom.sdk.sagas`](sagas.md) | 0 | 5 | 16 |  |
 | [`sandloom.sdk.security`](security.md) | 0 | 0 | 26 |  |
 | [`sandloom.sdk.tasks`](tasks.md) | 0 | 2 | 5 |  |
-| [`sandloom.sdk.tenant`](tenant.md) | 1 | 0 | 8 |  |
+| [`sandloom.sdk.tenant`](tenant.md) | 1 | 0 | 9 |  |
 | [`sandloom.sdk.testing`](testing.md) | 4 | 0 | 87 |  |
 | [`sandloom.sdk.testing.fixtures`](testing/fixtures.md) | 0 | 0 | 31 |  |
 | [`sandloom.sdk.testing.plugin`](testing/plugin.md) | 1 | 0 | 18 |  |

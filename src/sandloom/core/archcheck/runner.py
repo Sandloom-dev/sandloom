@@ -550,7 +550,12 @@ def _layer_violations(
 PerFile = Callable[[Path], list[str]]
 
 
-def _per_module_rules(rules: ArchRules, module: str) -> dict[str, PerFile]:
+def _per_module_rules(
+    rules: ArchRules,
+    module: str,
+    *,
+    tenant_tables: frozenset[str] | None = None,
+) -> dict[str, PerFile]:
     modules = rules.business_modules()
     package = rules.modules_package
     roots = rules.model_roots
@@ -563,7 +568,7 @@ def _per_module_rules(rules: ArchRules, module: str) -> dict[str, PerFile]:
         "unsafe-tenant-sql": lambda p: (
             []
             if "migrations" in p.relative_to(rules.modules_path / module).parts
-            else az.find_unsafe_tenant_sql(p)
+            else az.find_unsafe_tenant_sql(p, tenant_tables=tenant_tables)
         ),
         "yield-inside-unscoped": az.find_yield_inside_unscoped,
         # a migration builds no engine either: the kernel runs it on its own
@@ -629,10 +634,21 @@ def run_checks(  # noqa: C901
     if "tenant-scoped-models" in selected:
         violations += check_tenant_scoped_models(rules)
     violations += _api10_tree_checks(rules, selected)
+    tenant_tables: frozenset[str] | None = None
+    if "unsafe-tenant-sql" in selected:
+        tenant_tables = az.collect_tenant_tables(
+            py
+            for mod in rules.business_modules()
+            for py in iter_module_files(rules, mod, skip_migrations=True)
+        )
     for module in rules.business_modules():
         violations += _module_level_checks(rules, module, selected)
         per_file = {
-            k: v for k, v in _per_module_rules(rules, module).items() if k in selected
+            k: v
+            for k, v in _per_module_rules(
+                rules, module, tenant_tables=tenant_tables
+            ).items()
+            if k in selected
         }
         for py in iter_module_files(rules, module):
             for rule, analyzer in per_file.items():

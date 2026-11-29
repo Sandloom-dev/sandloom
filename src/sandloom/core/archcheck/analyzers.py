@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 import functools
 import re
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2106,14 +2106,82 @@ def _package_of(py_path: Path, source_root: Path | None) -> list[str]:
     return list(rel.parts[:-1])
 
 
-def find_unsafe_tenant_sql(file_path: Path) -> list[str]:
-    """Runtime Core SQL requires explicit trusted ``unscoped()`` admission.
+_SQL_BARE_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_SQL_QUOTED_IDENTIFIER = re.compile(
+    r'"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|\[([^\]]*)\]'
+)
+_SQL_UNICODE_IDENTIFIER = re.compile(r'u&"', re.IGNORECASE)
+_SQL_UNREADABLE = 'u&"'
+
+
+def _sql_identifiers(sql: str) -> frozenset[str]:
+    """Lower-cased SQL identifiers in ``sql``, matching ``tenant._identifiers``."""
+    found = {word.lower() for word in _SQL_BARE_WORD.findall(sql)}
+    for match in _SQL_QUOTED_IDENTIFIER.finditer(sql):
+        name = match.group(1) or match.group(2) or match.group(3)
+        if name:
+            found.add(name.replace('""', '"').lower())
+    if _SQL_UNICODE_IDENTIFIER.search(sql):
+        found.add(_SQL_UNREADABLE)
+    return frozenset(found)
+
+
+def _static_str(node: ast.AST | None, constants: Mapping[str, str]) -> str | None:
+    """Evaluate a static string literal, ``+`` concatenation, or constant name."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        return constants.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_str(node.left, constants)
+        right = _static_str(node.right, constants)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _module_string_constants(tree: ast.AST) -> dict[str, str]:
+    """Top-level ``NAME = "..."`` bindings assigned once to a static string."""
+    if not isinstance(tree, ast.Module):
+        return {}
+    values: dict[str, str | None] = {}
+    for stmt in tree.body:
+        targets: list[str] = []
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign):
+            targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            targets = [stmt.target.id]
+            value = stmt.value
+        for name in targets:
+            if name in values:
+                values[name] = None
+            else:
+                values[name] = _static_str(value, {}) if value is not None else None
+    return {k: v for k, v in values.items() if v is not None}
+
+
+def find_unsafe_tenant_sql(
+    file_path: Path,
+    *,
+    tenant_tables: Collection[str] | None = None,
+) -> list[str]:
+    """Runtime Core SQL / raw SQL that can bypass the tenant guard (SANDLOOM-C015).
 
     Class/module-level SQL declarations (indexes/server defaults) are not
-    runtime queries and need no tenant context.
+    runtime queries and need no tenant context. When ``tenant_tables`` is
+    provided, static ``text()`` / ``DDL()`` / ``literal_column()`` SQL that
+    names no ``TenantScoped`` table passes without ``unscoped()``; SQL that
+    names a tenant table, is dynamic, or contains an unreadable unicode
+    identifier fails and directs callers to ``scoped_text()`` or ``unscoped()``.
+    ``exec_driver_sql`` and ``Model.__table__`` still require ``unscoped()``.
     """
     tree = parse_file(file_path)
     sql_text_names, sqlalchemy_names, unscoped_names = _tenant_sql_import_names(tree)
+    normalized = (
+        None if tenant_tables is None else frozenset(t.lower() for t in tenant_tables)
+    )
     found: list[str] = []
     _TenantSqlVisitor(
         sql_text_names,
@@ -2121,6 +2189,8 @@ def find_unsafe_tenant_sql(file_path: Path) -> list[str]:
         unscoped_names,
         _framework_module_names(tree),
         found,
+        tenant_tables=normalized,
+        module_constants=_module_string_constants(tree),
     ).visit(tree)
     return found
 
@@ -2398,12 +2468,18 @@ class _TenantSqlVisitor(ast.NodeVisitor):
         unscoped_names: set[str],
         framework_names: dict[int, frozenset[str]],
         found: list[str],
+        *,
+        tenant_tables: frozenset[str] | None = None,
+        module_constants: Mapping[str, str] | None = None,
     ) -> None:
         self.sql_text_names = sql_text_names
         self.sqlalchemy_names = sqlalchemy_names
         self.unscoped_names = unscoped_names
         self.framework_names = framework_names
         self.found = found
+        self.tenant_tables = tenant_tables
+        self.module_constants: dict[str, str] = dict(module_constants or {})
+        self.shadowed_stack: list[set[str]] = []
         self.function_depth = 0
         self.system_depth = 0
 
@@ -2431,7 +2507,13 @@ class _TenantSqlVisitor(ast.NodeVisitor):
         old_system = self.system_depth
         self.system_depth = 0
         self.function_depth += 1
+        local_names = set(_parameter_names(node.args))
+        for child in ast.walk(node):
+            if child is not node:
+                local_names.update(_bound_names_of(child))
+        self.shadowed_stack.append(local_names)
         self.generic_visit(node)
+        self.shadowed_stack.pop()
         self.function_depth -= 1
         self.system_depth = old_system
 
@@ -2480,22 +2562,73 @@ class _TenantSqlVisitor(ast.NodeVisitor):
 
     visit_AsyncWith = visit_With
 
-    def visit_Call(self, node: ast.Call) -> None:
-        fn = node.func
-        raw_text = isinstance(fn, ast.Name) and fn.id in self.sql_text_names
-        raw_method = isinstance(fn, ast.Attribute) and (
-            fn.attr == "exec_driver_sql"
-            or (
-                fn.attr in _RAW_TENANT_SQL_FACTORIES
-                and isinstance(fn.value, ast.Name)
-                and fn.value.id in self.sqlalchemy_names
-            )
-        )
-        if self.function_depth and not self.system_depth and (raw_text or raw_method):
+    def _visible_constants(self) -> dict[str, str]:
+        if not self.module_constants:
+            return {}
+        if not self.shadowed_stack:
+            return self.module_constants
+        shadowed: set[str] = set()
+        for names in self.shadowed_stack:
+            shadowed.update(names)
+        return {k: v for k, v in self.module_constants.items() if k not in shadowed}
+
+    def _raw_sql_argument(self, node: ast.Call) -> ast.expr | None:
+        if node.args:
+            return node.args[0]
+        for kw in node.keywords:
+            if kw.arg in {"text", "statement"}:
+                return kw.value
+        return None
+
+    def _check_raw_factory_call(self, node: ast.Call) -> None:
+        if self.tenant_tables is None:
             self.found.append(
                 f"Line {node.lineno}: raw SQL requires explicit "
                 "unscoped() system access"
             )
+            return
+        sql = _static_str(self._raw_sql_argument(node), self._visible_constants())
+        if sql is None:
+            self.found.append(
+                f"Line {node.lineno}: dynamic raw SQL cannot be checked for "
+                "TenantScoped tables; use scoped_text() for tenant-scoped raw "
+                "SQL or explicit unscoped() for cross-tenant system access"
+            )
+            return
+        idents = _sql_identifiers(sql)
+        if _SQL_UNREADABLE in idents:
+            self.found.append(
+                f"Line {node.lineno}: raw SQL contains an unreadable unicode "
+                'identifier (U&"..."); use scoped_text() for tenant-scoped raw '
+                "SQL or explicit unscoped() for cross-tenant system access"
+            )
+            return
+        hits = sorted(idents & self.tenant_tables)
+        if hits:
+            self.found.append(
+                f"Line {node.lineno}: raw SQL names TenantScoped table(s) "
+                f"{', '.join(hits)}; use scoped_text() for tenant-scoped raw "
+                "SQL or explicit unscoped() for cross-tenant system access"
+            )
+
+    def visit_Call(self, node: ast.Call) -> None:
+        fn = node.func
+        raw_text = isinstance(fn, ast.Name) and fn.id in self.sql_text_names
+        exec_driver = isinstance(fn, ast.Attribute) and fn.attr == "exec_driver_sql"
+        raw_factory = raw_text or (
+            isinstance(fn, ast.Attribute)
+            and fn.attr in _RAW_TENANT_SQL_FACTORIES
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in self.sqlalchemy_names
+        )
+        if self.function_depth and not self.system_depth:
+            if exec_driver:
+                self.found.append(
+                    f"Line {node.lineno}: raw SQL requires explicit "
+                    "unscoped() system access"
+                )
+            elif raw_factory:
+                self._check_raw_factory_call(node)
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -4147,6 +4280,47 @@ def _call_name(call: ast.Call) -> str | None:
 TENANT_LIKE_COLUMNS = ("tenant_id", "organization_id", "org_id", "workspace_id")
 
 
+def collect_tenant_tables(files: Iterable[Path]) -> frozenset[str]:
+    """Lower-cased ``__tablename__`` literals of ``TenantScoped`` models.
+
+    Follows ``TenantScoped`` inheritance across files (for example a shared mixin
+    in ``mixins.py`` inherited by a model in ``models.py``).
+    """
+    bases_by_name: dict[str, set[str]] = {}
+    tables_by_name: dict[str, set[str]] = {}
+    for file_path in files:
+        try:
+            tree = parse_file(file_path)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            cls_bases = [b for b in (_base_name(x) for x in node.bases) if b]
+            bases_by_name.setdefault(node.name, set()).update(cls_bases)
+            table_stmt = _class_assignment(node, "__tablename__")
+            table_name = (
+                _const_str(getattr(table_stmt, "value", None))
+                if table_stmt is not None
+                else None
+            )
+            if table_name:
+                tables_by_name.setdefault(node.name, set()).add(table_name.lower())
+    scoped_classes: set[str] = {TENANT_SCOPED_MIXIN}
+    changed = True
+    while changed:
+        changed = False
+        for name, base_set in bases_by_name.items():
+            if name not in scoped_classes and base_set & scoped_classes:
+                scoped_classes.add(name)
+                changed = True
+    return frozenset(
+        table
+        for cls_name in scoped_classes
+        for table in tables_by_name.get(cls_name, ())
+    )
+
+
 def tenant_model_hits(file_path: Path) -> list[tuple[int, str, str | None]]:
     """``(line, name, table)`` of per-tenant tables outside ``TenantScoped``.
 
@@ -4258,6 +4432,7 @@ __all__ = [
     "TENANT_SCOPED_MIXIN",
     "UOW_FORBIDDEN_METHODS",
     "collect_models_imports",
+    "collect_tenant_tables",
     "dynamic_imports",
     "import_refs",
     "find_unportable_sql",
