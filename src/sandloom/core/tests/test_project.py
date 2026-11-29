@@ -542,6 +542,61 @@ def test_generated_ci_and_precommit_run_sandloom_check(tmp_path: Path) -> None:
     assert "sandloom-check" in ids
 
 
+@pytest.mark.parametrize(
+    "with_batteries",
+    [
+        pytest.param([], id="lean"),
+        pytest.param(["identity", "tenancy", "billing", "admin"], id="standard"),
+    ],
+)
+def test_generated_ci_runs_tests_on_postgresql_by_default(
+    tmp_path: Path, with_batteries: list[str]
+) -> None:
+    """Generated app CI starts PostgreSQL and runs ``sandloom test --ci --full``
+    against it by default via the committed ``.env.test`` (never SQLite)."""
+    from urllib.parse import urlparse
+
+    import yaml
+
+    generate_project("probe", tmp_path, with_batteries=with_batteries)
+    root = tmp_path / "probe"
+
+    ci_text = _read(root, ".github/workflows/ci.yml")
+    assert "sqlite" not in ci_text.lower()
+    ci = yaml.safe_load(ci_text)
+    job = ci["jobs"]["checks"]
+
+    pg = job["services"]["postgres"]
+    assert pg["image"].startswith("postgres:")
+    pg_env = pg["env"]
+    assert pg_env["POSTGRES_DB"]
+    assert pg_env["POSTGRES_USER"]
+    assert pg_env["POSTGRES_PASSWORD"]
+    host_port, container_port = str(pg["ports"][0]).split(":", 1)
+    assert container_port == "5432"
+    assert "pg_isready" in pg["options"]
+
+    test_steps = [s for s in job["steps"] if "sandloom test --ci" in s.get("run", "")]
+    assert test_steps
+    assert "--full" in test_steps[0]["run"]
+    for env_block in (ci.get("env"), job.get("env"), test_steps[0].get("env")):
+        if env_block:
+            for val in env_block.values():
+                assert "sqlite" not in str(val).lower()
+
+    env_test = _live_lines(_read(root, ".env.test"))
+    url = urlparse(env_test["DATABASE_URL"])
+    assert url.scheme == "postgresql+asyncpg"
+    assert url.username == pg_env["POSTGRES_USER"]
+    assert url.password == pg_env["POSTGRES_PASSWORD"]
+    assert url.port == int(host_port)
+    assert url.path.lstrip("/") == pg_env["POSTGRES_DB"]
+
+    ignored = {line.strip() for line in _read(root, ".gitignore").splitlines()}
+    assert ".env.test" not in ignored
+    assert ".env.test.local" in ignored
+
+
 def test_dev_tool_pins_match_framework() -> None:
     """Generated apps pin the framework's own ruff/mypy/pytest versions."""
     from sandloom.core.cli.project import DEV_TOOL_PINS
