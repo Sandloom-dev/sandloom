@@ -7,10 +7,14 @@ which the check reads; this test is where identity holds that list, so it may
 only shrink: drop the index with a revision, then remove it from ``KEPT``.
 """
 
+from types import SimpleNamespace
+
 from sqlalchemy import Index, Table, UniqueConstraint
 
 import sandloom_identity.models  # noqa: F401 - registers identity's tables
 from sandloom.sdk import Base
+from sandloom.sdk.module import ModuleDescriptor
+from sandloom.sdk.testing import model_tables
 
 #: The marker the kernel check reads on an Index's ``info``.
 MARKER = "sandloom_known_redundant"
@@ -20,12 +24,15 @@ KEPT = frozenset({"external_identities.ix_external_identities_provider"})
 
 
 def _identity_tables() -> list[Table]:
-    """The tables of identity's mapped models."""
+    """The tables of identity's mapped models, read via ``base_mappers()``."""
+    descriptor = ModuleDescriptor(
+        name="sandloom_identity", version="0", migrations_path="/none"
+    )
+    owners = model_tables(SimpleNamespace(module_descriptors=[descriptor]))
     return [
-        mapper.local_table
-        for mapper in Base.registry.mappers
-        if mapper.class_.__module__.startswith("sandloom_identity.")
-        and isinstance(mapper.local_table, Table)
+        Base.metadata.tables[table]
+        for table, chain in owners.items()
+        if chain.module == "sandloom_identity" and table in Base.metadata.tables
     ]
 
 

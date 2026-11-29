@@ -1,0 +1,3 @@
+### Fixed
+
+- **Identity's redundant-index ratchet reads mapped models via `base_mappers()` and an architecture ratchet refuses new `Base.registry.mappers` readers** (base-mappers-ratchet). `src/sandloom_identity/tests/test_redundant_index_ratchet.py` now resolves identity's tables through `sandloom.sdk.testing.model_tables()` (which reads `base_mappers()`), avoiding `UnmappedClassError` when a refused declaration is still awaiting GC on the same xdist worker. `tests/architecture/test_base_mappers_ratchet.py` rejects any new `.registry.mappers` read across `src/` and `tests/`. `docs/reference/testing.md` notes that schema DDL on `sandloom_app`'s runtime engine can touch the base test database shared by xdist workers.
