@@ -404,9 +404,9 @@ Before production, write the revision against PostgreSQL
 not create a model's table or index, before they apply anything
 (SANDLOOM-T002). Production refuses SQLite (SANDLOOM-B029). A generated app's
 `.github/workflows/ci.yml` starts PostgreSQL (`postgres:16`) and runs
-`sandloom test --ci --full` against it by default through the committed
-`.env.test`, so migrations and PostgreSQL-only checks still run in CI even when
-local development uses SQLite. The generated README says the same.
+`sandloom test --ci --full` against it via `.env.test`. Migrations and
+PostgreSQL-only checks therefore still run in CI when local development uses
+SQLite. The generated README says the same.
 
 ### The CI lanes
 
