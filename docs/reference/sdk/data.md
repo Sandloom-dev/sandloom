@@ -95,6 +95,14 @@ also one that declares its own `__mapper_args__` (polymorphic
 inheritance); a model that names `eager_defaults=False` there keeps
 that choice.
 
+`raise_on_sql`: relationships default to `lazy="raise_on_sql"` rather
+than SQLAlchemy's `"select"`, so an unloaded relationship raises
+`InvalidRequestError` before an async session can emit hidden SQL and
+fail with `MissingGreenlet` (or trigger an N+1 loop). Load relationships
+explicitly per query with `selectinload(...)` / `joinedload(...)`, or
+declare an explicit strategy such as `lazy="selectin"` / `lazy="joined"`
+/ `lazy="write_only"` / `lazy="raise"` on the `relationship()`.
+
 ### `CreatedAt`
 
 ```python
