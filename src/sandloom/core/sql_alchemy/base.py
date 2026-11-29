@@ -27,7 +27,8 @@ class Base(DeclarativeBase):
 def base_mappers(base: type[DeclarativeBase] = Base) -> frozenset[Mapper[Any]]:
     """The mapper of every model declared on ``base`` (``Base``).
 
-    Read the models through this, never through ``Base.registry.mappers``: that
+    Read the models through this, never through ``Base.registry.mappers``
+    (enforced by ``tests/architecture/test_base_mappers_ratchet.py``): that
     raises ``UnmappedClassError`` for as long as the registry holds a class
     whose declaration failed. A model refused when it is declared (the
     stale-write check of ``Versioned``, a table without a primary key) stays

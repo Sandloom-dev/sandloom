@@ -2748,6 +2748,7 @@
         "tests/architecture/test_api_no_orm_leakage.py",
         "tests/architecture/test_archcheck_kernel_import_holes.py",
         "tests/architecture/test_archcheck_library.py",
+        "tests/architecture/test_base_mappers_ratchet.py",
         "tests/architecture/test_best_effort_effects_rule.py",
         "tests/architecture/test_c034_bypass.py",
         "tests/architecture/test_cursor_listener_rule.py",
