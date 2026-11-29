@@ -168,6 +168,40 @@ writes a view from the producer schema, so it starts compatible.
 derive it (advanced); a stated producer outside the channel's module is
 refused ([SANDLOOM-B015](../../reference/error-codes.md#sandloom-b015)).
 
+#### Generated event views
+
+Instead of hand-writing a view class in every consumer, you can import the
+view `sandloom generate` writes for each producer channel:
+
+- **In an application:** `sandloom generate` writes
+  `<app>/shared/events/<channel_stem>.py` (for example,
+  `myapp/shared/events/tasks_task_created_v1.py`) with a single `Event`
+  subclass named after the producer, carrying all of its fields and an
+  explicit `role="view"`. Consumers, projections and sagas import it directly
+  (`from myapp.shared.events.tasks_task_created_v1 import TaskCreated`).
+- **In a module distribution:** declare the channels the module consumes in
+  `define_module(__name__, consumes_events=["orders.order.created.v1"])`.
+  `sandloom generate` writes `<module>/_generated/events/<channel_stem>.py`
+  with a provenance header before composition (ADR-0013).
+- Imported generated views never register a producer, cannot call `.publish()`,
+  and are checked for staleness by `sandloom generate --check` / `sandloom test`.
+
+#### Zero-framework alternative: shared abstract base
+
+If you want to share field definitions across several events or views without
+generated files, define an abstract `Event` subclass **without** `channel=`:
+
+```python
+class TaskPayload(Event):
+    task_id: UUID
+    tenant_id: UUID
+    title: str
+```
+
+A subclass without `channel=` is never registered as a producer and cannot be
+published or subscribed to directly; concrete producers and views inherit its
+fields and supply their own `channel=`.
+
 ### Consume
 
 `@on(E)` turns a coroutine that takes exactly one parameter, the event, into a

@@ -1099,6 +1099,61 @@ def _selected(entry: Any, modules: Iterable[str] | None) -> bool:
     return entry.name in wanted or module_name(entry.name) in wanted
 
 
+def _event_stem_collisions(manifest: Any, shared_dir: Path | None) -> list[Generated]:
+    """Two producer event channels of an application mapping to one view file."""
+    if shared_dir is None:
+        return []
+    channels = [
+        e.channel
+        for entry in manifest.modules
+        if is_l1(entry.name)
+        for e in entry.events
+        if e.role == "producer"
+    ]
+    return [
+        Generated(
+            shared_dir / "events" / f"{stem}.py",
+            "",
+            "SANDLOOM-T005",
+            [_consumer_copies.event_collision_problem(stem, names)],
+        )
+        for stem, names in sorted(_consumer_copies.stem_collisions(channels).items())
+    ]
+
+
+def _event_view_files(
+    entry: Any,
+    channels: Iterable[str],
+    shared_dir: Path,
+    shared_package: str,
+    shared_packages: tuple[str, ...],
+    collided: Collection[str],
+) -> list[Generated]:
+    """Generated ``role="view"`` event classes in ``<shared>/events/<stem>.py``
+    for every producer ``Event`` class of ``entry`` (ADR-0013 amendment)."""
+    producers = _consumer_copies.event_producers_of(entry.name)
+    out: list[Generated] = []
+    for channel in sorted(channels):
+        if channel in collided:
+            continue
+        producer = producers.get(channel)
+        if producer is None:
+            continue
+        stem = _consumer_copies.stem_of(channel)
+        path = shared_dir / "events" / f"{stem}.py"
+        try:
+            text = _consumer_copies.render_event_view(
+                producer,
+                f"{shared_package}.events.{stem}",
+                shared_packages,
+            )
+            problems: list[str] = []
+        except _dto_copies.CopyError as exc:
+            text, problems = "", [f"{channel}: {exc}"]
+        out.append(Generated(path, text, "SANDLOOM-T005", problems))
+    return out
+
+
 def _stem_collisions(facade: Any, shared_dir: Path | None) -> list[Generated]:
     """Two contracts of an application mapping to one stub file (refused)."""
     if shared_dir is None:
@@ -1263,7 +1318,20 @@ def plan(
     facade = app.state.core
     contracts = _contract_compat.module_snapshots(facade)
     shared_packages = _shared_packages(facade, shared_package)
-    out = _stem_collisions(facade, shared_dir)
+    out = _stem_collisions(facade, shared_dir) + _event_stem_collisions(
+        manifest, shared_dir
+    )
+    collided_events = {
+        ch
+        for names in _consumer_copies.stem_collisions(
+            e.channel
+            for entry in manifest.modules
+            if is_l1(entry.name)
+            for e in entry.events
+            if e.role == "producer"
+        ).values()
+        for ch in names
+    }
     wanted = _consumed_union(manifest, source_root) if consumed_only else None
     exporting: set[str] = set()
     for entry in manifest.modules:
@@ -1305,6 +1373,14 @@ def plan(
                 ),
             )
         if shared_dir is not None and shared_package is not None:
+            out += _event_view_files(
+                entry,
+                doc["events"],
+                shared_dir,
+                shared_package,
+                shared_packages,
+                collided_events,
+            )
             out += _contract_files(
                 entry,
                 facade,
@@ -1344,7 +1420,7 @@ def _orphan_event_schemas(
     events = shared_dir / "events"
     if not events.is_dir():
         return []
-    return [
+    out = [
         Generated(
             path,
             "",
@@ -1357,6 +1433,26 @@ def _orphan_event_schemas(
         and _EVENT_CHANNEL.fullmatch(path.stem)
         and path.stem.split(".", 1)[0] in exporting
     ]
+    for path in sorted(events.glob("*.py")):
+        if path in planned or path.name == "__init__.py":
+            continue
+        try:
+            meta, _ = _consumer_copies.read_header(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            continue
+        channel = meta.get("event", "")
+        owner = channel.split(".", 1)[0]
+        if _EVENT_CHANNEL.fullmatch(channel) and owner in exporting:
+            out.append(
+                Generated(
+                    path,
+                    "",
+                    "SANDLOOM-T005",
+                    remove=True,
+                    reason=f"{owner} no longer declares this channel",
+                )
+            )
+    return out
 
 
 def _drafted(drafts: Collection[str], module: str, names: Iterable[str]) -> set[str]:
@@ -1431,17 +1527,26 @@ def _application_stubs(rules: Any) -> list[_consumer_copies.Planned]:
 
 
 def _consumer_plan(
-    app: Any, rules: Any, planned: dict[str, set[str]], modules: Iterable[str] | None
+    app: Any,
+    rules: Any,
+    planned: dict[str, set[str]],
+    modules: Iterable[str] | None,
+    planned_events: dict[str, set[str]] | None = None,
 ) -> list[Generated]:
     """The module distributions' copies after composition: expectations
     narrowed to the composed ``consumes``, which must equal the planned set."""
     tree = _distribution_modules(rules)
     consumes: dict[str, dict[str, tuple[str, ...]]] = {}
+    consumes_events: dict[str, tuple[str, ...]] = {}
     for entry in app.state.app_manifest.modules:
         if entry.name in tree and _selected(entry, modules):
             consumes[entry.name] = {
                 u.name: tuple(u.methods) for u in entry.contracts_consumed
             }
+            reg = getattr(importlib.import_module(entry.name), "register", None)
+            consumes_events[entry.name] = tuple(
+                getattr(reg, "sandloom_consumes_events", ()) or ()
+            )
     selected = {p: d for p, d in tree.items() if p in consumes}
     registry = {}
     facade = app.state.core
@@ -1453,20 +1558,30 @@ def _consumer_plan(
             label = _consumer_copies.distribution_label(owner)
             registry[name] = _consumer_copies.Provider(name, impl, owner, label)
     files = _consumer_copies.plan_composed(
-        selected, consumes, planned, rules.source_root, STUBS, registry
+        selected,
+        consumes,
+        planned,
+        rules.source_root,
+        STUBS,
+        registry,
+        consumes_events=consumes_events,
+        planned_events=planned_events,
     )
     return [Generated(f.path, f.content, f.code, f.problems, f.remove) for f in files]
 
 
 def _ensure_package(directory: Path, shared_dir: Path | None) -> None:
-    """``__init__.py`` in the shared package and its ``contracts`` package."""
+    """``__init__.py`` in the shared package and its ``contracts``/``events``
+    packages."""
     for package in (directory,) if shared_dir is None else (shared_dir, directory):
         init = package / "__init__.py"
         if package.is_dir() and not init.exists():
-            init.write_text(
-                '"""Contract DTO package (generated stubs and DTO copies)."""\n',
-                encoding="utf-8",
+            doc = (
+                '"""Generated event views (`sandloom generate`): never edit."""\n'
+                if package.name == "events"
+                else '"""Contract DTO package (generated stubs and DTO copies)."""\n'
             )
+            init.write_text(doc, encoding="utf-8")
 
 
 #: The fix printed per incompatible-change code.
@@ -1690,6 +1805,7 @@ def main(argv: list[str] | None = None) -> int:
             if p in args.modules or module_name(p) in args.modules
         }
     early, planned = _consumer_copies.plan_static(tree, rules.source_root, STUBS)
+    planned_events = _consumer_copies.static_event_plan(tree, rules.source_root)
     early += _application_stubs(rules)
     pre = [Generated(f.path, f.content, f.code, f.problems) for f in early]
     if any(f.problems for f in pre) or (args.check and any(f.stale for f in pre)):
@@ -1725,7 +1841,7 @@ def main(argv: list[str] | None = None) -> int:
         consumed_only=consumed_only and not args.modules,
         release=args.release,
         drafts=args.draft,
-    ) + _consumer_plan(app, rules, planned, args.modules or None)
+    ) + _consumer_plan(app, rules, planned, args.modules or None, planned_events)
     code = _inspection_generation.finish(
         rules=rules,
         app=app,
@@ -1743,7 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
                 release=args.release,
                 drafts=args.draft,
             )
-            + _consumer_plan(app, rules, planned, None)
+            + _consumer_plan(app, rules, planned, None, planned_events)
         ),
         make_file=Generated,
         apply_files=apply,

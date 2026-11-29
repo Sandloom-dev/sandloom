@@ -53,8 +53,14 @@ Generated consumer artifacts live in the distribution that consumes them:
 
 - a module distribution: `<module>/_generated/contracts/` (stubs, `<provider>_dto.py` copies,
   `<stem>.describe.json` expectations, generated access atoms of ADR-0014) and
-  `<module>/_generated/events/` (event schema copies of channels it views or consumes);
-- an application: `<app>.shared/contracts/` and `<app>.shared/events/`, as today.
+  `<module>/_generated/events/` (generated `role="view"` event classes `<stem>.py` for channels
+  declared in `define_module(consumes_events=[...])`, planned before composition like
+  `consumes`, plus event schema copies);
+- an application: `<app>.shared/contracts/` and `<app>.shared/events/` (exported `<channel>.json`
+  schemas and generated `role="view"` event classes `<stem>.py`, one per producer channel,
+  named after the producer class). (Amended 2026-11-29, owner decision O4: `sandloom generate`
+  writes typed event view classes with explicit `role="view"` and provenance headers into both
+  homes; imported generated views register no producer.)
 
 The kernel ships none. `sandloom.shared` keeps platform types (`subject`, the authorization
 engine, guards) and is never a generation target. The framework tree's
