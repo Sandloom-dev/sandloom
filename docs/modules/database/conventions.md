@@ -120,6 +120,29 @@ query = sa.select(Note).order_by(Note.created_at.desc(), Note.id.desc())
   follows their clocks.
 - Recipe: `uv run sandloom docs recipe list-order`.
 
+## Relationships and eager loading
+
+Async SQLAlchemy cannot run hidden SQL when you read an attribute.
+Reading an unloaded relationship normally fails with `MissingGreenlet`, or triggers N+1 queries in sync code.
+
+`Base` sets `lazy="raise_on_sql"` on every `relationship()` that leaves `lazy` unset (or sets `lazy="select"`).
+Accessing an unloaded relationship raises `sqlalchemy.exc.InvalidRequestError` right away, before any SQL runs.
+Objects already present in the session, or attached before `flush()`, stay readable without raising.
+
+Load related rows on the query that needs them:
+
+- **`selectinload(...)`** for one-to-many and many-to-many collections. It runs one batched `IN` query and avoids multiplying parent rows.
+- **`joinedload(...)`** for many-to-one and one-to-one references. It fetches the target in the same `JOIN` query.
+
+```python
+from sqlalchemy.orm import joinedload, selectinload
+
+stmt = sa.select(Order).options(selectinload(Order.items), joinedload(Order.customer))
+```
+
+If you use `joinedload` on a collection, call `.unique()` on the result before reading rows.
+To set a strategy on the model itself, pass an explicit `lazy=` argument (`"selectin"`, `"joined"`, `"write_only"`, or `"raise"`).
+
 ## Columns and statements on any database
 
 The driver in configuration chooses the database, so a module never imports
