@@ -75,12 +75,15 @@ Both runs above, in one file:
   producer class requires all its fields, defaulted ones included, because
   `publish` always sends them.
 - **Which fields.** With the producer found, the view keeps every required
-  field, and a defaulted one keeps the producer's default (a view field without
-  it is SANDLOOM-C025). So `--field` cannot narrow a producer class. A
-  `--field` the producer does not send is refused, and the error names the
-  producer's fields. Such a field would be required in the view and fail every
-  payload of the channel, so add it to the event first. A computed default
-  cannot be copied: the generator refuses, and you write the view by hand.
+  field. A defaulted field keeps the producer's literal default, including
+  `Field(default=...)`. Without that default, the view fails SANDLOOM-C025. So
+  `--field` cannot narrow a producer class. A `--field` the producer does not
+  send is refused and names the producer's fields. Passing `--field` with a
+  different type is also refused and names the producer's type. A computed
+  default cannot be copied: the generator refuses, and you write the view by
+  hand. In an exported schema, an optional property without a `default` key
+  becomes `T | None = None`. A JSON integer `default` on a `number` property is
+  written as a `float`.
 - **Verified or not.** A view built from the producer's schema is checked
   against it. A view built from `--field` alone carries the comment
   `# unverified: no producer schema was found`. It gets `tenant_id: UUID`
