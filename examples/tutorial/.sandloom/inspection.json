@@ -41,3 +41,4 @@
 ["@map","wire_documents"]
 ["wire_documents","tasklist/shared/contracts/stats_quota_v1.py",{"kind":"generated_wire","sha256":"b8a06dcd4a7921ab05b699f89ac2c81ab78486e53bb4cbc749f8c6e8de43bf29"}]
 ["wire_documents","tasklist/shared/events/tasks.item.created.v1.json",{"kind":"generated_wire","sha256":"8b86dd89d9c5bca277f25ab9536198a9c5f8d1f4b2806ab3519924e4689abeb4"}]
+["wire_documents","tasklist/shared/events/tasks_item_created_v1.py",{"kind":"generated_wire","sha256":"d9125bbc105c3bde093128400305a49f6abb377055bffa64187779c33e4b39d1"}]

@@ -26,6 +26,7 @@ Public API 1.0 (spec §2.2, Appendix C).
 | [`current_tenant_id`](#current_tenant_id) | function | Return the tenant bound in the current context, or raise (fail closed). |
 | [`current_tenant_id_optional`](#current_tenant_id_optional) | function | Return the bound tenant or `None` (does not raise). |
 | [`scoped`](#scoped) | function | Add a fail-closed tenant filter to `stmt` for `model`. |
+| [`scoped_text`](#scoped_text) | function | Build a raw SQL `TextClause` with the bound tenant already bound. |
 | [`tenant_filter`](#tenant_filter) | function | A `model.tenant_id == <current tenant>` clause (raises if unbound). |
 | [`tenant_kind`](#tenant_kind) | async function | The kind of `tenant_id` from authoritative sources only (spec §7.1, ADR-0014 decision 13), memoised per request: `canonical` under `TENAN... |
 | [`TenantKind`](#tenantkind) | callable |  |
@@ -70,6 +71,25 @@ Add a fail-closed tenant filter to `stmt` for `model`.
 `scoped(select(Task), Task)` is the explicit, hard-to-misuse read path:
 forgetting it is visible, and it raises rather than returning unscoped rows
 when no tenant is bound.
+
+### `scoped_text`
+
+```python
+def scoped_text(sql: str, *, param: str = 'tenant_id', **params: Any) -> TextClause
+```
+
+Build a raw SQL `TextClause` with the bound tenant already bound.
+
+Use this for reporting SQL (CTEs, window functions) over `TenantScoped`
+tables instead of wrapping `text()` in `unscoped()`.
+
+Fails closed:
+- raises `MissingTenantError` if no tenant is bound;
+- raises `UnsafeTenantOperationError` if `sql` does not reference
+  `:<param>` or if `params` attempts to pass `param`;
+- at execution, the tenant guard refuses execution parameters that override
+  `param` and refuses reusing the statement under a different (or unbound)
+  tenant.
 
 ### `tenant_filter`
 

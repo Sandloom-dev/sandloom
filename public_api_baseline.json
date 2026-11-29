@@ -2313,7 +2313,7 @@
     },
     "define_module": {
       "kind": "function",
-      "signature": "(package:POSITIONAL_ONLY|str | None=None, version:KEYWORD_ONLY|str='0.1.0', optional:KEYWORD_ONLY|bool=False, consumes:KEYWORD_ONLY|Sequence[Any]=tuple(), capabilities:KEYWORD_ONLY|Sequence[Any]=tuple(), depends_on:KEYWORD_ONLY|Sequence[str]=tuple(), migrations_database:KEYWORD_ONLY|str | None=None, migrations_chain:KEYWORD_ONLY|str | None=None, health_check:KEYWORD_ONLY|Any | None=None, setup:KEYWORD_ONLY|Callable[[ModuleAPI], None] | None=None, name:KEYWORD_ONLY|str | None=None, router:KEYWORD_ONLY|Any='auto', events:KEYWORD_ONLY|Any='auto', issues_tokens:KEYWORD_ONLY|bool=False, refresh_sessions:KEYWORD_ONLY|bool=True, login_entry:KEYWORD_ONLY|str | None=None, console_auth:KEYWORD_ONLY|Mapping[str, str] | None=None, settings:KEYWORD_ONLY|type[BaseModel] | None=None, generates:KEYWORD_ONLY|Mapping[str, Callable[[Any], str]] | None=None) -> Callable[[ModuleAPI], Any]"
+      "signature": "(package:POSITIONAL_ONLY|str | None=None, version:KEYWORD_ONLY|str='0.1.0', optional:KEYWORD_ONLY|bool=False, consumes:KEYWORD_ONLY|Sequence[Any]=tuple(), capabilities:KEYWORD_ONLY|Sequence[Any]=tuple(), depends_on:KEYWORD_ONLY|Sequence[str]=tuple(), migrations_database:KEYWORD_ONLY|str | None=None, migrations_chain:KEYWORD_ONLY|str | None=None, health_check:KEYWORD_ONLY|Any | None=None, setup:KEYWORD_ONLY|Callable[[ModuleAPI], None] | None=None, name:KEYWORD_ONLY|str | None=None, router:KEYWORD_ONLY|Any='auto', events:KEYWORD_ONLY|Any='auto', issues_tokens:KEYWORD_ONLY|bool=False, refresh_sessions:KEYWORD_ONLY|bool=True, login_entry:KEYWORD_ONLY|str | None=None, console_auth:KEYWORD_ONLY|Mapping[str, str] | None=None, settings:KEYWORD_ONLY|type[BaseModel] | None=None, generates:KEYWORD_ONLY|Mapping[str, Callable[[Any], str]] | None=None, consumes_events:KEYWORD_ONLY|Sequence[str]=tuple()) -> Callable[[ModuleAPI], Any]"
     },
     "module_router": {
       "kind": "function",
@@ -4465,7 +4465,7 @@
     },
     "define_module": {
       "kind": "function",
-      "signature": "(package:POSITIONAL_ONLY|str | None=None, version:KEYWORD_ONLY|str='0.1.0', optional:KEYWORD_ONLY|bool=False, consumes:KEYWORD_ONLY|Sequence[Any]=tuple(), capabilities:KEYWORD_ONLY|Sequence[Any]=tuple(), depends_on:KEYWORD_ONLY|Sequence[str]=tuple(), migrations_database:KEYWORD_ONLY|str | None=None, migrations_chain:KEYWORD_ONLY|str | None=None, health_check:KEYWORD_ONLY|Any | None=None, setup:KEYWORD_ONLY|Callable[[ModuleAPI], None] | None=None, name:KEYWORD_ONLY|str | None=None, router:KEYWORD_ONLY|Any='auto', events:KEYWORD_ONLY|Any='auto', issues_tokens:KEYWORD_ONLY|bool=False, refresh_sessions:KEYWORD_ONLY|bool=True, login_entry:KEYWORD_ONLY|str | None=None, console_auth:KEYWORD_ONLY|Mapping[str, str] | None=None, settings:KEYWORD_ONLY|type[BaseModel] | None=None, generates:KEYWORD_ONLY|Mapping[str, Callable[[Any], str]] | None=None) -> Callable[[ModuleAPI], Any]"
+      "signature": "(package:POSITIONAL_ONLY|str | None=None, version:KEYWORD_ONLY|str='0.1.0', optional:KEYWORD_ONLY|bool=False, consumes:KEYWORD_ONLY|Sequence[Any]=tuple(), capabilities:KEYWORD_ONLY|Sequence[Any]=tuple(), depends_on:KEYWORD_ONLY|Sequence[str]=tuple(), migrations_database:KEYWORD_ONLY|str | None=None, migrations_chain:KEYWORD_ONLY|str | None=None, health_check:KEYWORD_ONLY|Any | None=None, setup:KEYWORD_ONLY|Callable[[ModuleAPI], None] | None=None, name:KEYWORD_ONLY|str | None=None, router:KEYWORD_ONLY|Any='auto', events:KEYWORD_ONLY|Any='auto', issues_tokens:KEYWORD_ONLY|bool=False, refresh_sessions:KEYWORD_ONLY|bool=True, login_entry:KEYWORD_ONLY|str | None=None, console_auth:KEYWORD_ONLY|Mapping[str, str] | None=None, settings:KEYWORD_ONLY|type[BaseModel] | None=None, generates:KEYWORD_ONLY|Mapping[str, Callable[[Any], str]] | None=None, consumes_events:KEYWORD_ONLY|Sequence[str]=tuple()) -> Callable[[ModuleAPI], Any]"
     },
     "settings_of": {
       "kind": "function",
@@ -5007,6 +5007,10 @@
     "scoped": {
       "kind": "function",
       "signature": "(stmt:POSITIONAL_OR_KEYWORD|Any, model:POSITIONAL_OR_KEYWORD|Any) -> Any"
+    },
+    "scoped_text": {
+      "kind": "function",
+      "signature": "(sql:POSITIONAL_OR_KEYWORD|str, param:KEYWORD_ONLY|str='tenant_id', params:VAR_KEYWORD|Any) -> TextClause"
     },
     "tenant_filter": {
       "kind": "function",
