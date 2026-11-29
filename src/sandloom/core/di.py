@@ -100,6 +100,7 @@ from sandloom.core.tenant import (
     current_tenant_id,
     current_tenant_id_optional,
     scoped,
+    scoped_text,
     tenant_filter,
     unscoped,
 )
@@ -911,6 +912,7 @@ __all__ = [
     "current_tenant_id",
     "current_tenant_id_optional",
     "scoped",
+    "scoped_text",
     "tenant_filter",
     "bind_tenant",
     "unscoped",

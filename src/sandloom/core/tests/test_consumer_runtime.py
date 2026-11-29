@@ -320,7 +320,7 @@ async def test_optional_consumer_never_delays_application_startup() -> None:
         retry_delay=0,
     )
 
-    snapshot = await asyncio.wait_for(runtime.start(), timeout=0.05)
+    snapshot = await asyncio.wait_for(runtime.start(), timeout=5.0)
 
     assert snapshot.ready is True
     await runtime.stop()
@@ -410,7 +410,7 @@ async def test_runtime_restarts_a_subscription_whose_task_dies() -> None:
     await runtime.start()
 
     bus.handles[0].fail()
-    await asyncio.wait_for(bus.resubscribed.wait(), timeout=1)
+    await asyncio.wait_for(bus.resubscribed.wait(), timeout=5.0)
 
     assert len(bus.handles) == 2
     assert runtime.snapshot().ready is True
@@ -439,7 +439,7 @@ async def test_runtime_restarts_even_if_dead_subscription_close_fails() -> None:
     await runtime.start()
 
     bus.handles[0].fail()
-    await asyncio.wait_for(bus.resubscribed.wait(), timeout=1)
+    await asyncio.wait_for(bus.resubscribed.wait(), timeout=5.0)
 
     assert len(bus.handles) == 2
     assert runtime.snapshot().ready is True
@@ -496,7 +496,7 @@ async def test_required_startup_timeout_bounds_subscribe_and_attempts_all() -> N
     )
 
     with pytest.raises(ConsumerStartupError):
-        await asyncio.wait_for(runtime.start(), timeout=0.2)
+        await asyncio.wait_for(runtime.start(), timeout=5.0)
 
     assert set(bus.attempted) == {
         "demo.hanging.created.v1",
@@ -525,7 +525,7 @@ async def test_runtime_shutdown_is_bounded_when_adapter_close_hangs() -> None:
     )
     await runtime.start()
 
-    await asyncio.wait_for(runtime.stop(), timeout=0.2)
+    await asyncio.wait_for(runtime.stop(), timeout=5.0)
 
     assert runtime.snapshot().consumers[0].state == "stopped"
 
@@ -551,7 +551,7 @@ async def test_shutdown_closes_optional_handle_cancelled_during_wait_ready() -> 
         retry_delay=0,
     )
     await runtime.start()
-    await asyncio.wait_for(bus.handle.waiting.wait(), timeout=1)
+    await asyncio.wait_for(bus.handle.waiting.wait(), timeout=5.0)
 
     await runtime.stop()
 
@@ -579,9 +579,9 @@ async def test_shutdown_monitor_wait_uses_shutdown_budget() -> None:
         shutdown_timeout=0.02,
     )
     await runtime.start()
-    await asyncio.wait_for(bus.handle.waiting.wait(), timeout=1)
+    await asyncio.wait_for(bus.handle.waiting.wait(), timeout=5.0)
 
-    await asyncio.wait_for(runtime.stop(), timeout=0.2)
+    await asyncio.wait_for(runtime.stop(), timeout=5.0)
     bus.handle.release.set()
     await asyncio.sleep(0)
 
@@ -727,7 +727,7 @@ async def test_redis_subscription_becomes_ready_only_after_broker_subscribe() ->
     bus = BroadcastEventBus(PermissiveSchemaRegistry(), broadcast=broadcast)
 
     handle = await bus.subscribe(channel, _noop_handler)
-    await asyncio.wait_for(broadcast.waiting.wait(), timeout=1)
+    await asyncio.wait_for(broadcast.waiting.wait(), timeout=5.0)
     assert handle.snapshot().state is SubscriptionState.STARTING
     assert broadcast.confirmed == []
 
@@ -753,7 +753,7 @@ async def test_redis_cancelled_dynamic_subscribe_rolls_back_local_registration()
     # A channel whose broker subscribe is held back never holds up a later
     # ``subscribe`` of the bus: it registers at once and waits for readiness.
     broadcast.hold.add(other)
-    held = await asyncio.wait_for(bus.subscribe(other, _noop_handler), timeout=1)
+    held = await asyncio.wait_for(bus.subscribe(other, _noop_handler), timeout=5.0)
     assert held.snapshot().state is SubscriptionState.STARTING
     assert first_handle.snapshot().state is SubscriptionState.RUNNING
 

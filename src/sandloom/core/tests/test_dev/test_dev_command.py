@@ -1709,7 +1709,9 @@ def _dev_run(
     monkeypatch.setattr(
         commands,
         "composition_selection",
-        lambda ctx, text, checkout=None: commands.CompositionSelection({}, {}),
+        lambda ctx, text, checkout=None, *, command="dev up": (
+            commands.CompositionSelection({}, {})
+        ),
     )
     if index is not None:
         (repo / ".sandloom").mkdir(exist_ok=True)
@@ -1838,8 +1840,8 @@ def _worker_infra(
     monkeypatch.setattr(
         commands,
         "composition_selection",
-        lambda ctx, text, checkout=None: commands.CompositionSelection(
-            default_infra or {}, {}
+        lambda ctx, text, checkout=None, *, command="dev up": (
+            commands.CompositionSelection(default_infra or {}, {})
         ),
     )
     added = commands.background_env(_ctx(repo, dict(os.environ)), environ)
@@ -2035,7 +2037,9 @@ def test_the_solo_pool_goes_to_the_instance_the_periodic_jobs_name(
     monkeypatch.setattr(
         commands,
         "composition_selection",
-        lambda ctx, text, checkout=None: commands.CompositionSelection({}, {}),
+        lambda ctx, text, checkout=None, *, command="dev up": (
+            commands.CompositionSelection({}, {})
+        ),
     )
     _periodic_index(repo, "jobs")
     added = commands.background_env(_ctx(repo, {}), {})
@@ -2044,6 +2048,22 @@ def test_the_solo_pool_goes_to_the_instance_the_periodic_jobs_name(
     assert json.loads(added["worker"]["INFRA"]) == {
         "taskqueue": {"jobs": {"worker_pool": "solo"}}
     }
+
+
+def test_a_failing_composition_read_under_dev_run_names_dev_run(
+    repo: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On macOS ``dev run`` reads ``DEFAULT_INFRA`` in a child: a failure tells
+    the user to re-run ``dev run`` (and ``--debug dev run``), not ``dev up``."""
+    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: True)
+    environ["SANDLOOM_COMPOSITION_ROOT"] = "shopapp.asgi"
+    _app_package(repo, 'raise RuntimeError("broken composition")\n')
+    with pytest.raises(commands.DevError) as caught:
+        commands.background_env(_ctx(repo, environ), {})
+    message = str(caught.value)
+    assert "`uv run sandloom dev run` again" in message
+    assert "`uv run sandloom --debug dev run`" in message
+    assert "dev up" not in message
 
 
 @pytest.mark.parametrize("raw", ["{not json", "[1]", '{"taskqueue": 1}'])

@@ -531,6 +531,12 @@ the harness or a check unless marked.
   session fails fast when the server lacks room (`-n auto` is capped;
   `SANDLOOM_TEST_SKIP_CONNECTION_CHECK=1` skips the check). The harness restores
   the active core, infrastructure, bus and module lists after every test.
+- **Schema DDL on `sandloom_app`'s engine.** The harness runtime engine can bind
+  the base test database rather than an xdist worker copy. A fixture that
+  creates or drops tables on `core.runtime_view().database("default").engine`
+  (such as `test_dx_sp_s2`'s `consumer_inbox` setup) therefore touches the
+  shared base database. Prefer `db_engine` or `scratch_database` for ad-hoc
+  DDL, or check `has_table` before creating and drop only what you created.
 - **Server errors re-raise.** An endpoint that raises an unhandled exception
   re-raises it in the test ([SANDLOOM-R006](error-codes.md#sandloom-r006));
   `@pytest.mark.sandloom_allow_server_errors` keeps the `500` response.
