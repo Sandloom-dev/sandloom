@@ -261,6 +261,65 @@ def test_the_cli_refuses_a_field_the_producer_does_not_send(tmp_path: Path) -> N
     assert not (root / "probe" / "modules" / "deals" / "consumers.py").exists()
 
 
+def test_a_field_whose_type_differs_from_the_producer_is_refused(
+    tmp_path: Path,
+) -> None:
+    """``--field name:int`` against a producer with ``name: str`` used to write
+    ``name: int`` and then fail C025 on generate. Refused up front, naming the
+    producer's type, with nothing written."""
+    root, where = _app(tmp_path)
+    add.add_event("contacts", "ContactCreated", where, ["name:str"])
+    with pytest.raises(add.GeneratorError, match=r"name") as refused:
+        add.add_consumer("deals", CHANNEL, where, ["name:int"])
+    message = str(refused.value)
+    assert "str" in message
+    assert "int" in message
+    assert not (root / "probe" / "modules" / "deals" / "consumers.py").exists()
+
+
+def test_a_field_call_with_literal_default_is_copied_to_the_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Field(default="anon")`` and positional ``Field(0, ...)`` carry literal
+    defaults and are copied into the view rather than refused as computed."""
+    root, where = _app(tmp_path)
+    events = root / "probe" / "modules" / "contacts" / "events.py"
+    events.write_text(
+        "from pydantic import Field\n\n"
+        + events.read_text(encoding="utf-8")
+        + f'\n\nclass ContactCreated(Event, channel="{CHANNEL}"):\n'
+        "    contact_id: UUID\n"
+        '    nickname: str = Field(default="anon")\n'
+        "    score: int = Field(0, ge=0)\n"
+        "    tenant_id: UUID\n",
+        encoding="utf-8",
+    )
+    add.add_consumer("deals", CHANNEL, where, [])
+    view = _view(root)
+    assert "    nickname: str = 'anon'\n    score: int = 0\n" in view
+    _generate(root)  # no C025
+    assert _refusals(root, _scaffolded_payload(root, monkeypatch)) == []
+
+
+def test_a_field_call_with_computed_default_is_still_refused(tmp_path: Path) -> None:
+    """``Field(default_factory=...)`` has no literal default: refused."""
+    root, where = _app(tmp_path)
+    events = root / "probe" / "modules" / "contacts" / "events.py"
+    events.write_text(
+        "from uuid import UUID\n\n"
+        "from pydantic import Field\n\n"
+        "from sandloom.sdk import Event\n\n\n"
+        f'class ContactCreated(Event, channel="{CHANNEL}"):\n'
+        "    contact_id: UUID\n"
+        "    nickname: str = Field(default_factory=str)\n"
+        "    tenant_id: UUID\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(add.GeneratorError, match="nickname a computed default"):
+        add.add_consumer("deals", CHANNEL, where, [])
+    assert not (root / "probe" / "modules" / "deals" / "consumers.py").exists()
+
+
 @pytest.mark.parametrize("fields", [[], ["nickname:str"]])
 def test_a_computed_default_of_a_producer_class_is_refused(
     tmp_path: Path, fields: list[str]
@@ -309,10 +368,12 @@ def test_a_view_of_an_exported_schema_keeps_its_required_properties(
 
 
 def test_an_exported_optional_property_keeps_its_schema_default(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The schema's ``default`` is the view's default; an optional property with
-    none (a computed default upstream) is left out, and naming it is refused."""
+    """The schema's ``default`` is the view's default (including a JSON integer
+    default on a ``number`` property). An optional property with no ``default``
+    key becomes ``T | None = None``. An optional property with a non-scalar
+    ``default`` is left out when unnamed and refused when named."""
     root, where = _app(tmp_path)
     assert where.shared_dir is not None
     exported = where.shared_dir / "events" / f"{CHANNEL}.json"
@@ -325,7 +386,13 @@ def test_an_exported_optional_property_keeps_its_schema_default(
                     "contact_id": {"type": "string", "format": "uuid"},
                     "nickname": {"type": "string", "default": "anon"},
                     "vip": {"type": "boolean", "default": False},
+                    "rate": {"type": "number", "default": 0},
                     "created": {"type": "string"},
+                    "ref": {
+                        "type": "string",
+                        "format": "uuid",
+                        "default": "00000000-0000-0000-0000-000000000000",
+                    },
                     "tenant_id": {"type": "string", "format": "uuid"},
                 },
                 "required": ["contact_id", "tenant_id"],
@@ -333,9 +400,48 @@ def test_an_exported_optional_property_keeps_its_schema_default(
         ),
         encoding="utf-8",
     )
-    with pytest.raises(add.GeneratorError, match="computes its default"):
-        add.add_consumer("deals", CHANNEL, where, ["created:str"])
+    with pytest.raises(add.GeneratorError, match="default"):
+        add.add_consumer("deals", CHANNEL, where, ["ref:UUID"])
+    with pytest.raises(add.GeneratorError, match=r"created.*str"):
+        add.add_consumer("deals", CHANNEL, where, ["created:int"])
     add.add_consumer("deals", CHANNEL, where, [])
     view = _view(root)
-    assert "    nickname: str = 'anon'\n    vip: bool = False\n" in view
-    assert "created: " not in view
+    assert (
+        "    nickname: str = 'anon'\n"
+        "    vip: bool = False\n"
+        "    rate: float = 0.0\n"
+        "    created: str | None = None\n"
+    ) in view
+    assert "ref: " not in view
+    assert _refusals(root, _scaffolded_payload(root, monkeypatch)) == []
+
+
+def test_an_exported_optional_property_without_default_can_be_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Naming an optional property with no ``default`` key via ``--field``
+    writes ``T | None = None`` and imports ``T`` when needed."""
+    root, where = _app(tmp_path)
+    assert where.shared_dir is not None
+    exported = where.shared_dir / "events" / f"{CHANNEL}.json"
+    exported.parent.mkdir(parents=True, exist_ok=True)
+    exported.write_text(
+        json.dumps(
+            {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "owner_id": {"type": "string", "format": "uuid"},
+                    "note": {"type": "string"},
+                },
+                "required": ["name"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    add.add_consumer("deals", CHANNEL, where, ["owner_id:UUID"])
+    view = _view(root)
+    assert "from uuid import UUID" in view
+    assert "    name: str\n    owner_id: UUID | None = None\n" in view
+    assert "note" not in view
+    assert _refusals(root, _scaffolded_payload(root, monkeypatch)) == []
