@@ -107,9 +107,16 @@ class CustomBuildHook(BuildHookInterface[BuilderConfig]):
         self._temporary = tempfile.TemporaryDirectory(prefix="sandloom-sdist-")
         project = Path(self._temporary.name) / "pyproject.toml"
         project.write_text(source)
-        build_data["force_include"][str(project)] = "pyproject.toml"
+        force_include = build_data["force_include"]
+        # Hatch already force-includes the repository manifest for an sdist.
+        # Replace that entry: two tar members with the same name make the
+        # standalone build depend on source-path ordering and tar extraction.
+        force_include.pop(str(Path(self.root) / "pyproject.toml"), None)
+        force_include[str(project)] = "pyproject.toml"
 
-    def finalize(self, version: str, build_data: dict[str, Any], artifact_path: str) -> None:
+    def finalize(
+        self, version: str, build_data: dict[str, Any], artifact_path: str
+    ) -> None:
         if self._temporary is not None:
             self._temporary.cleanup()
             self._temporary = None

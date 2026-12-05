@@ -63,11 +63,13 @@ from uuid import UUID, uuid4
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel
 
 import sandloom.core.testing.boot as _boot
 from sandloom.core import rpc_binding, rpc_identity, rpc_pair_mac
+from sandloom.core.http.tenant_scope import TENANT_REQUIRED
+from sandloom.core.module_api import ContractCallError
 from sandloom.core.rpc import RemoteServiceProxy, RemoteServiceUnavailable, rpc_router
 from sandloom.core.rpc.client import _new_rpc_client
 from sandloom.core.rpc.context import (
@@ -89,6 +91,7 @@ from sandloom.core.signing_keys import (
     x25519_public_pem,
 )
 from sandloom.core.tenant import bind_tenant
+from sandloom.core.tenant_context import MissingTenantError
 from sandloom.core.url_split import redact, split_url
 
 #: Placeholder replaced by a fresh unique string on each path (see module doc).
@@ -149,6 +152,16 @@ def _shape(value: Any) -> Any:
 
 
 def _error_shape(exc: BaseException) -> tuple[Any, ...]:
+    if isinstance(exc, MissingTenantError):
+        # The local exception has internal diagnostics; dispatch exposes only
+        # this stable refusal. Keep comparing the full RPC error shape below.
+        return (
+            ContractCallError.__qualname__,
+            status.HTTP_400_BAD_REQUEST,
+            "the call ran with no tenant bound",
+            {},
+            TENANT_REQUIRED,
+        )
     if (
         isinstance(exc, RemoteServiceUnavailable)
         and getattr(exc, "code", None) == "provider_error"

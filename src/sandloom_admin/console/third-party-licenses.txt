@@ -2528,7 +2528,7 @@ SOFTWARE.
 
 --------------------
 
-react-router@7.18.4 — LICENSE.md
+react-router@7.18.7 — LICENSE.md
 MIT License
 
 Copyright (c) React Training LLC 2015-2019
@@ -2556,7 +2556,7 @@ SOFTWARE.
 
 --------------------
 
-react-router-dom@7.18.4 — LICENSE.md
+react-router-dom@7.18.7 — LICENSE.md
 MIT License
 
 Copyright (c) React Training LLC 2015-2019
@@ -2636,7 +2636,7 @@ SOFTWARE.
 
 --------------------
 
-set-cookie-parser@2.7.2 — LICENSE
+set-cookie-parser@2.7.3 — LICENSE
 The MIT License (MIT)
 
 Copyright (c) 2015 Nathan Friedly <nathan@nfriedly.com> (http://nfriedly.com/)

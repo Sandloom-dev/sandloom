@@ -46,6 +46,7 @@ from sandloom.core.module_api._service_registry import ServiceUnavailableInDeplo
 from sandloom.core.rpc import envelope as rpc_envelope
 from sandloom.core.rpc import proxy as rpc_proxy
 from sandloom.core.rpc import wire as rpc_wire
+from sandloom.core.tenant_context import current_tenant_id
 from sandloom.core.testing import InMemoryAtomicStore
 
 #: This process's RPC identity: every RPC test calls itself as ``svc``.
@@ -163,6 +164,11 @@ class Demo:
     @contract_method
     async def protocol_error(cls) -> int:
         raise Denied()
+
+    @classmethod
+    @contract_method
+    async def tenant(cls) -> UUID:
+        return current_tenant_id()
 
     @classmethod
     @contract_method
@@ -331,6 +337,8 @@ async def test_local_and_rpc_results_and_errors_are_identical(
             ContractCase("throttled"),
             ContractCase("protocol_error"),
             ContractCase("crash"),
+            ContractCase("tenant", tenant=ids[0]),
+            ContractCase("tenant", label="missing tenant -> 400"),
             ContractCase("paint", (Color.BLUE, UNIQUE)),
         ],
         transport=transport,
