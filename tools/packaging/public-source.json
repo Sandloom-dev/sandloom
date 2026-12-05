@@ -3188,6 +3188,8 @@
         "tools/ci/pr_evidence.py",
         "tools/ci/pr_wait.py",
         "tools/ci/required_ci.py",
+        "tools/ci/shard-timings-parallel.json",
+        "tools/ci/shard-timings-serial.json",
         "tools/ci/skip_ledger.py",
         "tools/ci/skip_ledger_allowlist.json",
         "tools/ci/unless_ci_passed.sh",

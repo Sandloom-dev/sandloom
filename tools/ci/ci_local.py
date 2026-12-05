@@ -476,6 +476,10 @@ IGNORED_JOBS.update(
         "the run directory's *-artifact-skip-ledger/*.json (docs/contributing/local-ci.md)",
         (
             "ci.yml",
+            "backend-coverage",
+        ): "hosted aggregation; local shards copy coverage data as artifacts",
+        (
+            "ci.yml",
             "ci-required",
         ): "hosted result aggregator; its fail-closed behavior is unit-tested",
     }
@@ -494,8 +498,9 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:changes": "3cdff8546e19f580",
     "ci.yml:backend-static": "6ebf740bb2f4890f",
     "ci.yml:supply-chain": "f97313a67b7eacd0",
-    "ci.yml:backend-tests": "180a89247d8c71ee",
-    "ci.yml:backend-tests-isolation": "611e931a41f4b5cd",
+    "ci.yml:backend-tests": "0b6fe4913fdc67d1",
+    "ci.yml:backend-coverage": "e8d3b7b57540ea99",
+    "ci.yml:backend-tests-isolation": "7a865cc49b42e978",
     "ci.yml:kernel-without-batteries": "62fb0a724158b96f",
     "ci.yml:kernel-without-redis": "1b47947e933b0984",
     "ci.yml:redis-drivers": "0c69e19ecb7be5fb",
@@ -516,7 +521,7 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:architecture": "7fa82238721b3d55",
     "ci.yml:admin-ui": "2381440aadc9830d",
     "ci.yml:dependency-review": "2b19360e2aa6b603",
-    "ci.yml:ci-required": "2f64e441c11407a6",
+    "ci.yml:ci-required": "47b6b88525e6f23d",
     "docs.yml:build": "339b44c753baded2",
     "architecture-check.yml:check": "879b74a6461b16fe",
 }
@@ -923,9 +928,11 @@ def local_jobs(root: Path) -> list[LocalJob]:
             # new beside its `app` and is no file-name part: left out, as is
             # backend-tests' `ledger` (its skip-ledger file name).
             suffix = "-".join(
-                str(v)
+                str(v).replace("/", "-of-") if k == "part" else str(v)
                 for k, v in combo.items()
-                if not isinstance(v, bool) and "/" not in str(v) and k != "ledger"
+                if not isinstance(v, bool)
+                and (k == "part" or "/" not in str(v))
+                and k != "ledger"
             )
             name = f"{spec.local}-{suffix}" if suffix else spec.local
             jobs.append(LocalJob(name, spec, body, combo))

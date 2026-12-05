@@ -26,7 +26,9 @@ always started last and the seeded file order was lost.
 shuffled run: whole files, dealt in the seeded order to the part with the
 fewest tests so far. The N parts of one seed are disjoint and together
 are the whole selection; another seed deals the files differently, so two
-files that never meet in one process under one seed meet under others.
+files that never meet in one process under one seed can meet under others.
+With ``--sandloom-shard-timings``, a versioned per-file estimate gives the
+worst-known files a head start in assignment, without changing execution order.
 
 Imports nothing from the framework: it only reorders the collected items.
 """
@@ -34,14 +36,18 @@ Imports nothing from the framework: it only reorders the collected items.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 _SEED_KEY = pytest.StashKey[int]()
 _SHARD_KEY = pytest.StashKey[tuple[int, int, int, int]]()
+_TIMINGS_KEY = pytest.StashKey[dict[str, int]]()
+_FALLBACK_MS_PER_TEST = 100
 #: A file with a test marked this way is handed out first (see above).
 SLOW_MARKER = "slow"
 
@@ -67,6 +73,33 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "(whole files, balanced by test count) of the shuffled run"
         ),
     )
+
+    parser.getgroup("sandloom").addoption(
+        "--sandloom-shard-timings",
+        action="store",
+        default=None,
+        metavar="FILE",
+        help="balance shards using a JSON map of test file to estimated milliseconds",
+    )
+
+
+def _read_timings(config: pytest.Config) -> dict[str, int]:
+    raw = config.getoption("sandloom_shard_timings", None)
+    if raw is None:
+        return {}
+    if _shard(config) is None:
+        raise pytest.UsageError("--sandloom-shard-timings needs --sandloom-shard")
+    try:
+        data = json.loads(Path(raw).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise pytest.UsageError(f"--sandloom-shard-timings: {exc}") from exc
+    if not isinstance(data, dict) or any(
+        type(value) is not int or value <= 0 for value in data.values()
+    ):
+        raise pytest.UsageError(
+            "--sandloom-shard-timings: expected a JSON object of positive milliseconds"
+        )
+    return data
 
 
 def _shard(config: pytest.Config) -> tuple[int, int] | None:
@@ -106,6 +139,7 @@ def pytest_configure(config: pytest.Config) -> None:
     if config.pluginmanager.hasplugin("xdist"):
         config.pluginmanager.register(_XdistHooks(), "sandloom-shuffle-xdist")
     _shard(config)
+    config.stash[_TIMINGS_KEY] = _read_timings(config)
     if _seed(config) is not None and hasattr(config.option, "loadscopereorder"):
         # The controller hands out the files in the seeded order (see above).
         config.option.loadscopereorder = False
@@ -150,9 +184,16 @@ def pytest_collection_modifyitems(
     shard = _shard(config)
     if shard is not None:
         index, total = shard
-        kept = _deal(files, {name: len(by_file[name]) for name in files}, total)[
-            index - 1
-        ]
+        sizes = {name: len(by_file[name]) for name in files}
+        timings = config.stash.get(_TIMINGS_KEY, {})
+        if timings:
+            sizes = _estimated_sizes(files, sizes, timings, seed)
+            # Assign the longest files before the bins fill. Equal weights
+            # retain seeded order; execution still follows the shuffled list.
+            assignment = sorted(files, key=sizes.__getitem__, reverse=True)
+        else:
+            assignment = files
+        kept = _deal(assignment, sizes, total)[index - 1]
         dropped = [i for name in files if name not in kept for i in by_file[name]]
         if dropped:
             config.hook.pytest_deselected(items=dropped)
@@ -169,9 +210,26 @@ def pytest_collection_modifyitems(
     items[:] = shuffled
 
 
+def _estimated_sizes(
+    files: list[str], counts: dict[str, int], timings: dict[str, int], seed: int
+) -> dict[str, int]:
+    sizes = {}
+    for name in files:
+        fallback = counts[name] * _FALLBACK_MS_PER_TEST
+        weight = timings.get(name)
+        if weight is not None:
+            # The logged top phases are partial estimates, not hard durations.
+            # Seeded jitter varies the grouping of similarly expensive files,
+            # rather than replaying the same process contamination pairs.
+            jitter = 85 + int.from_bytes(_rank(seed, name), "big") % 31
+            fallback = max(fallback, weight * jitter // 100)
+        sizes[name] = fallback
+    return sizes
+
+
 def _deal(files: list[str], sizes: dict[str, int], total: int) -> list[set[str]]:
     """Deal ``files`` (already in their seeded order) to ``total`` parts, each
-    to the part with the fewest tests so far (the lowest index on a tie)."""
+    to the part with the smallest total weight so far (lowest index on a tie)."""
     parts: list[set[str]] = [set() for _ in range(total)]
     counts = [0] * total
     for name in files:
@@ -198,6 +256,9 @@ def pytest_terminal_summary(
     replay = f"--sandloom-shuffle={seed}"
     if shard is not None:
         replay += f" --sandloom-shard={shard[0]}/{shard[1]}"
+        timing_file = config.getoption("sandloom_shard_timings", None)
+        if timing_file is not None:
+            replay += f" --sandloom-shard-timings={timing_file}"
         if _SHARD_KEY in config.stash:
             files, all_files, tests, all_tests = config.stash[_SHARD_KEY]
             terminalreporter.write_line(

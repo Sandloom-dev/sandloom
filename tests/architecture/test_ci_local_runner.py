@@ -499,6 +499,19 @@ def test_slow_suites_run_on_311_and_312_only(ci_local: ModuleType) -> None:
     assert "--cov" in commands["3.12"]
 
 
+def test_local_ci_names_do_not_collide_across_backend_parts(
+    ci_local: ModuleType,
+) -> None:
+    jobs = [
+        job for job in ci_local.local_jobs(REPO) if job.spec.local == "backend-tests"
+    ]
+    names = {job.name for job in jobs}
+    assert len(names) == len(jobs) == 6
+    for python in ("3.11", "3.12"):
+        for part in (1, 2):
+            assert f"backend-tests-{python}-{part}-of-2" in names
+
+
 def _runnable_apps() -> set[str]:
     """Every app in the repository an owner runs ``sandloom test`` in: each
     ``examples/*`` and ``docs/tutorial-app/*`` directory with an
