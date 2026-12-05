@@ -56,9 +56,7 @@ def _clean_sys_modules() -> Iterator[None]:
     finally:
         sys.path[:] = path
         for name in list(sys.modules):
-            if name not in before and (
-                name == "probe" or name.startswith("probe.") or name.startswith("s4_")
-            ):
+            if name not in before and name.startswith("s4_"):
                 del sys.modules[name]
 
 
@@ -69,8 +67,9 @@ def _redis_free(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _fresh_app(tmp_path: Path) -> Path:
-    generate_project("probe", tmp_path, sample_module="notes")
-    root = tmp_path / "probe"
+    # A generic "probe" can already be imported by another scaffold test.
+    generate_project("s4_probe", tmp_path, sample_module="notes")
+    root = tmp_path / "s4_probe"
     where = add.layout(root)
     add.add_module("stats", where)
     add.add_event("notes", "NoteArchived", where, ["note_id:UUID", "reason:str"])
@@ -86,7 +85,7 @@ def _fresh_app(tmp_path: Path) -> Path:
 
 def test_application_generate_writes_event_view_classes(tmp_path: Path) -> None:
     root = _fresh_app(tmp_path)
-    events_dir = root / "probe" / "shared" / "events"
+    events_dir = root / "s4_probe" / "shared" / "events"
     view_file = events_dir / "notes_note_archived_v1.py"
     item_file = events_dir / "notes_item_created_v1.py"
     assert view_file.is_file(), f"missing {view_file}"
@@ -111,8 +110,8 @@ async def test_generated_view_is_read_only_and_decodes_producer_payload(
     sys.path.insert(0, str(root))
     importlib.invalidate_caches()
 
-    producer_mod = importlib.import_module("probe.modules.notes.events")
-    view_mod = importlib.import_module("probe.shared.events.notes_note_archived_v1")
+    producer_mod = importlib.import_module("s4_probe.modules.notes.events")
+    view_mod = importlib.import_module("s4_probe.shared.events.notes_note_archived_v1")
     producer_cls = producer_mod.NoteArchived
     view_cls = view_mod.NoteArchived
 
@@ -139,7 +138,7 @@ def test_stale_check_detects_missing_modified_and_orphan_event_views(
     tmp_path: Path,
 ) -> None:
     root = _fresh_app(tmp_path)
-    view_file = root / "probe" / "shared" / "events" / "notes_note_archived_v1.py"
+    view_file = root / "s4_probe" / "shared" / "events" / "notes_note_archived_v1.py"
     original = view_file.read_text(encoding="utf-8")
 
     # 1. Modified view fails --check and is not overwritten
@@ -162,7 +161,7 @@ def test_stale_check_detects_missing_modified_and_orphan_event_views(
     assert view_file.read_text(encoding="utf-8") == original
 
     # 4. Dropping the producer event makes the view an orphan
-    events_py = root / "probe" / "modules" / "notes" / "events.py"
+    events_py = root / "s4_probe" / "modules" / "notes" / "events.py"
     text = events_py.read_text(encoding="utf-8")
     events_py.write_text(text.split("class NoteArchived")[0], encoding="utf-8")
     code, output = add.run_generate(root, "--check")
@@ -179,13 +178,13 @@ def test_app_module_importing_unwritten_shared_event_view_still_generates(
     tmp_path: Path,
 ) -> None:
     root = _fresh_app(tmp_path)
-    view_file = root / "probe" / "shared" / "events" / "notes_note_archived_v1.py"
+    view_file = root / "s4_probe" / "shared" / "events" / "notes_note_archived_v1.py"
     view_file.unlink()
 
-    consumers_py = root / "probe" / "modules" / "stats" / "consumers.py"
+    consumers_py = root / "s4_probe" / "modules" / "stats" / "consumers.py"
     consumers_py.write_text(
         "from sandloom.sdk import on\n"
-        "from probe.shared.events.notes_note_archived_v1 import NoteArchived\n\n\n"
+        "from s4_probe.shared.events.notes_note_archived_v1 import NoteArchived\n\n\n"
         "@on(NoteArchived, name='on_note_archived')\n"
         "async def on_note_archived(event: NoteArchived) -> None:\n"
         "    pass\n",
@@ -199,7 +198,7 @@ def test_app_module_importing_unwritten_shared_event_view_still_generates(
     # Imported generated view registers NO producer in stats (only stats's own)
     sys.path.insert(0, str(root))
     importlib.invalidate_caches()
-    found = discover("probe.modules.stats")
+    found = discover("s4_probe.modules.stats")
     assert "notes.note.archived.v1" not in [p.channel for p in found.producers]
     assert [c.event.channel for c in found.consumers] == ["notes.note.archived.v1"]
 
