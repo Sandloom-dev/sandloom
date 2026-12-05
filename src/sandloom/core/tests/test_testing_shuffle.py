@@ -7,6 +7,7 @@ Each case collects a tiny project in a real ``pytest`` subprocess.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -134,6 +135,31 @@ def test_the_shards_of_one_seed_split_whole_files_and_cover_the_run(
     # another seed deals the files differently
     others = [{i.split("::")[0] for i in ids} for ids, _ in runs[3:]]
     assert len({frozenset(f) for f in others}) > 1
+
+
+@pytest.mark.subprocess_probe
+def test_timing_weights_balance_whole_files_without_changing_execution_order(
+    tmp_path: Path,
+) -> None:
+    root = _project(tmp_path / "project")
+    (root / "timings.json").write_text(
+        json.dumps({"test_a.py": 36000, "test_b.py": 35000})
+    )
+    flags = ["--sandloom-shuffle=17", "--sandloom-shard-timings=timings.json"]
+    (whole, _), (left, report), (right, _) = _collect_all(
+        root,
+        ["--sandloom-shuffle=17"],
+        [*flags, "--sandloom-shard=1/2"],
+        [*flags, "--sandloom-shard=2/2"],
+    )
+    assert set(left).isdisjoint(right)
+    assert set(left) | set(right) == set(whole)
+    assert left == [node for node in whole if node in left]
+    assert right == [node for node in whole if node in right]
+    files = [{node.split("::", 1)[0] for node in part} for part in (left, right)]
+    assert files[0].isdisjoint(files[1])
+    assert all(len(part & {"test_a.py", "test_b.py"}) == 1 for part in files)
+    assert "--sandloom-shard-timings=timings.json" in report
 
 
 @pytest.mark.subprocess_probe

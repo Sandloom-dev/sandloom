@@ -202,16 +202,25 @@ lock and Python selection and do not use this shared uv cache.
 ## Serial isolation performance
 
 The serial pass retains every in-process test and its shuffled file order.
-It runs as two shards of one seed. Each shard is one serial process over
-half the files: the seed deals each file to the shard with fewer tests so
-far. The two shards together are the whole selection. One serial process
-took about 10.7 minutes on a hosted runner; a shard takes about half.
+It runs as two shards of one seed. The two shards are disjoint and together
+cover the entire selection. CI assigns whole files by estimated elapsed time,
+putting the heaviest first; files without history use a test-count estimate.
+Seeded variation keeps the groups from always being identical. The file and
+test order **inside** a shard still comes from the original shuffle.
 
-The gate is weaker in one respect, and that is the owner's call. Under one
-seed, a leak from file A shows in file B only when both share a shard. Every
-seed deals the files anew. So a given pair shares a process in about half of
-the release runs, not in all of them. More shards would not shorten the
-release, because the compatibility matrix (about 5 minutes) is then longest.
+A leak from file A can expose itself through file B only when both share a
+process. Two shuffled shards preserve a chance of meeting across releases;
+do not add more isolation shards merely to cut time. The parallel Python 3.11
+and 3.12 full matrices also use two whole-file shards, with their own timing
+profile. Python 3.13/3.14 and the fast PR test selection are unchanged.
+
+The optional timing profiles in `tools/ci/shard-timings-{serial,parallel}.json`
+store per-file milliseconds. They start with the largest observed sums of
+logged setup/call/teardown phases from full runs 47522497429, 47525809887,
+and 47512216530, not a complete profile. To update them, compare multiple
+full runs, remeasure the longest files and shard imbalance, and commit the
+profile. Replay output includes both the seed and the profile path: use the
+same checkout for a replay.
 
 `subprocess_probe` marks only checks whose tested runtime is entirely in a
 fresh child interpreter (package build/install and CLI/plugin isolation probes).
@@ -258,9 +267,15 @@ so a quarter of the count would barely exercise them.
 The full workflow remains opt-in. Data extraction has no nightly schedule;
 it can also be requested manually or with the `extraction-e2e` PR label.
 Comparative load benchmarks retain their explicit manual/label opt-in.
-The PyPI release workflow requests full backend validation. Dry runs retain
-validated artifacts without uploading; real uploads additionally require owner
-approval in the `pypi` environment.
+The PyPI release workflow requests full backend validation. For a routine
+release, merge after the PR gate, then run Release (PyPI) once on the selected
+`main` commit. It already runs the full matrix before publishing, so a separate
+manual full validation is useful only when deliberately requesting pre-merge
+evidence. Dry runs retain validated artifacts without uploading; real uploads
+additionally require owner approval in the `pypi` environment.
+
+Each Python 3.12 shard reports raw coverage. The full gate requires both data
+files and the combined report; the final HTML upload itself is informational.
 
 ### Reusing the PR run on the same tree
 

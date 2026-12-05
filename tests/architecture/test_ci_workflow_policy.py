@@ -134,6 +134,7 @@ def test_serial_gate_only_omits_probes_still_covered_by_the_full_matrix(runner):
     assert serial["strategy"]["fail-fast"] is False
     assert f"--sandloom-shard=${{{{ matrix.shard }}}}/{len(shards)}" in command
     assert "--sandloom-shuffle=${{ github.run_id }}" in command
+    assert "--sandloom-shard-timings=tools/ci/shard-timings-serial.json" in command
     parallel = next(
         s["run"]
         for s in jobs["backend-tests"]["steps"]
@@ -178,7 +179,7 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
         },
     ]
     # The parts share one seed, so together they are the whole fast suite;
-    # a full-validation row is one job with a fresh seed and no part.
+    # the full-validation slow lanes also share a seed per pair of shards.
     command = next(
         s["run"] for s in job["steps"] if "--sandloom-shuffle" in s.get("run", "")
     )
@@ -191,10 +192,47 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
     full = runner._expand_matrix(job, full_validation=True)
     assert {row["python"] for row in full} == {"3.11", "3.12", "3.13", "3.14"}
     assert {row["python"] for row in full if row["slow"]} == {"3.11", "3.12"}
-    assert [row["python"] for row in full if row["coverage"]] == ["3.12"]
+    for python in ("3.11", "3.12"):
+        rows = [row for row in full if row["python"] == python]
+        assert {row["part"] for row in rows} == {"1/2", "2/2"}
+        assert all(
+            row["slow"] and row["coverage"] == (python == "3.12") for row in rows
+        )
+    assert all(
+        "part" not in row and not row["coverage"]
+        for row in full
+        if row["python"] in {"3.13", "3.14"}
+    )
+    assert "--sandloom-shard-timings=tools/ci/shard-timings-parallel.json" in command
     # Each row's skip ledger has its own file and artifact (skip-ledger job).
     for rows in (full, runner._expand_matrix(job, full_validation=False)):
         assert len({row["ledger"] for row in rows}) == len(rows)
+
+
+def test_full_coverage_combines_both_required_disjoint_shards(runner):
+    jobs = workflow("ci.yml")["jobs"]
+    coverage = jobs["backend-coverage"]
+    assert coverage["needs"] == "backend-tests"
+    assert coverage["if"] == "${{ inputs.full_validation }}"
+    assert "backend-coverage" in jobs["ci-required"]["needs"]
+    report = next(
+        step["run"]
+        for step in coverage["steps"]
+        if "coverage combine" in step.get("run", "")
+    )
+    backend = jobs["backend-tests"]
+    upload = next(
+        step
+        for step in backend["steps"]
+        if step.get("name") == "Upload raw shard coverage"
+    )
+    assert upload["with"]["if-no-files-found"] == "error"
+    for row in runner._expand_matrix(backend, full_validation=True):
+        if row["coverage"]:
+            data = runner.interpolate(upload["with"]["path"], {"matrix": row})
+            assert data in report
+    assert 'test -s "$first"' in report and 'test -s "$second"' in report
+    assert 'coverage combine --keep "$first" "$second"' in report
 
 
 def test_full_serial_gate_can_start_before_change_classification(runner):

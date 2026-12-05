@@ -121,7 +121,7 @@ a full run.**
 | job | engine | why |
 |---|---|---|
 | `supply-chain`, `architecture-check`, `docs`, `deploy-profiles`, `docker-build` | **act** (the real workflow job) | none |
-| `backend-static`, `backend-tests-3.11/3.12/3.13`, `kernel-without-batteries`, `kernel-without-redis`, `second-db-test-lane`, `benchmarks-security`, `examples-*` | fallback (container) | ci.yml reaches its services at `localhost:5433` / `localhost:6380`. Under act that only works with host networking, where those ports are the shared dev containers `sandloom_postgres_test` / `sandloom_redis_test` (tests would truncate them); `backend-tests` also starts `docker run --name redis -p 6380:6379`, which collides by name and port |
+| `backend-static`, `backend-tests-*`, `kernel-without-batteries`, `kernel-without-redis`, `second-db-test-lane`, `benchmarks-security`, `examples-*` | fallback (container) | ci.yml reaches its services at `localhost:5433` / `localhost:6380`. Under act that only works with host networking, where those ports are the shared dev containers `sandloom_postgres_test` / `sandloom_redis_test` (tests would truncate them); `backend-tests` also starts `docker run --name redis -p 6380:6379`, which collides by name and port |
 | `quickstart` | fallback (container) | the documented quickstart (`tools/smoke/quickstart_check.py`) against the job's own Postgres `:5433` / Redis `:6380`, which under act would be the shared dev containers |
 | `app-recipes` | fallback (container) | the `sandloom docs` recipes run in a generated app (`tools/smoke/recipes_check.py`), against the job's own Postgres / Redis like `quickstart` |
 | `microservices-smoke` | fallback (host docker) | the step hard-codes the gateway at `localhost:8080` and the stack's default subnet; two stacks would collide |
@@ -170,8 +170,8 @@ CI).
 
 | job | suite |
 |---|---|
-| `backend-tests-3.11` | full (`-n auto --dist loadfile`) |
-| `backend-tests-3.12` | full, with coverage (`COVERAGE_CORE=sysmon`) |
+| `backend-tests-3.11-1-of-2`, `-2-of-2` | full across two file shards (`-n auto --dist loadfile`) |
+| `backend-tests-3.12-1-of-2`, `-2-of-2` | full across two file shards, with coverage (`COVERAGE_CORE=sysmon`) |
 | `backend-tests-3.13`, `backend-tests-3.14` | `-m "not slow"` |
 | `backend-tests-isolation-1`, `-2` | the serial gate's two shards of one seed (`--sandloom-shard=<k>/2`; the seed is the commit's, so both shards deal the same files) |
 
@@ -295,8 +295,10 @@ values `tools/ci/ci_local.sh --check` prints.
 - The non-PR workflows
   (`release.yml`, `packages.yml`, `benchmarks.yml`, `extraction-e2e.yml`).
 - Uploading artifacts: act jobs list what they would upload; fallback jobs
-  (the coverage HTML of `backend-tests-3.12`) copy it into the run directory
-  ([Artifact steps](#artifact-steps)). `actions/cache` (mypy cache) is not
+  copy artifacts into the run directory ([Artifact steps](#artifact-steps)).
+  The two Python 3.12 coverage data files can be combined from a checkout of
+  the tested commit: `uv run coverage combine --keep PATH_TO_PART1 PATH_TO_PART2`,
+  then `uv run coverage html`. Hosted CI runs that aggregation automatically. `actions/cache` (mypy cache) is not
   restored in the fallback.
 - Docker Desktop on macOS is an arm64 Linux VM; GitHub runners are x86_64.
   Native wheels and the production image are therefore built for arm64.
