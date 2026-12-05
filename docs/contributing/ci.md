@@ -215,12 +215,13 @@ and 3.12 full matrices also use two whole-file shards, with their own timing
 profile. Python 3.13/3.14 and the fast PR test selection are unchanged.
 
 The optional timing profiles in `tools/ci/shard-timings-{serial,parallel}.json`
-store per-file milliseconds. They start with the largest observed sums of
-logged setup/call/teardown phases from full runs 47522497429, 47525809887,
-and 47512216530, not a complete profile. To update them, compare multiple
-full runs, remeasure the longest files and shard imbalance, and commit the
-profile. Replay output includes both the seed and the profile path: use the
-same checkout for a replay.
+store per-file milliseconds. They use the longest observed totals for each
+file, derived from the slow phases logged by three full runs. This is a
+partial profile, not a timing for every test.
+
+Compare multiple full runs before recalibrating the profile. Recheck the
+longest files and the gap between shards. Replay output includes the seed
+and profile path; use the same checkout.
 
 `subprocess_probe` marks only checks whose tested runtime is entirely in a
 fresh child interpreter (package build/install and CLI/plugin isolation probes).
