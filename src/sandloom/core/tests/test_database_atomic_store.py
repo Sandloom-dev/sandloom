@@ -19,6 +19,7 @@ import types
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -367,25 +368,66 @@ async def test_a_losing_insert_of_set_subject_state_reads_again(
 async def test_sqlite_writers_wait_for_their_turn_outside_the_statement_deadline(
     sqlite_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ten writers of 0.1 s each take 1 s together, past a 0.4 s deadline: each
-    one's own statement fits it, so none may raise ``Timeout`` for the wait."""
+    """Run real SQLite writes; check deadline entry at the queue boundary."""
     original = DatabaseAtomicStoreProvider._write_if_higher
+    first_holds_write, release_first, others_waiting = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    deadlines: list[float] = []
+    waiting = 0
+    statement_budget = 5.0
 
-    async def slow(*args: Any, **kwargs: Any) -> str | None:
+    @asynccontextmanager
+    async def record_deadline(delay: float) -> AsyncIterator[None]:
+        deadlines.append(delay)
+        async with asyncio.timeout(delay):
+            yield
+
+    async def record_wait(
+        fs: set[asyncio.Future[Any]], *, timeout: float
+    ) -> tuple[set[asyncio.Future[Any]], set[asyncio.Future[Any]]]:
+        nonlocal waiting
+        waiting += 1
+        if waiting == 10:  # the first acquisition and nine queued writers
+            others_waiting.set()
+        return await asyncio.wait(fs, timeout=timeout)
+
+    async def hold_first(*args: Any, **kwargs: Any) -> str | None:
         held = await original(*args, **kwargs)
-        await asyncio.sleep(0.1)  # the write lock is still held
+        if not first_holds_write.is_set():
+            first_holds_write.set()
+            await release_first.wait()  # the write transaction is still open
         return held
 
     monkeypatch.setattr(
-        DatabaseAtomicStoreProvider, "_write_if_higher", staticmethod(slow)
+        store_module,
+        "asyncio",
+        types.SimpleNamespace(
+            **{**vars(asyncio), "timeout": record_deadline, "wait": record_wait}
+        ),
     )
-    provider = _provider(sqlite_url, statement_timeout_seconds=0.4)
+    monkeypatch.setattr(
+        DatabaseAtomicStoreProvider, "_write_if_higher", staticmethod(hold_first)
+    )
+    provider = _provider(sqlite_url, statement_timeout_seconds=statement_budget)
+    writers = [asyncio.create_task(provider.set_subject_state("k", "v1:after:0"))]
     try:
-        await asyncio.gather(
-            *(provider.set_subject_state("k", f"v1:after:{i}") for i in range(10))
+        await asyncio.wait_for(first_holds_write.wait(), 30)
+        writers.extend(
+            asyncio.create_task(provider.set_subject_state("k", f"v1:after:{i}"))
+            for i in range(1, 10)
         )
+        await asyncio.wait_for(others_waiting.wait(), 30)
+        assert deadlines == [statement_budget], "a queued writer started its deadline"
+        release_first.set()
+        assert await asyncio.gather(*writers) == [f"v1:after:{i}" for i in range(10)]
+        assert deadlines == [statement_budget] * 10
         assert await provider.get("k") == "v1:after:9"
     finally:
+        release_first.set()
+        await asyncio.gather(*writers, return_exceptions=True)
         await provider.aclose()
 
 
