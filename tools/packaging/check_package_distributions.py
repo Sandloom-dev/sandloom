@@ -124,7 +124,9 @@ def _check_license_metadata(payload: bytes, artifact: Path) -> None:
         )
 
 
-def _check_license_files(wheel: Path, source_archive: Path | None = None) -> None:
+def _check_distribution_metadata(
+    wheel: Path, source_archive: Path | None = None
+) -> None:
     expected = {
         name: (BACKEND_ROOT / name).read_bytes() for name in ("LICENSE", "NOTICE")
     }
@@ -160,6 +162,15 @@ def _check_license_files(wheel: Path, source_archive: Path | None = None) -> Non
                 raise RuntimeError(f"{source_archive.name}: missing PKG-INFO contents")
             _check_license_metadata(metadata.read(), source_archive)
             prefix = metadata_path.removesuffix("PKG-INFO")
+            manifests = [
+                member
+                for member in archive.getmembers()
+                if member.name == prefix + "pyproject.toml" and member.isfile()
+            ]
+            if len(manifests) != 1:
+                raise RuntimeError(
+                    f"{source_archive.name}: expected one top-level pyproject.toml"
+                )
             for name, payload in expected.items():
                 member = archive.extractfile(prefix + name)
                 if member is None or member.read() != payload:
@@ -389,8 +400,8 @@ def build(out: Path) -> dict[str, Path]:
         rebuilt = next(wheels.glob(f"{stem}-*.whl"))
         original = next(direct.glob("*.whl"))
         source_archive = next(wheels.glob(f"{stem}-*.tar.gz"))
-        _check_license_files(rebuilt, source_archive)
-        _check_license_files(original)
+        _check_distribution_metadata(rebuilt, source_archive)
+        _check_distribution_metadata(original)
         if _contents(rebuilt) != _contents(original):
             raise RuntimeError(f"{package}: sdist roundtrip changed wheel contents")
         _check_contents(package, rebuilt)
