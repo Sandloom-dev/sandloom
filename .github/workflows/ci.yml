@@ -497,7 +497,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.backend == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Full validation runs every test with coverage in a single Python 3.12
+    # job. Leave room for setup, slower runners and required artifact uploads.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix: >-
