@@ -8,6 +8,21 @@ Per-package entries are aggregated in the repository-level [docs/changelog.md](.
 
 ## [Unreleased]
 
+## [0.7.0a19] — 2026-12-15
+
+### Security
+
+- Replace the unpatched orjson dependency in the kernel and drivers with
+  meteorjson, and update the transitive filelock dependency used by developer
+  tools. The JSON wire format and public Sandloom APIs remain unchanged.
+
+### Fixed
+
+- **Generated production profiles pass the tenant settings to all processes** (generated-deploy-tenancy).
+  For apps without the tenancy module, choose `TENANCY_MODE` in the production
+  environment. In single-tenant mode, also supply a stable `SINGLE_TENANT_ID`
+  so tenant-scoped routes keep seeing the same data across deployments.
+
 ## [0.7.0a14] — 2026-11-16
 
 - The kernel wheel no longer ships the Streams event bus driver (`sandloom.core.drivers.event_bus_driver`) and its transport (`sandloom.core.drivers.redis_eventbus`): they are `sandloom_redis.eventbus.driver` and `sandloom_redis.eventbus.streams_*` in `sandloom-redis`.

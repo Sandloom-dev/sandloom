@@ -13,6 +13,18 @@ website renders this same changelog.
 
 ## [Unreleased]
 
+## [0.7.0a19] — 2026-12-15
+
+### Security
+
+- **Replace orjson in the framework and its Redis and Celery drivers** (release-a19). The new releases use meteorjson without changing the JSON wire format. Upgrade the framework and its drivers together. Update the developer tool lock to use a patched filelock.
+
+### Fixed
+
+- **Load valid module dependency chains in any discovery order** (release-a19). The loader reports a cycle only when a full pass cannot load another module.
+- **Start a new app from the README and pass tenant configuration to generated production services** (release-a19). The README uses the development CLI to prepare the environment and show an authenticated request. Apps without the tenancy module can now forward the selected tenant mode (and stable tenant ID, in single-tenant mode) to the app, worker and scheduler.
+- **Keep local and remote calls consistent with their contract** (release-a19). The local adapter supports a contract method named `invoke`; nested read scopes with `memo=False` bypass the cache without changing the outer scope.
+
 ## [0.7.0a18] — 2026-12-04
 
 ### Breaking changes
