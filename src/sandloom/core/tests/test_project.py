@@ -367,10 +367,12 @@ def test_generated_deploy_files_exist_and_build_from_project_root(
     assert ".env\n" in _read(root, ".dockerignore")
 
 
+@pytest.mark.parametrize("mode", ["single", "multi"])
 def test_generated_compose_env_validates_against_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     import secrets
+    import uuid
 
     from sandloom.core.config.settings import Settings
 
@@ -380,17 +382,29 @@ def test_generated_compose_env_validates_against_settings(
         "JWT_SECRET": secrets.token_hex(32),
         "INTERNAL_API_TOKEN": secrets.token_hex(32),
         "TWOFA_ENCRYPTION_KEY": secrets.token_hex(32),
+        "TENANCY_MODE": mode,
     }
+    tenant = uuid.uuid4() if mode == "single" else None
+    if tenant is not None:
+        shell["SINGLE_TENANT_ID"] = str(tenant)
     for svc in ("app", "migrate", "worker", "beat"):
+        # A null map value tells Compose to take the key from the operator's
+        # environment or leave it unset, never to pass the string "None".
         env = {
-            k: _interpolate(v, shell)
+            k: shell.get(k) if v is None else _interpolate(v, shell)
             for k, v in compose["services"][svc]["environment"].items()
         }
         assert env["ENVIRONMENT"] == "prod"
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-        cfg = Settings(_env_file=None)  # type: ignore[call-arg]
+        with monkeypatch.context() as process:
+            for key, value in env.items():
+                if value is None:
+                    process.delenv(key, raising=False)
+                else:
+                    process.setenv(key, value)
+            cfg = Settings(_env_file=None)  # type: ignore[call-arg]
         assert cfg.is_prod
+        assert cfg.tenancy_mode == mode
+        assert cfg.single_tenant_id == tenant
         assert cfg.sandloom_modules == []  # derived by the composition root
         assert cfg.contract_dto_packages == ["probe.shared"]
 
