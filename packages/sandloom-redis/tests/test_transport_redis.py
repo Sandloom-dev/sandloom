@@ -14,7 +14,7 @@ import asyncio
 import time
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 import redis.asyncio as redis_asyncio
 from _redis_required import cache_url_or_unavailable, redis_unavailable
@@ -130,7 +130,7 @@ async def test_targeted_replay_is_skipped_after_failed_ack(
     await t.ensure_group(stream, "other")
     msg_id = await client.xadd(
         stream,
-        {"data": orjson.dumps(_env("targeted")).decode(), "target_group": "owner"},
+        {"data": meteorjson.dumps(_env("targeted")).decode(), "target_group": "owner"},
     )
     # Simulate the other group reading the replay and dying before ack-skip.
     await client.xreadgroup("other", "c1", {stream: ">"}, count=1)
@@ -167,7 +167,7 @@ async def test_explicit_dlq_id_is_found_beyond_first_scan_window(transport) -> N
     for n in range(8):
         wanted = await client.xadd(
             f"{stream}.dlq",
-            {"group": "g", "data": orjson.dumps(_env(f"dlq-{n}")).decode()},
+            {"group": "g", "data": meteorjson.dumps(_env(f"dlq-{n}")).decode()},
         )
 
     assert await t.replay_dlq(stream, ids=[wanted], count=1) == 1
@@ -671,7 +671,7 @@ async def test_read_batch_decodes_each_entry_once_and_notes_the_last(
     await t.ensure_group(stream, "g")
     ids = [await t.publish(stream, _env(f"e{n}")) for n in range(10)]
     loads: list[Any] = []
-    real_loads = transport_mod.orjson.loads
+    real_loads = transport_mod.meteorjson.loads
 
     class _Counting:
         @staticmethod
@@ -679,9 +679,9 @@ async def test_read_batch_decodes_each_entry_once_and_notes_the_last(
             loads.append(raw)
             return real_loads(raw)
 
-        dumps = staticmethod(transport_mod.orjson.dumps)
+        dumps = staticmethod(transport_mod.meteorjson.dumps)
 
-    monkeypatch.setattr(transport_mod, "orjson", _Counting)
+    monkeypatch.setattr(transport_mod, "meteorjson", _Counting)
     batch = await t.consume(stream, group="g", consumer="c1", count=10)
 
     assert len(batch) == 10
@@ -696,7 +696,7 @@ async def test_position_is_noted_when_the_last_entry_is_skipped(transport) -> No
     await t.publish(stream, _env("mine"))
     last = await client.xadd(
         stream,
-        {"data": orjson.dumps(_env("theirs")).decode(), "target_group": "owner"},
+        {"data": meteorjson.dumps(_env("theirs")).decode(), "target_group": "owner"},
     )
     batch = await t.consume(stream, group="g", consumer="c1", count=10)
 

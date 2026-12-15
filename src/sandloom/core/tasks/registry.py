@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-import orjson
+import meteorjson
 from pydantic import BaseModel
 
 from sandloom.core.infra.errors import InvalidArgument
@@ -224,7 +224,7 @@ def encode_payload(
         )
         # By alias: the worker validates this JSON against the same model, whose
         # aliased fields are read by their alias.
-        return orjson.dumps(model.model_dump(mode="json", by_alias=True))
+        return meteorjson.dumps(model.model_dump(mode="json", by_alias=True))
     except (ValueError, TypeError) as exc:
         # ``from None``: a pydantic error holds the input values, and a task
         # payload is data (never in a log or a chained traceback).

@@ -84,7 +84,7 @@ enforced contract** and is corrected to match.
 - `sandloom-framework` — kernel **plus the relational spine** (hard deps: `fastapi`,
   `uvicorn`, `pydantic`, `pydantic-settings`, **`sqlalchemy`, `alembic`,
   `asyncpg`** (amended by [ADR-0016](0016-kernel-ports-and-driver-packages.md):
-  `asyncpg` is the `postgres` extra, not a hard dependency), `orjson`, `jsonschema`, `prometheus-client`, `pyjwt`, `passlib`
+  `asyncpg` is the `postgres` extra, not a hard dependency), `meteorjson`, `jsonschema`, `prometheus-client`, `pyjwt`, `passlib`
   /argon2). Bundles **zero-dependency infra defaults** in-tree: in-memory cache,
   in-memory event bus, filesystem object store, log notifier. **Ships no
   `main:app`.**

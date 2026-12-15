@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from uuid import uuid4
 
-import orjson
+import meteorjson
 
 from sandloom.core.idempotency.fingerprint import _CacheUnavailable
 from sandloom.core.infra.access import atomic_store
@@ -22,7 +22,7 @@ logger = logging.getLogger("sandloom.core.idempotency")
 
 
 def _pending_record(fingerprint: str, owner: str | None = None) -> str:
-    return orjson.dumps(
+    return meteorjson.dumps(
         {"state": "pending", "fp": fingerprint, "owner": owner or uuid4().hex}
     ).decode()
 

@@ -40,7 +40,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import orjson
+import meteorjson
 
 from sandloom.core import contract_wire
 from sandloom.core.config.replay_limits import (
@@ -166,9 +166,9 @@ def args_digest(arguments: Mapping[str, Any]) -> str:
             arguments if isinstance(arguments, dict) else dict(arguments)
         )
     except contract_wire.ContractWireError:
-        raw = orjson.dumps(
+        raw = meteorjson.dumps(
             {name: repr(value) for name, value in arguments.items()},
-            option=orjson.OPT_SORT_KEYS,
+            option=meteorjson.OPT_SORT_KEYS,
         )
         return hashlib.sha256(raw).hexdigest()
 
@@ -187,7 +187,7 @@ def replay_outcome(result: Any) -> tuple[str, bytes | None]:
     re-run).
     """
     try:
-        encoded = orjson.dumps(contract_wire.encode(result))
+        encoded = meteorjson.dumps(contract_wire.encode(result))
     except (contract_wire.ContractWireError, TypeError):
         return NOT_REPLAYABLE, None
     if not fits_replay(len(encoded)):

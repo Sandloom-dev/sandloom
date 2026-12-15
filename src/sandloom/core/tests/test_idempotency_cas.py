@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 
 from sandloom.core import idempotency
@@ -121,6 +121,6 @@ async def test_aborted_success_stream_still_writes_terminal_record(
 
     raw = await provider.get(KEY)
     assert raw is not None
-    stored = orjson.loads(raw)
+    stored = meteorjson.loads(raw)
     assert stored["state"] == "succeeded"
     assert stored["response"]["truncated"] is True  # incomplete body not replayed

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from typing import Any
 
-import orjson
+import meteorjson
 
 from sandloom.driverkit import (
     ConsumerInfo,
@@ -88,7 +88,7 @@ class _StreamsGroups(_StreamsTransportBase):
             raw = await client.hget(
                 f"{self._prefix}{self.INVENTORY_KEY}", f"{stream}|{group}"
             )
-            entry = orjson.loads(raw) if raw else None
+            entry = meteorjson.loads(raw) if raw else None
         except ValueError:  # an undecodable record: unknown position
             return None
         except _backend_errors() as exc:
@@ -130,7 +130,7 @@ class _StreamsGroups(_StreamsTransportBase):
         if raw is None:
             return False  # trimmed / deleted entry: the position still holds
         try:
-            decoded = orjson.loads(raw)
+            decoded = meteorjson.loads(raw)
         except Exception:  # noqa: BLE001 - undecodable entry: position holds
             return True
         return not (isinstance(decoded, dict) and str(decoded.get("id")) == envelope_id)
@@ -317,7 +317,7 @@ class _StreamsGroups(_StreamsTransportBase):
     @staticmethod
     def _owner_marker(stream: str, owner: GroupOwner) -> str:
         """The stored form: the owner plus its stream (it makes a key splittable)."""
-        return orjson.dumps({**asdict(owner), "channel": stream}).decode()
+        return meteorjson.dumps({**asdict(owner), "channel": stream}).decode()
 
     @_mapped
     async def claim_group_owner(
@@ -333,7 +333,7 @@ class _StreamsGroups(_StreamsTransportBase):
             if raw is None:
                 continue  # released concurrently: retry the claim once
             try:
-                existing = self._owner_from(orjson.loads(raw))
+                existing = self._owner_from(meteorjson.loads(raw))
             except Exception:  # noqa: BLE001 - corrupt marker: re-own it
                 await client.set(key, value)
                 return
@@ -351,7 +351,7 @@ class _StreamsGroups(_StreamsTransportBase):
         if raw is None:
             return None
         try:
-            return self._owner_from(orjson.loads(raw))
+            return self._owner_from(meteorjson.loads(raw))
         except Exception:  # noqa: BLE001 - corrupt record reads as absent
             return None
 
@@ -372,7 +372,7 @@ class _StreamsGroups(_StreamsTransportBase):
             if raw is None:
                 continue
             try:
-                stored = orjson.loads(raw)
+                stored = meteorjson.loads(raw)
             except Exception:  # noqa: BLE001, S112 - corrupt marker: not listed
                 continue
             owner = self._owner_from(stored)
@@ -395,7 +395,7 @@ class _StreamsGroups(_StreamsTransportBase):
         if raw is None:
             return False
         try:
-            current = self._owner_from(orjson.loads(raw))
+            current = self._owner_from(meteorjson.loads(raw))
         except Exception:  # noqa: BLE001 - corrupt record never matches
             return False
         if current != expected:
@@ -424,7 +424,7 @@ class _StreamsGroups(_StreamsTransportBase):
         await client.hset(
             f"{self._prefix}{self.INVENTORY_KEY}",
             f"{stream}|{group}",
-            orjson.dumps(entry).decode(),
+            meteorjson.dumps(entry).decode(),
         )
 
     @_mapped
@@ -437,7 +437,7 @@ class _StreamsGroups(_StreamsTransportBase):
         entries: list[ConsumerInfo] = []
         for value in (raw or {}).values():
             try:
-                entry = orjson.loads(value)
+                entry = meteorjson.loads(value)
             except Exception:  # noqa: BLE001, S112 - skip a corrupt entry
                 continue
             if not isinstance(entry, dict):

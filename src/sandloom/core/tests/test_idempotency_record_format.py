@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 
 from sandloom.core.idempotency import fingerprint as idempotency_fingerprint
@@ -32,7 +32,7 @@ def _reservation(
 
 def _stored(record: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """What the cache holds and what a reader gets back (``reserve_key``)."""
-    raw = orjson.dumps(record).decode()
+    raw = meteorjson.dumps(record).decode()
     parsed = idempotency_fingerprint._parse_record(raw)
     assert parsed["state"] == "succeeded"
     return raw, parsed["response"]
@@ -69,7 +69,9 @@ def test_json_body_is_stored_raw_and_replays_byte_identical(body: bytes) -> None
 
 
 def test_raw_json_record_is_smaller_than_base64() -> None:
-    body = orjson.dumps({"items": [{"id": i, "name": f"item-{i}"} for i in range(50)]})
+    body = meteorjson.dumps(
+        {"items": [{"id": i, "name": f"item-{i}"} for i in range(50)]}
+    )
     raw_new, _ = _stored(_record(body))
     old = {
         "state": "succeeded",
@@ -81,14 +83,14 @@ def test_raw_json_record_is_smaller_than_base64() -> None:
             "media_type": "application/json",
         },
     }
-    assert len(raw_new) < 0.8 * len(orjson.dumps(old))
+    assert len(raw_new) < 0.8 * len(meteorjson.dumps(old))
 
 
 @pytest.mark.parametrize(
     ("body", "media_type"),
     [
         (b'{"big":123456789012345678901234567890}', "application/json"),  # > 64 bit
-        (b'{"f":1e-07}', "application/json"),  # orjson spells it 1e-7
+        (b'{"f":1e-07}', "application/json"),  # meteorjson spells it 1e-7
         (b'{"a":1,"a":2}', "application/json"),  # duplicate keys
         (b'{"a": 1}', "application/json"),  # whitespace
         (b"not json", "application/json"),
@@ -106,7 +108,7 @@ def test_other_bodies_keep_the_base64_format(body: bytes, media_type: str) -> No
 
 def test_a_record_written_before_the_change_still_replays() -> None:
     body = b'{"id":"abc","amount":12}'
-    old_raw = orjson.dumps(
+    old_raw = meteorjson.dumps(
         {
             "state": "succeeded",
             "fp": "fp",

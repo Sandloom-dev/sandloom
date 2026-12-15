@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request
 
 import sandloom.core.auth.bearer as _bearer
@@ -124,7 +124,7 @@ async def _request_fingerprint(
         tenant = _tenant_identity(request)
     # Sorting pairs makes semantically identical query strings stable while
     # preserving repeated parameters.
-    query = orjson.dumps(sorted(request.query_params.multi_items()))
+    query = meteorjson.dumps(sorted(request.query_params.multi_items()))
     raw = b"|".join(
         [
             request.method.encode(),
@@ -177,7 +177,7 @@ _CORRUPT: dict[str, Any] = {"state": "corrupt"}
 def _parse_record(raw: str) -> dict[str, Any]:
     """Decode a stored record; an unparseable one reads as ``corrupt``."""
     try:
-        loaded = orjson.loads(raw)
+        loaded = meteorjson.loads(raw)
     except (TypeError, ValueError):
         return dict(_CORRUPT)
     if not isinstance(loaded, dict):

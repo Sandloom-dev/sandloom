@@ -8,16 +8,16 @@ their full-HTTP cost is directly comparable with ``GET /s3/{id}``:
                     declared read-only policy; DB_READ_ONLY_SESSIONS=true).
 ``/fast/uow/{id}``  F1 — keeps Sandloom's request UoW (``DbSession``: BEGIN/COMMIT,
                     tenant scope, post-commit hooks) but selects COLUMNS (no ORM
-                    instance / identity map) and returns ``orjson`` bytes in a
+                    instance / identity map) and returns ``meteorjson`` bytes in a
                     plain ``Response`` (no pydantic model, no ``response_model``
                     re-validation, no ``jsonable_encoder``).
 ``/fast/core/{id}`` F2 — no Session and no transaction: SQLAlchemy Core on an
                     ``AUTOCOMMIT`` connection of Sandloom's own default engine, one
-                    prebuilt statement, Row -> ``orjson``. One round trip.
+                    prebuilt statement, Row -> ``meteorjson``. One round trip.
 ``/fast/core2/{id}`` F2b — F2 on a DEDICATED engine created AUTOCOMMIT (F2
                     switches the isolation level on every checkout/checkin).
 ``/fast/pg/{id}``   F3 — ceiling: the raw asyncpg connection underneath Sandloom's
-                    pool (``driver_connection``) -> ``fetchrow`` -> ``orjson``.
+                    pool (``driver_connection``) -> ``fetchrow`` -> ``meteorjson``.
 
 Tenant note: F2/F3 bypass the ORM ``do_orm_execute`` tenant guard; a framework
 version must add ``tenant_filter(Model)`` (Core) / an explicit ``tenant_id``
@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import orjson
+import meteorjson
 from fastapi import HTTPException, Response
 from sqlalchemy import bindparam, select
 
@@ -58,7 +58,7 @@ def _json(row: Any) -> Response:
     if row is None:
         raise HTTPException(404, detail="not found")
     return Response(
-        orjson.dumps({"id": row[0], "name": row[1], "value": row[2]}),
+        meteorjson.dumps({"id": row[0], "name": row[1], "value": row[2]}),
         media_type="application/json",
     )
 

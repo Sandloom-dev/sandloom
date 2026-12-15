@@ -8,7 +8,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-import orjson
+import meteorjson
 
 import sandloom.core.infra.contracts as _contracts
 import sandloom.core.module_api._context as _context
@@ -198,7 +198,7 @@ class _CommandDedupe:
         if status != effects.SUCCEEDED or encoded is None:
             response = {"truncated": True}
         else:
-            response = {"result": orjson.loads(encoded)}
+            response = {"result": meteorjson.loads(encoded)}
         if fx:
             response["fx"] = fx
         record = {
@@ -319,7 +319,7 @@ class _DurableCommandClaim:
                 f"{self.label} with this idempotency key already completed; its "
                 "result was too large to keep for replay"
             )
-        wire = orjson.loads(outcome.result) if outcome.result is not None else None
+        wire = meteorjson.loads(outcome.result) if outcome.result is not None else None
         return _decode_result(func, wire)
 
     async def complete(
@@ -334,7 +334,7 @@ class _DurableCommandClaim:
             dedupe_key=self.dedupe_key,
             status=status,
             result=payload,
-            effects=orjson.dumps(fx).decode() if fx else None,
+            effects=meteorjson.dumps(fx).decode() if fx else None,
         )
 
     async def amend(
@@ -355,7 +355,7 @@ class _DurableCommandClaim:
             await self.store.amend_effects(
                 uow_factory,
                 dedupe_key=self.dedupe_key,
-                effects=orjson.dumps(fx).decode() if fx else None,
+                effects=meteorjson.dumps(fx).decode() if fx else None,
             )
         except Exception:  # committed: the record keeps its effects
             logging.getLogger("sandloom.core.contracts").error(
@@ -370,8 +370,8 @@ class _DurableCommandClaim:
 def _loads_effects(raw: str) -> Any:
     """Stored call effects (an unreadable value applies nothing)."""
     try:
-        return orjson.loads(raw)
-    except orjson.JSONDecodeError:
+        return meteorjson.loads(raw)
+    except meteorjson.JSONDecodeError:
         return None
 
 

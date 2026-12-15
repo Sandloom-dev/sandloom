@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
-import orjson
+import meteorjson
 
 from sandloom.driverkit import Delivery, EventEnvelope
 from sandloom.driverkit._builtin_streams import (
@@ -46,7 +46,7 @@ class _StreamsConsume(_StreamsGroups):
         envelope_id: str | None = None
         if raw is not None:
             try:
-                decoded = orjson.loads(raw)
+                decoded = meteorjson.loads(raw)
             except Exception:  # noqa: BLE001 - malformed: position only
                 decoded = None
             if isinstance(decoded, dict) and decoded.get("id") is not None:
@@ -315,7 +315,7 @@ class _StreamsConsume(_StreamsGroups):
         self._untrack(stream, group, (msg_id,))
 
     def _decode(self, stream: str, group: str, msg_id: str, raw: Any) -> Delivery:
-        envelope = cast(EventEnvelope, orjson.loads(raw))
+        envelope = cast(EventEnvelope, meteorjson.loads(raw))
         if not isinstance(envelope, dict) or not isinstance(
             envelope.get("payload"), dict
         ):
@@ -604,7 +604,7 @@ return lost
     @_mapped
     async def dead_letter(self, delivery: Delivery, *, reason: str) -> None:
         client = await self._client()
-        raw = orjson.dumps(delivery.envelope).decode()
+        raw = meteorjson.dumps(delivery.envelope).decode()
         logger.critical(
             "Poison event dead-lettered (%s) stream=%s group=%s id=%s — "
             "inspect with `sandloom streams dlq-list %s`",

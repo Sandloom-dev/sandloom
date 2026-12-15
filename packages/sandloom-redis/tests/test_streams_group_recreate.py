@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 import redis.asyncio as redis_asyncio
 from _redis_required import cache_url_or_unavailable, redis_unavailable
@@ -157,7 +157,7 @@ async def test_stream_reset_behind_the_position_is_read_from_start(
     assert await _drain(t) == ["old"]
 
     await client.delete(STREAM)
-    data = orjson.dumps(_env("reset")).decode()
+    data = meteorjson.dumps(_env("reset")).decode()
     await client.xadd(STREAM, {"data": data}, id="1-1")
     assert await _drain(t) == ["reset"]
 
@@ -170,12 +170,14 @@ async def test_stream_reset_colliding_with_the_position_is_read_from_start(
     millisecond) is detected by the envelope id and read from its start."""
     t, client = transport
     await t.ensure_group(STREAM, "g")
-    await client.xadd(STREAM, {"data": orjson.dumps(_env("old")).decode()}, id="5-1")
+    await client.xadd(
+        STREAM, {"data": meteorjson.dumps(_env("old")).decode()}, id="5-1"
+    )
     assert await _drain(t) == ["old"]
 
     await client.delete(STREAM)
-    await client.xadd(STREAM, {"data": orjson.dumps(_env("a")).decode()}, id="5-0")
-    await client.xadd(STREAM, {"data": orjson.dumps(_env("b")).decode()}, id="5-1")
+    await client.xadd(STREAM, {"data": meteorjson.dumps(_env("a")).decode()}, id="5-0")
+    await client.xadd(STREAM, {"data": meteorjson.dumps(_env("b")).decode()}, id="5-1")
     assert await _drain(t) == ["a", "b"]
 
 
@@ -198,6 +200,6 @@ async def test_bus_heartbeat_records_the_position_in_the_inventory(
         await asyncio.sleep(0.01)
     assert seen == ["e1"]
     await bus._heartbeat(STREAM, "g")
-    entry = orjson.loads(await client.hget(INVENTORY, f"{STREAM}|g"))
+    entry = meteorjson.loads(await client.hget(INVENTORY, f"{STREAM}|g"))
     assert entry["last_delivered_id"] == msg_id
     await bus.close()

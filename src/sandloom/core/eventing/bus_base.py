@@ -14,7 +14,7 @@ from typing import (
     runtime_checkable,
 )
 
-import orjson
+import meteorjson
 
 from sandloom.core import error_codes
 from sandloom.core.config.settings import settings
@@ -202,10 +202,10 @@ class BaseEventBus(BusFacts, ABC, EventBusProtocol):
         if settings.event_payload_max_bytes <= 0:
             return
         try:
-            encoded: bytes | str = orjson.dumps(
-                payload, default=str, option=orjson.OPT_NON_STR_KEYS
+            encoded: bytes | str = meteorjson.dumps(
+                payload, default=str, option=meteorjson.OPT_NON_STR_KEYS
             )
-        except (TypeError, orjson.JSONEncodeError):  # e.g. ints beyond 64 bits
+        except (TypeError, meteorjson.JSONEncodeError):  # e.g. ints beyond 64 bits
             encoded = json.dumps(payload, default=str)
         try:
             enforce_max_size("event_payload", encoded, settings.event_payload_max_bytes)

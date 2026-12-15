@@ -9,7 +9,7 @@ license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "sandloom>=0.7.0a18,<0.8",
     "pydantic>=2,<3",
-    "orjson>=3.13.0,<4",
+    "meteorjson>=3.13.0,<4",
     "celery[redis]>=5.6.3,<6",
     # The same bound as sandloom-redis: the Redis client is imported through the
     # celery extra, which would otherwise accept any release.

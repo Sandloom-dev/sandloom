@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import orjson
+import meteorjson
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.routing import request_response
 
@@ -150,7 +150,7 @@ class _DurableClaim:
             self.session,
             dedupe_key=self.dedupe_key,
             status=effects.SUCCEEDED if replayable else effects.NOT_REPLAYABLE,
-            result=orjson.dumps(stored).decode(),
+            result=meteorjson.dumps(stored).decode(),
         )
 
 

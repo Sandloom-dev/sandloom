@@ -238,7 +238,7 @@ async def _contract_dto(ns: Any) -> Any:
 
 async def _htr(ns: Any) -> Any:
     plat = _platform_env()
-    import orjson
+    import meteorjson
 
     from sandloom.core.di import db_session
     from sandloom.core.runtime import get_active_core
@@ -267,7 +267,7 @@ async def _htr(ns: Any) -> Any:
     }
 
     async def op(_i: int) -> Any:
-        body = orjson.dumps({"refresh_token": state["refresh"]})
+        body = meteorjson.dumps({"refresh_token": state["refresh"]})
         req = {"type": "http.request", "body": body, "more_body": False}
         out: list[Any] = []
 
@@ -287,7 +287,7 @@ async def _htr(ns: Any) -> Any:
         await app(scope, receive, send)
         if out[0]["status"] != 200:
             raise RuntimeError(f"/auth/refresh: {out}")
-        state["refresh"] = orjson.loads(out[1]["body"])["refresh_token"]
+        state["refresh"] = meteorjson.loads(out[1]["body"])["refresh_token"]
         return out[1]["body"]
 
     return op, life.aclose

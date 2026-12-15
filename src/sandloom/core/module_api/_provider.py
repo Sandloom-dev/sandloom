@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from typing import Any
 
-import orjson
+import meteorjson
 
 import sandloom.core.module_api._context as _context
 from sandloom.core import contract_cache_shadow, contract_wire
@@ -96,9 +96,9 @@ def contract_schema(impl: Any) -> ContractSchema:
             f"contract provider {impl!r} is not wire-portable: " + "; ".join(problems)
         )
     digest = hashlib.sha256(
-        orjson.dumps(
+        meteorjson.dumps(
             {name: m.describe() for name, m in methods.items()},
-            option=orjson.OPT_SORT_KEYS,
+            option=meteorjson.OPT_SORT_KEYS,
         )
     ).hexdigest()[:32]
     schema = ContractSchema(methods=methods, hash=digest)

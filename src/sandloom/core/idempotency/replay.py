@@ -13,7 +13,7 @@ import base64
 import logging
 from typing import Any, cast
 
-import orjson
+import meteorjson
 from fastapi import Request, Response
 
 from sandloom.core.idempotency.fingerprint import (
@@ -44,7 +44,7 @@ def stored_response_body(stored: dict[str, Any]) -> bytes | None:
     of every other response and of records written before that format.
     """
     if _JSON_BODY in stored:
-        return orjson.dumps(stored[_JSON_BODY])
+        return meteorjson.dumps(stored[_JSON_BODY])
     if stored.get("truncated"):
         return None
     return base64.b64decode(stored.get("body", "") or "")
@@ -87,7 +87,7 @@ def success_record(
 ) -> dict[str, Any]:
     """Build the terminal ``succeeded`` record for ``reservation``.
 
-    A JSON body is stored as raw JSON (``orjson.Fragment``: no base64, ~25%
+    A JSON body is stored as raw JSON (``meteorjson.Fragment``: no base64, ~25%
     smaller in the idempotency store) when parsing and re-serialising it gives
     back the very same bytes — the replay is then byte-identical; any other
     body (non-JSON, big integers, duplicate keys, other float spellings) is
@@ -124,7 +124,7 @@ def stored_response(
         if _json_round_trips(body, media_type):
             stored: dict[str, Any] = {
                 "status": status_code,
-                _JSON_BODY: orjson.Fragment(body),
+                _JSON_BODY: meteorjson.Fragment(body),
                 "body": "",
                 "headers": headers,
                 "media_type": media_type,
@@ -154,6 +154,11 @@ def _json_round_trips(body: bytes, media_type: str | None) -> bool:
     if media_type != "application/json" and not media_type.endswith("+json"):
         return False
     try:
-        return orjson.dumps(orjson.loads(body)) == body
-    except (orjson.JSONDecodeError, orjson.JSONEncodeError, TypeError, ValueError):
+        return meteorjson.dumps(meteorjson.loads(body)) == body
+    except (
+        meteorjson.JSONDecodeError,
+        meteorjson.JSONEncodeError,
+        TypeError,
+        ValueError,
+    ):
         return False

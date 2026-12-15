@@ -24,7 +24,7 @@ rung       one op
 ``KDecC``  ``decode_token`` of a fresh token (verify + view + cache fill)
 ``KVerify`` the signature and claims check of a fresh token alone
 ``KView``  ``apply_view`` of verified claims alone (builds with the view)
-``KLoads`` ``orjson.loads`` of the verified claims (what a cache hit decodes)
+``KLoads`` ``meteorjson.loads`` of the verified claims (what a cache hit decodes)
 ``KCtx``   ``UserContext(**claims)`` of the verified claims
 ``KMintC`` ``collect_claims(user)``: the merge, with ``cpv`` where stamped
 ``KMint``  ``collect_claims`` + ``create_access_token``: one mint
@@ -277,9 +277,9 @@ async def _cold_parts(_ns: Any, part: str) -> Any:
 
 
 async def _parts(_ns: Any, part: str) -> Any:
-    """The pieces of a cached request: the cache's ``orjson.loads`` of the
+    """The pieces of a cached request: the cache's ``meteorjson.loads`` of the
     verified claims (``loads``) and ``UserContext(**claims)`` (``ctx``)."""
-    import orjson
+    import meteorjson
 
     from sandloom.core.auth import tokens
     from sandloom.shared.subject import UserContext
@@ -288,10 +288,10 @@ async def _parts(_ns: Any, part: str) -> Any:
     token = await _mint(core)
     claims = tokens.decode_token(token)
     assert claims is not None
-    raw = orjson.dumps(claims)
+    raw = meteorjson.dumps(claims)
 
     async def loads(i: int) -> Any:
-        return orjson.loads(raw)
+        return meteorjson.loads(raw)
 
     async def ctx(i: int) -> Any:
         return UserContext(**claims)
@@ -353,7 +353,7 @@ def install(ns: Any) -> None:
         "view",
     )
     add(
-        "KLoads", "orjson.loads of the verified claims (the cache hit)", _parts, "loads"
+        "KLoads", "meteorjson.loads of the verified claims (the cache hit)", _parts, "loads"
     )
     add("KCtx", "UserContext(**claims) of the verified claims", _parts, "ctx")
     add("KMintC", "collect_claims: the claims merge", _mint_rung, False)

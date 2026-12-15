@@ -50,7 +50,7 @@ from enum import Enum
 from typing import Any, Literal, Union, get_args, get_origin
 from uuid import UUID
 
-import orjson
+import meteorjson
 from pydantic import BaseModel, TypeAdapter
 from pydantic.errors import PydanticInvalidForJsonSchema
 
@@ -217,7 +217,7 @@ def _tag(name: str, value: Any) -> dict[str, Any]:
 
 
 def _canonical(item: Any) -> bytes:
-    return orjson.dumps(item, option=orjson.OPT_SORT_KEYS)
+    return meteorjson.dumps(item, option=meteorjson.OPT_SORT_KEYS)
 
 
 #: The integer range the RPC transport carries natively (msgpack: int64 /
@@ -573,9 +573,9 @@ class WirePlan:
             raise ContractWireError(str(exc)) from exc
         if self.ints:
             try:
-                # orjson carries exactly msgpack's integer range: an int
+                # meteorjson carries exactly msgpack's integer range: an int
                 # beyond 64 bits sends the value through the tagged codec
-                orjson.dumps(wire)
+                meteorjson.dumps(wire)
             except TypeError as exc:
                 raise ContractWireError(str(exc)) from exc
         return wire
@@ -707,8 +707,8 @@ def type_descriptor(  # noqa: C901
                 "values": [encode(member.value) for member in annotation],
             }
         if issubclass(annotation, BaseModel):
-            schema = orjson.dumps(
-                annotation.model_json_schema(), option=orjson.OPT_SORT_KEYS
+            schema = meteorjson.dumps(
+                annotation.model_json_schema(), option=meteorjson.OPT_SORT_KEYS
             )
             desc: dict[str, Any] = {
                 "k": "model",
@@ -794,7 +794,7 @@ def _shape(desc: Any) -> bytes:
             return [strip(v) for v in node]
         return node
 
-    return orjson.dumps(strip(desc), option=orjson.OPT_SORT_KEYS)
+    return meteorjson.dumps(strip(desc), option=meteorjson.OPT_SORT_KEYS)
 
 
 _copy_shapes: weakref.WeakKeyDictionary[type, bytes | None] = (

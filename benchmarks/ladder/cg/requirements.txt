@@ -51,7 +51,7 @@ msgpack==1.2.3
 msgspec==0.22.0
 multidict==7.0.0
 multipart==2.0.1
-orjson==3.13.0
+meteorjson==3.13.0
 packaging==26.3
 pillow==13.0.0
 polyfactory==3.3.0
