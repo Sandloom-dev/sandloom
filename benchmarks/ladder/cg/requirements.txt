@@ -47,11 +47,11 @@ mako==1.4.3
 markdown-it-py==4.2.0
 markupsafe==3.0.4
 mdurl==0.1.2
+meteorjson==3.13.0
 msgpack==1.2.3
 msgspec==0.22.0
 multidict==7.0.0
 multipart==2.0.1
-meteorjson==3.13.0
 packaging==26.3
 pillow==13.0.0
 polyfactory==3.3.0
