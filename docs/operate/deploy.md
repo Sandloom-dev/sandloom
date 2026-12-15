@@ -37,7 +37,7 @@ deployment, retain its UUID rather than generating a new one. Use
 a login alone does not give a tenant-scoped route a tenant.
 
 If a profile without the tenancy battery predates these settings, add them
-under its shared `x-app-env` map (not just to the host env file):
+under its shared `x-app-env` map so Compose forwards them to the containers:
 
 ```yaml
   TENANCY_MODE: ${TENANCY_MODE:?set TENANCY_MODE}
