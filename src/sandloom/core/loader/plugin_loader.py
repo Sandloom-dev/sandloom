@@ -592,16 +592,18 @@ def _load_list(  # noqa: C901
     are resolved lazily at request time, by which point all modules are loaded.
     """
     queue: list[str] = list(module_names)
-    deferred_rounds: dict[str, int] = {}
+    consecutive_deferrals = 0
     while queue:
         name = queue.pop(0)
         if _should_skip(name):
             summary.skipped.append(SkippedModule(name=name, reason="list"))
             logger.debug("[plugin_loader] Skipped by list rules: %s", name)
+            consecutive_deferrals = 0
             continue
         if any(d.name == name for d in summary.loaded):
             summary.duplicates.append(name)
             summary.skipped.append(SkippedModule(name=name, reason="duplicate"))
+            consecutive_deferrals = 0
             continue
         desc: ModuleDescriptor | None = None
         unmet_capability = False
@@ -628,20 +630,20 @@ def _load_list(  # noqa: C901
                 _record_manifest(summary, desc, api, mod)
                 logger.debug("[plugin_loader] Loaded %s v%s", desc.name, desc.version)
         except _DeferModule as wait_for:
-            # Retry after the rest of the list; a module deferred more times
-            # than there are modules left is stuck in a cycle.
-            rounds = deferred_rounds.get(name, 0) + 1
-            deferred_rounds[name] = rounds
-            if rounds > len(queue) + 1:
-                exc = ModuleDependencyError(
-                    f"module {name!r} depends on {wait_for.args[0]!r}, which "
-                    "could not be loaded first (dependency cycle?)"
-                )
-                _record_failure(name, desc, exc, summary)
-                if _fail_fast():
-                    raise exc from None
+            # A cycle can be reported only after every remaining module
+            # deferred without anything leaving the queue. An earlier pass's
+            # deferrals say nothing about the shorter queue after a module loads.
+            consecutive_deferrals += 1
+            if consecutive_deferrals <= len(queue):
+                queue.append(name)
                 continue
-            queue.append(name)
+            exc = ModuleDependencyError(
+                f"module {name!r} depends on {wait_for.args[0]!r}, which "
+                "could not be loaded first (dependency cycle?)"
+            )
+            _record_failure(name, desc, exc, summary)
+            if _fail_fast():
+                raise exc from None
         except ConfigurationError as refusal:
             _diagnose(name, refusal, summary)
         except Exception as e:
@@ -650,6 +652,7 @@ def _load_list(  # noqa: C901
             _record_failure(name, desc, e, summary, fatal=unmet_capability and selected)
             if _fail_fast():
                 raise
+        consecutive_deferrals = 0
 
 
 def _enumeration_failure(exc: BaseException) -> FailedModule:

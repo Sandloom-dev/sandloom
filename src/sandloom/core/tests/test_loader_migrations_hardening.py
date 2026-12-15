@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import types
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -94,6 +95,27 @@ def test_dependency_listed_later_is_deferred(monkeypatch: pytest.MonkeyPatch) ->
     summary = ModuleLoadSummary()
     _load_list(["x.child", "x.base"], CoreFacade(app=FastAPI()), summary)
     assert [d.name for d in summary.loaded] == ["x.base", "x.child"]
+    assert summary.failed == []
+
+
+@pytest.mark.parametrize("modules", list(permutations(("x.a", "x.b", "x.c", "x.d"))))
+def test_acyclic_dependencies_load_in_every_order(
+    monkeypatch: pytest.MonkeyPatch, modules: tuple[str, ...]
+) -> None:
+    _fake_modules(
+        monkeypatch,
+        {
+            "x.a": {"deps": ["x.b"]},
+            "x.b": {"deps": ["x.c"]},
+            "x.c": {"deps": ["x.d"]},
+            "x.d": {},
+        },
+    )
+    monkeypatch.setattr(settings, "module_required", list(modules))
+    summary = plugin_loader.load_modules_with_summary(
+        CoreFacade(app=FastAPI()), modules
+    )
+    assert [d.name for d in summary.loaded] == ["x.d", "x.c", "x.b", "x.a"]
     assert summary.failed == []
 
 
