@@ -184,6 +184,21 @@ def contract_dto_problems(  # noqa: C901
     return problems
 
 
+class _ProviderInvoke:
+    """Let the domain's invoke take precedence on a bound service only."""
+
+    def __get__(
+        self, provider: ContractProvider | None, owner: type[ContractProvider]
+    ) -> Any:
+        if provider is None:
+            # Keep the advanced runtime method visible to API introspection
+            # and available as ContractProvider.invoke(binding, ...).
+            return owner._invoke
+        if "invoke" in provider.contract_schema.methods:
+            return provider.__getattr__("invoke")
+        return provider._invoke
+
+
 class ContractProvider:
     """A registered contract bound to its provider's core and database.
 
@@ -350,7 +365,9 @@ class ContractProvider:
                 f"{self._sandloom_name}.{runtime.name} returned a non-wire value: {exc}"
             ) from exc
 
-    async def invoke(
+    invoke = _ProviderInvoke()
+
+    async def _invoke(
         self,
         runtime: ContractMethodRuntime,
         args: Sequence[Any],

@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import sandloom.core.module_api._context as _context
@@ -35,6 +36,13 @@ from sandloom.core.sql_alchemy.portable import is_error_kind
 # bound method on every call.
 _contract_session_var = _context._contract_session_var
 _read_scope_var = _context._read_scope_var
+
+# Suspension is task-local and applies to this particular scope. The shared
+# connections and memo generation remain in use; a write still invalidates
+# memo entries for the task using the outer policy and for its sibling tasks.
+_suspended_memo_scope: ContextVar[ContractReadScope | None] = ContextVar(
+    "sandloom_suspended_memo_scope", default=None
+)
 
 # --------------------------------------------------------------------------- #
 # Request-scoped read scope (shared read connection + memo for LOCAL reads)
@@ -153,11 +161,16 @@ class ContractReadScope:
     # -- memo -----------------------------------------------------------------
     @property
     def memo_enabled(self) -> bool:
+        return self._memo is not None and _suspended_memo_scope.get() is not self
+
+    @property
+    def _has_memo(self) -> bool:
+        """An outer or sibling call may still be using this memo."""
         return self._memo is not None
 
     def memo_get(self, key: Any) -> Any:
         memo = self._memo
-        if memo is None:
+        if memo is None or _suspended_memo_scope.get() is self:
             return _MEMO_MISS
         value = memo.get(key, _MEMO_MISS)
         if value is not _MEMO_MISS:
@@ -165,8 +178,13 @@ class ContractReadScope:
         return value
 
     def memo_set(self, key: Any, value: Any) -> None:
-        if self._memo is not None and not self._closed:
-            self._memo[key] = value
+        memo = self._memo
+        if (
+            memo is not None
+            and not self._closed
+            and _suspended_memo_scope.get() is not self
+        ):
+            memo[key] = value
 
     def invalidate(self) -> None:
         """Forget memoised reads (a command may have changed what they return)."""
@@ -389,11 +407,20 @@ async def contract_read_scope(
     worker / script that makes several local read-contract calls in a row.
     Memoisation is on unless ``memo=False``; ``idle_ms`` defaults to
     ``CONTRACT_READ_SCOPE_IDLE_MS``, and ``idle_ms < 0`` holds the shared
-    connection until the block ends.
+    connection until the block ends. A nested ``memo=False`` skips the outer
+    memo for this block without clearing it or closing its connections.
+    Commands still invalidate shared memo entries.
     """
     outer = _read_scope_var.get()
     if outer is not None:
-        yield outer
+        if memo is False and outer.memo_enabled:
+            suspended = _suspended_memo_scope.set(outer)
+            try:
+                yield outer
+            finally:
+                _suspended_memo_scope.reset(suspended)
+        else:
+            yield outer
         return
     scope = _new_read_scope(memo, idle_ms)
     token = _read_scope_var.set(scope)

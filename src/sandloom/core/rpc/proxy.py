@@ -322,7 +322,9 @@ class RemoteServiceProxy:
         described, method = self._described(method_name)
 
         scope = current_contract_read_scope()
-        if scope is not None and scope.memo_enabled and described is None:
+        # Even with memo lookup suspended, classify the call so an
+        # undescribed read does not invalidate the outer scope's memo.
+        if described is None and scope is not None and scope._has_memo:
             await self._remote_contract("")
             described, method = self._described(method_name)
         generation = scope.memo_generation if scope is not None else 0

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
+from contextvars import copy_context
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -629,6 +631,116 @@ async def test_rpc_errors_inside_provider_are_not_masked_as_404_or_422(
     good = await _call("ok", {"args": [1]})
     assert good.status_code == 200
     assert _unpack(good.content)["result"] == 2
+
+
+def _asgi_proxy(
+    client: AsyncClient, service: str = "demo.scope.v1"
+) -> RemoteServiceProxy:
+    return RemoteServiceProxy(
+        service_name=service,
+        binding={"base_url": "http://demo:1", "service_id": _SVC},
+        default_timeout_seconds=1.0,
+        client=client,
+    )
+
+
+@pytest.mark.asyncio
+async def test_contract_named_invoke_runs_locally_and_over_rpc() -> None:
+    from sandloom.core.module_api import contract_session
+    from sandloom.sdk.contracts import ContractProvider
+
+    app, core, _log = _provider_app()
+
+    class Provider:
+        @classmethod
+        @contract_method
+        async def invoke(cls, value: UUID, *, prefix: str = "value") -> str:
+            assert isinstance(contract_session(), _FakeSession)
+            return f"{prefix}:{value}"
+
+    core.register_service("demo.scope.v1", Provider)
+    install_service_rpc_routes(app, core)
+    local = core.get_service("demo.scope.v1")
+    value = uuid4()
+    expected = f"result:{value}"
+
+    assert await local.invoke(value, prefix="result") == expected
+    runtime = local.contract_schema.methods["invoke"]
+    assert (
+        await ContractProvider.invoke(local, runtime, (value,), {"prefix": "result"})
+        == expected
+    )
+    async with AsyncClient(transport=ASGITransport(app=app)) as client:
+        assert await _asgi_proxy(client).invoke(value, prefix="result") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "rpc"])
+async def test_nested_memo_false_bypasses_and_restores_the_outer_policy(
+    remote: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sandloom.core.idempotency import cache_store as idempotency_cache_store
+    from sandloom.sdk.contracts import contract_read_scope
+
+    mem = InMemoryAtomicStore()
+    monkeypatch.setattr(idempotency_cache_store, "atomic_store", lambda role: mem)
+    app, core, log = _provider_app()
+    state = {"calls": 0, "offset": 0}
+
+    class Provider:
+        @classmethod
+        @contract_method
+        async def count(cls) -> int:
+            state["calls"] += 1
+            return state["calls"] + state["offset"]
+
+        @classmethod
+        @contract_method(command=True, idempotency_key="operation_key")
+        async def change(cls, offset: int, operation_key: str) -> int:
+            state["offset"] = offset
+            return offset
+
+    core.register_service("demo.scope.v1", Provider)
+    core.register_service("demo.ledger.v1", _Echo)
+    install_service_rpc_routes(app, core)
+    async with AsyncClient(transport=ASGITransport(app=app)) as client:
+        svc = _asgi_proxy(client) if remote else core.get_service("demo.scope.v1")
+        async with contract_read_scope(idle_ms=-1) as outer:
+            assert await svc.count() == 1
+            assert await svc.count() == 1
+            outer_context = copy_context()
+
+            with pytest.raises(RuntimeError, match="leave the inner block"):
+                async with contract_read_scope(memo=False) as inner:
+                    assert inner is outer and not inner.memo_enabled
+                    assert await svc.count() == 2
+                    assert (
+                        await outer_context.run(asyncio.create_task, svc.count()) == 1
+                    )
+                    if remote:
+                        # Even an RPC read with no cached method description
+                        # must not accidentally invalidate the outer memo.
+                        assert await _asgi_proxy(client, "demo.ledger.v1").echo(5) == 5
+                    async with contract_read_scope(memo=True):
+                        # A nested block reuses the active policy; only
+                        # explicit memo=False overrides to skip the memo.
+                        assert await svc.count() == 3
+                    raise RuntimeError("leave the inner block")
+
+            assert outer.memo_enabled
+            assert await svc.count() == 1
+            if not remote:
+                # The bypass did not open or close a second read transaction.
+                assert log == ["begin"]
+
+            async with contract_read_scope(memo=False):
+                assert await svc.change(10, "op-1") == 10
+
+            assert await svc.count() == 14  # the command invalidated the memo
+            assert await svc.count() == 14
+
+        if not remote:
+            assert log == ["begin", "begin", "commit", "rollback"]
 
 
 class _CountingLedger:

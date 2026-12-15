@@ -316,6 +316,10 @@ def _methods(obj: Any) -> list[tuple[str, str, str]]:
             doc = inspect.getdoc(value) or ""
             found.append((attr, f"{attr}  (property)", doc))
             continue
+        if not callable(func) and hasattr(type(value), "__get__"):
+            # A class-level descriptor can expose a real method while
+            # selecting a different callable on a bound instance.
+            func = getattr(obj, attr)
         if not callable(func) or inspect.isclass(func):
             continue
         sig = _signature(func) or "(...)"

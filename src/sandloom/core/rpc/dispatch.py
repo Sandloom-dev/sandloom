@@ -172,9 +172,9 @@ async def _handle_rpc_call(
         with _request.bind_request_scope(scope), observed:
             if tenant_id is not None:
                 with bind_tenant(tenant_id):
-                    result = await binding.invoke(runtime, args, kwargs)
+                    result = await binding._invoke(runtime, args, kwargs)
             else:
-                result = await binding.invoke(runtime, args, kwargs)
+                result = await binding._invoke(runtime, args, kwargs)
         codec, wire = binding.encode_result_as(runtime, result, typed=typed_result)
         content: dict[str, Any] = {"ok": True, "result": wire}
         fx = _call_effects(scope, observed)
