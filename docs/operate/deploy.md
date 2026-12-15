@@ -44,6 +44,14 @@ under its shared `x-app-env` map so Compose forwards them to the containers:
   SINGLE_TENANT_ID:
 ```
 
+**Configure the Redis-backed profile before the first migration.** In
+`x-app-env`, set `SANDLOOM_SERVICE_NAME` to a stable service name shared by
+its replicas. Give the worker and beat distinct names in their environment
+maps. In the existing `INFRA` map, set `atomic_store.security.driver` to
+`redis` and its `url` to a dedicated, durable Redis that does not evict keys.
+A URL without an explicit driver does not satisfy the production check. See
+[Security-critical stores](../advanced/security-model.md#security-critical-vs-best-effort-cache).
+
 For SMTP, add the `notification` instance to the existing `INFRA` map in
 `x-app-env`; keep the other driver instances. Set the selected backend and any
 billing variables before starting the services. For a demo, the following
