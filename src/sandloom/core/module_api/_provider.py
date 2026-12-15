@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from typing import Any
 
-import orjson
+import meteorjson
 
 import sandloom.core.module_api._context as _context
 from sandloom.core import contract_cache_shadow, contract_wire
@@ -96,9 +96,9 @@ def contract_schema(impl: Any) -> ContractSchema:
             f"contract provider {impl!r} is not wire-portable: " + "; ".join(problems)
         )
     digest = hashlib.sha256(
-        orjson.dumps(
+        meteorjson.dumps(
             {name: m.describe() for name, m in methods.items()},
-            option=orjson.OPT_SORT_KEYS,
+            option=meteorjson.OPT_SORT_KEYS,
         )
     ).hexdigest()[:32]
     schema = ContractSchema(methods=methods, hash=digest)
@@ -182,6 +182,21 @@ def contract_dto_problems(  # noqa: C901
                     "copy in the shared DTO package"
                 )
     return problems
+
+
+class _ProviderInvoke:
+    """Let the domain's invoke take precedence on a bound service only."""
+
+    def __get__(
+        self, provider: ContractProvider | None, owner: type[ContractProvider]
+    ) -> Any:
+        if provider is None:
+            # Keep the advanced runtime method visible to API introspection
+            # and available as ContractProvider.invoke(binding, ...).
+            return owner._invoke
+        if "invoke" in provider.contract_schema.methods:
+            return provider.__getattr__("invoke")
+        return provider._invoke
 
 
 class ContractProvider:
@@ -350,7 +365,9 @@ class ContractProvider:
                 f"{self._sandloom_name}.{runtime.name} returned a non-wire value: {exc}"
             ) from exc
 
-    async def invoke(
+    invoke = _ProviderInvoke()
+
+    async def _invoke(
         self,
         runtime: ContractMethodRuntime,
         args: Sequence[Any],

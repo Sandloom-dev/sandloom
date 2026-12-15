@@ -112,7 +112,7 @@ RULES: list[tuple[str, tuple[str, ...], tuple[str, ...] | None]] = [
             "fastapi/encoders",
             "starlette/responses",
             "/json/",
-            "orjson",
+            "meteorjson",
         ),
         None,
     ),
@@ -331,7 +331,7 @@ PERF_RULES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
             "fastapi/encoders",
             "starlette/responses",
         ),
-        ("orjson",),
+        ("meteorjson",),
     ),
     (
         "orm_planner_uow",

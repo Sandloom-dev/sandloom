@@ -269,7 +269,9 @@ The framework opens one per HTTP request; open one explicitly in a
 worker / script that makes several local read-contract calls in a row.
 Memoisation is on unless `memo=False`; `idle_ms` defaults to
 `CONTRACT_READ_SCOPE_IDLE_MS`, and `idle_ms < 0` holds the shared
-connection until the block ends.
+connection until the block ends. A nested `memo=False` skips the outer
+memo for this block without clearing it or closing its connections.
+Commands still invalidate shared memo entries.
 
 ### `contract_reads`
 

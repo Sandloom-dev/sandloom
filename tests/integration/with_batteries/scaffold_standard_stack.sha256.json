@@ -122,7 +122,7 @@
  "new_lean/README.md": "914d38483819f43d0e5f0a5b6a6e8d48949e3e584e8758946fbc0d2af0a9ac24",
  "new_lean/architecture_rules.yml": "687242313ff3035d69bfdbede8ccd7fbca5f57f47987c75e999214ad9d3d27d9",
  "new_lean/deploy/docker-compose.dev.yml": "4de8ec6a034f91f8cd33583c6309d0cf200c33959780eab999b07e22975134d5",
- "new_lean/deploy/docker-compose.yml": "c5b337cb64e99d49d32807fa4c9a37fd51c5fe6d4be038eb96b7e4cc1889a100",
+ "new_lean/deploy/docker-compose.yml": "8a430911dbd7ea3babac1b5e1f6e9b21cf8e81ea43eb5e90e0b09303940683c0",
  "new_lean/pyproject.toml": "3e105892c573ec44ad22962913a8e2ce2db3eb31021c4dab4d0ba4cd505edd14",
  "new_lean/snapapp/__init__.py": "6ac7af2a8ba50edf5494db5b7ab42343ce7a9be627fd2bb3ea9dcb49ce7a65ac",
  "new_lean/snapapp/asgi.py": "c37f69d30d20bb9a557e1fccc24a3e16aeabb973719c1d75d52400db0457c7bd",

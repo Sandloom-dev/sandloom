@@ -198,11 +198,20 @@ unsolicited bytes while idle) and reads connector internals; widen the range
 only with `sandloom/core/tests/test_rpc_transports.py` green on the new version.
 httpx stays a dependency (`RPC_TRANSPORT=httpx`, test clients).
 
+## JSON codec: meteorjson
+
+The kernel and the Redis and Celery drivers use `meteorjson`. It keeps the
+`orjson` API and addresses the issues in the
+[Trail of Bits disclosure](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/).
+Import the fork directly. The maintainers plan to support it until May 31,
+2027; revisit the codec before then. Preserve contract fingerprints, task
+payloads and existing Redis records when changing the codec.
+
 ## Everything else
 
 Taken at the latest release (security fixes noted): alembic 1.20.0, celery
 5.6.3 / kombu 5.6.2, uvicorn 0.54.0 + uvicorn-worker 0.4.0, httpx 0.28.1,
-orjson 3.13.0, msgpack 1.2.3 (GHSA-6v7p-g79w-8964), cryptography 50.0.2
+meteorjson 3.13.0, msgpack 1.2.3 (GHSA-6v7p-g79w-8964), cryptography 50.0.2
 (GHSA-g6cj-pr64-35w5, GHSA-jwv3-5hgf-82ww, …), python-multipart 0.0.32 (five
 2026 advisories), prometheus-client 0.26.0, PyJWT 2.15.1 (GHSA-hxm8-2xgr-2p9m
 and the 2.14/2.15 batch; decode is slower — taken for the fixes), argon2-cffi

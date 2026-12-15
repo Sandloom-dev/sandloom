@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import Any, Self, TypeVar
 
-import orjson
+import meteorjson
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from sandloom.driverkit import (
@@ -286,8 +286,8 @@ class CeleryTaskQueueProvider(TaskQueueProvider):
                 instance=self.name,
             )
         try:
-            kwargs = orjson.loads(payload)
-        except orjson.JSONDecodeError as exc:
+            kwargs = meteorjson.loads(payload)
+        except meteorjson.JSONDecodeError as exc:
             raise InvalidArgument(
                 "the task payload is not JSON",
                 capability="taskqueue",

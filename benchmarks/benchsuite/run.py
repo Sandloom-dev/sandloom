@@ -387,7 +387,7 @@ def _versions() -> dict[str, str]:
         "redis",
         "hiredis",
         "pyjwt",
-        "orjson",
+        "meteorjson",
         "psutil",
     ]
     out = {}

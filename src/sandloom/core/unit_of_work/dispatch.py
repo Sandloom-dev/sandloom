@@ -17,7 +17,7 @@ import uuid as _uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-import orjson
+import meteorjson
 from prometheus_client import Counter
 
 from sandloom.core.contracts.uow import UnitOfWorkContract
@@ -266,15 +266,17 @@ _DISPATCH_BYTES_PER_CONTAINER = 160
 def _payload_bytes(payload: Any) -> int:
     """Estimated retained size of one queued payload, from its JSON form.
 
-    ``orjson.dumps`` (C, ≈ 0.2 µs for an id + metadata payload) instead of a
+    ``meteorjson.dumps`` (C, ≈ 0.2 µs for an id + metadata payload) instead of a
     Python walk of every node (≈ 3–20 µs, and 300 µs for a 1,000-int list).
     With the per-event constant of :func:`_dispatch_job_bytes` the estimate
     is ≈ 1–2× ``sys.getsizeof`` summed over the payload's nodes (pinned by
     ``test_dispatch_job_bytes_tracks_the_retained_python_size``).
     """
     try:
-        encoded = orjson.dumps(payload, default=str, option=orjson.OPT_NON_STR_KEYS)
-    except (TypeError, orjson.JSONEncodeError):  # e.g. ints beyond 64 bits
+        encoded = meteorjson.dumps(
+            payload, default=str, option=meteorjson.OPT_NON_STR_KEYS
+        )
+    except (TypeError, meteorjson.JSONEncodeError):  # e.g. ints beyond 64 bits
         encoded = json.dumps(payload, default=str).encode()
     return (
         len(encoded)

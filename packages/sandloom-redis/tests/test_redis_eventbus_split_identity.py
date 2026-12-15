@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 import redis.asyncio as redis_asyncio
 from _redis_required import cache_url_or_unavailable, redis_unavailable
@@ -348,7 +348,7 @@ async def test_start_from_timestamp(
         for n in range(3):
             await raw_redis.xadd(
                 f"{prefix}{channel}",
-                {"data": orjson.dumps({"id": f"a{n}", "payload": {}})},
+                {"data": meteorjson.dumps({"id": f"a{n}", "payload": {}})},
                 id=f"{cut - 100 + n}-0",
             )
         for event_id, stream_id in (
@@ -358,12 +358,12 @@ async def test_start_from_timestamp(
         ):
             await raw_redis.xadd(
                 f"{prefix}{channel}",
-                {"data": orjson.dumps({"id": event_id, "payload": {}})},
+                {"data": meteorjson.dumps({"id": event_id, "payload": {}})},
                 id=stream_id,
             )
         await raw_redis.xadd(
             f"{prefix}{channel}",
-            {"data": orjson.dumps({"id": "b", "payload": {}})},
+            {"data": meteorjson.dumps({"id": "b", "payload": {}})},
             id=f"{cut + 100}-0",
         )
         await svc.transport.ensure_group(
@@ -388,7 +388,7 @@ async def test_start_from_timestamp_zero_includes_first_valid_stream_id(
         for stream_id in ("0-1", "0-2", "1-0"):
             await raw_redis.xadd(
                 f"{prefix}{channel}",
-                {"data": orjson.dumps({"id": stream_id, "payload": {}})},
+                {"data": meteorjson.dumps({"id": stream_id, "payload": {}})},
                 id=stream_id,
             )
         await svc.transport.ensure_group(channel, "epoch", start_id=stream_start_id(0))

@@ -31,7 +31,7 @@ from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
-import orjson
+import meteorjson
 from fastapi import HTTPException
 from pydantic import BaseModel
 
@@ -102,14 +102,14 @@ async def enqueue_once(  # noqa: C901
     fingerprint = canonical_digest(
         [task, payload.decode(), None if delay is None else delay.total_seconds()]
     )
-    pending = orjson.dumps(
+    pending = meteorjson.dumps(
         {"state": "pending", "fp": fingerprint, "id": task_id}
     ).decode()
     try:
         store = atomic_store("idempotency")
         created = await store.add(cache_key, pending)  # no TTL on ambiguous sends
         if not created:
-            record = orjson.loads(await store.get(cache_key) or "null")
+            record = meteorjson.loads(await store.get(cache_key) or "null")
             if not isinstance(record, dict) or not isinstance(record.get("id"), str):
                 raise TaskEnqueueUncertain()
             if record.get("fp") != fingerprint:
@@ -137,7 +137,9 @@ async def enqueue_once(  # noqa: C901
         # Never release on a publish failure: the broker may have accepted it.
         raise TaskEnqueueUncertain(task_id) from exc
     try:
-        sent = orjson.dumps({"state": "sent", "fp": fingerprint, "id": job_id}).decode()
+        sent = meteorjson.dumps(
+            {"state": "sent", "fp": fingerprint, "id": job_id}
+        ).decode()
         if not await store.compare_and_set(
             cache_key, pending, sent, ttl_seconds=ttl_seconds
         ):

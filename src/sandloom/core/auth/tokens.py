@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import jwt
-import orjson
+import meteorjson
 
 import sandloom.core.runtime as _runtime
 from sandloom.core.auth import claims_view as _claims_view
@@ -392,8 +392,8 @@ def _remember_verified(token: str, config: tuple[Any, ...], claims: Any) -> None
         iat = int(claims["iat"])
         exp = int(claims["exp"])
         nbf = int(claims["nbf"]) if claims.get("nbf") is not None else None
-        raw = orjson.dumps(claims)
-    except (KeyError, TypeError, ValueError, OverflowError, orjson.JSONEncodeError):
+        raw = meteorjson.dumps(claims)
+    except (KeyError, TypeError, ValueError, OverflowError, meteorjson.JSONEncodeError):
         return
     if len(_verified_tokens) >= VERIFIED_TOKEN_CACHE_SIZE:
         _verified_tokens.pop(next(iter(_verified_tokens)), None)
@@ -442,7 +442,7 @@ def decode_token(token: str) -> dict[str, Any] | None:
         if exp <= now - leeway:
             _verified_tokens.pop(token, None)
             return None
-        return cast(dict[str, Any], orjson.loads(raw))
+        return cast(dict[str, Any], meteorjson.loads(raw))
     claims = _decode_token_uncached(token)
     if claims is not None:
         _claims_view.apply_view(claims, policy)

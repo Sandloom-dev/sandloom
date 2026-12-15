@@ -8,7 +8,7 @@ import sys
 import types
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 from pydantic import BaseModel, Field
 
@@ -49,7 +49,7 @@ def test_an_aliased_payload_round_trips_through_encode_and_run() -> None:
     declared = declared_task(takes_aliased.name)
     assert declared is not None
     body = encode_payload(declared, Aliased(cardNumber="x1"))
-    assert orjson.loads(body) == {"cardNumber": "x1"}
+    assert meteorjson.loads(body) == {"cardNumber": "x1"}
     run_task(takes_aliased.name, body)
     assert ran[-1] == "x1"
     # A mapping under the alias is accepted too.
@@ -166,7 +166,7 @@ def test_a_refused_payload_carries_no_input_value() -> None:
     _assert_no_input(encode_error.value)
 
     with pytest.raises(InvalidArgument) as run_error:
-        run_task(strict.name, orjson.dumps({"amount": SECRET}))
+        run_task(strict.name, meteorjson.dumps({"amount": SECRET}))
     _assert_no_input(run_error.value)
     declared_strict = declared_task(strict.name)
     assert declared_strict is not None

@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, ClassVar
 
-import orjson
+import meteorjson
 
 from sandloom.driverkit import DeadLetter, EventEnvelope, InvalidArgument, observe
 from sandloom.driverkit.eventbus_support import (
@@ -114,7 +114,7 @@ class RedisStreamsTransport(_StreamsConsume):
     # -- publish + retention -------------------------------------------------
     @_mapped
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
-        return await self._append(stream, {"data": orjson.dumps(envelope)})
+        return await self._append(stream, {"data": meteorjson.dumps(envelope)})
 
     @_mapped
     async def publish_many(
@@ -150,7 +150,7 @@ class RedisStreamsTransport(_StreamsConsume):
                 for stream, envelope in items:
                     key = self.key(stream)
                     keys[key] = None
-                    fields = {"data": orjson.dumps(envelope)}
+                    fields = {"data": meteorjson.dumps(envelope)}
                     if self._maxlen > 0:
                         pipe.xadd(key, fields, maxlen=self._maxlen, approximate=True)
                     else:
@@ -232,7 +232,7 @@ class RedisStreamsTransport(_StreamsConsume):
             data = fields.get("data")
             if data is not None:
                 try:
-                    event_id = orjson.loads(data).get("id")
+                    event_id = meteorjson.loads(data).get("id")
                 except Exception:  # noqa: BLE001 - diagnostics only
                     event_id = None
             original = fields.get("original_id")

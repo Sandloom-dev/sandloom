@@ -18,7 +18,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Literal
 
-import orjson
+import meteorjson
 
 from sandloom.core.idempotency.cache_store import (
     _pending_record,
@@ -158,7 +158,7 @@ async def _persist_terminal(
     """
     _untrack_reservation(reservation)
     full_key = reservation.full_key
-    payload = orjson.dumps(record).decode()
+    payload = meteorjson.dumps(record).decode()
     ttl = reservation.ttl_seconds
     for attempt in range(_TERMINAL_PERSIST_ATTEMPTS):
         try:

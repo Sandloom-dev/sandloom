@@ -240,7 +240,7 @@ async def _role(ns: Any) -> Any:
 
 async def _login(ns: Any, fast: bool, twofa: bool) -> Any:
     _env(fast=fast)
-    import orjson
+    import meteorjson
     import pyotp
 
     from sandloom.core.unit_of_work.dispatch import drain_post_commit
@@ -263,7 +263,7 @@ async def _login(ns: Any, fast: bool, twofa: bool) -> Any:
             }
         else:
             payload = {"email": email, "password": PASSWORD}
-        status, body = await call(orjson.dumps(payload))
+        status, body = await call(meteorjson.dumps(payload))
         if status != 200:
             raise RuntimeError(f"login: {status} {body!r}")
         await drain_post_commit()

@@ -29,7 +29,7 @@ SHARED = (
     "redis",
     "hiredis",
     "pyjwt",
-    "orjson",
+    "meteorjson",
     "greenlet",
 )
 BACKEND_LOCK = Path(__file__).resolve().parents[2] / "uv.lock"

@@ -6,7 +6,7 @@ deterministic sequence of random ids (1..9999):
 
     L0   asyncpg pool.acquire + fetchrow (statement cache = prepared)
     L0t  L0 inside an explicit transaction (BEGIN ... COMMIT)
-    L1   L0 + orjson.dumps of a dict built from the Record
+    L1   L0 + meteorjson.dumps of a dict built from the Record
     L2*  SQLAlchemy Core on AsyncConnection
     L3*  SQLAlchemy ORM AsyncSession
     L4*  L3 + pydantic ItemOut + JSON bytes
@@ -197,16 +197,16 @@ async def _l0s1():
     return op, pool.close
 
 
-@rung("L1", "L0 + orjson.dumps(dict from Record) -> bytes")
+@rung("L1", "L0 + meteorjson.dumps(dict from Record) -> bytes")
 async def _l1():
-    import orjson
+    import meteorjson
 
     pool = await _pg_pool()
 
     async def op(i: int):
         async with pool.acquire() as c:
             r = await c.fetchrow(SQL, _rid(i))
-        return orjson.dumps({"id": r[0], "name": r[1], "value": r[2]})
+        return meteorjson.dumps({"id": r[0], "name": r[1], "value": r[2]})
 
     return op, pool.close
 
@@ -605,9 +605,9 @@ async def _l4ta():
     return op, db.engine.dispose
 
 
-@rung("L4o", "L3c column Row -> orjson.dumps(row._asdict()) (no instance, no pydantic)")
+@rung("L4o", "L3c column Row -> meteorjson.dumps(row._asdict()) (no instance, no pydantic)")
 async def _l4o():
-    import orjson
+    import meteorjson
     from sqlalchemy import select
 
     db = _bare()
@@ -620,7 +620,7 @@ async def _l4o():
                     select(Item.id, Item.name, Item.value).where(Item.id == _rid(i))
                 )
             ).first()
-        return orjson.dumps(row._asdict())
+        return meteorjson.dumps(row._asdict())
 
     return op, db.engine.dispose
 
@@ -1144,25 +1144,25 @@ async def _fast_app():
     return fastpath.app, _FastLife(life)
 
 
-@rung("L7u", "Sandloom app + fast path F1: DbSession UoW, column select -> orjson Response")
+@rung("L7u", "Sandloom app + fast path F1: DbSession UoW, column select -> meteorjson Response")
 async def _l7u():
     app, life = await _fast_app()
     return _asgi_op(app, "/fast/uow/"), life.aclose
 
 
-@rung("L7a", "Sandloom app + fast path F2: Core AUTOCOMMIT conn, column select -> orjson")
+@rung("L7a", "Sandloom app + fast path F2: Core AUTOCOMMIT conn, column select -> meteorjson")
 async def _l7a():
     app, life = await _fast_app()
     return _asgi_op(app, "/fast/core/"), life.aclose
 
 
-@rung("L7A", "Sandloom app + fast path F2b: Core on a dedicated AUTOCOMMIT engine -> orjson")
+@rung("L7A", "Sandloom app + fast path F2b: Core on a dedicated AUTOCOMMIT engine -> meteorjson")
 async def _l7A():
     app, life = await _fast_app()
     return _asgi_op(app, "/fast/core2/"), life.aclose
 
 
-@rung("L7p", "Sandloom app + fast path F3: raw asyncpg pool fetchrow -> orjson")
+@rung("L7p", "Sandloom app + fast path F3: raw asyncpg pool fetchrow -> meteorjson")
 async def _l7p():
     app, life = await _fast_app()
     return _asgi_op(app, "/fast/pg/"), life.aclose

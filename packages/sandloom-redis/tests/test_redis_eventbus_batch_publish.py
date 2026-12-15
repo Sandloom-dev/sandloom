@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 import pytest_asyncio
 from _redis_required import cache_url_or_unavailable, redis_unavailable
@@ -148,7 +148,7 @@ async def redis_client() -> AsyncGenerator[Any, None]:
 
 
 def _logged_id(fields: dict[str, str]) -> str:
-    return str(orjson.loads(fields["data"])["id"])
+    return str(meteorjson.loads(fields["data"])["id"])
 
 
 @pytest.mark.asyncio

@@ -52,7 +52,7 @@ from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
-import orjson
+import meteorjson
 
 from sandloom.driverkit import (
     DEFAULT_INSTANCE,
@@ -914,7 +914,7 @@ def _celery_task_for(name: str, run: Callable[..., None]) -> Any:
     ``run``) turns back into the payload model. Bound, for the message's id."""
 
     def body(self: Any, **payload: Any) -> None:
-        run(name, orjson.dumps(payload), task_id=str(self.request.id or ""))
+        run(name, meteorjson.dumps(payload), task_id=str(self.request.id or ""))
 
     # The body keeps its own fixed identifier: Celery builds the task signature
     # with exec() from __name__, so a name derived from the declared one breaks
