@@ -54,8 +54,10 @@ For a tiny API or one-off script, a lighter framework may be a better fit.
 ## Quickstart
 
 You need **Python 3.11+** (3.12 recommended) and
-[uv 0.13.4+](https://docs.astral.sh/uv/). For PostgreSQL and Redis, use
-**Docker with Compose**, or servers you already run (`sandloom dev up --services external`).
+[uv 0.13.4+](https://docs.astral.sh/uv/). To run the API, use **Docker with
+Compose** for PostgreSQL and Redis, or [use servers you already run](docs/getting-started/index.md#quickstart).
+To see what Sandloom checks without Docker or a database, try the
+[architecture check](#see-architecture-checks-in-action) first.
 
 Create a backend with one module from the alpha. This example uses
 the framework without the optional identity, tenancy and billing packages:
@@ -66,9 +68,9 @@ uvx --from "sandloom==0.7.0a18" sandloom new myapp --no-batteries --module notes
 cd myapp
 uv sync
 uv run sandloom generate
-docker compose -f deploy/docker-compose.dev.yml up -d --wait
+uv run sandloom dev up
 uv run sandloom migrate upgrade-all --apply
-uv run uvicorn myapp.asgi:app --reload
+uv run sandloom dev run
 ```
 <!-- readme:quickstart:end -->
 
@@ -80,22 +82,20 @@ At a terminal, `uvx --from "sandloom==0.7.0a18" sandloom new` with no name asks
 for the name, the modules and the coding agents, and can run the setup.
 Scripts and coding agents pass `--yes`.
 
-Open [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health);
-with the services healthy, it returns HTTP 200. Generated module routes require
-a bearer token by default. To call one in development, run
-`uv run sandloom dev token`; an app without `tenancy` already binds one tenant in
-`.env` (`TENANCY_MODE=single`), as
-[your first access token](docs/modules/batteries/first-access-token.md#an-application-without-tenancy)
-shows. For signup and login, use `--with identity` instead of `--no-batteries`
-when generating the app; add `tenancy` and `billing` when needed. After
-`uv sync`, run `uv run sandloom generate` to create snapshots, contract stubs
-and DTOs from the installed modules before testing or starting the app. See the
-[installation guide](docs/getting-started/installation.md) and
-[project structure](docs/getting-started/project-structure.md).
+`dev up` chooses free ports and writes the PostgreSQL and Redis URLs into `.env`.
+`dev run` prints the API address. In a second terminal, from `myapp/`, use that
+address to get the list of notes (replace the example address if the port differs):
 
-The generated Compose profile uses ports 5432/6379 for development and
-5433/6380 for tests. If they are occupied, follow the port overrides in the
-generated `myapp/README.md` before starting the services.
+```bash
+API_URL=http://127.0.0.1:8000
+TOKEN=$(uv run sandloom dev token)
+curl -fsS -H "Authorization: Bearer $TOKEN" "$API_URL/api/v1/notes/items"
+```
+
+On a fresh app the response is HTTP 200 with `[]`. The development token
+authenticates the call; this app runs in [single-tenant mode](docs/modules/batteries/first-access-token.md#an-application-without-tenancy),
+so the token doesn't need to name a tenant. The token is not accepted in production.
+For signup, organizations and billing, use the [standard app quickstart](docs/getting-started/index.md).
 
 ### Make your first change
 
@@ -134,6 +134,11 @@ See [module maps](docs/ai/module-context.md) and the
 [architecture explorer](docs/ai/architecture-graph.md).
 
 ## See architecture checks in action
+
+You don't need a running API, PostgreSQL, Redis or Docker for this check.
+If you haven't created the app, run the [quickstart](#quickstart) only through
+`uv run sandloom generate`. If you haven't added the `reports` module, run
+`uv run sandloom add module reports` from the generated project root.
 
 From the generated project root (`myapp/`, containing `pyproject.toml`), create
 `myapp/modules/reports/bad_import.py` with this deliberately invalid import.

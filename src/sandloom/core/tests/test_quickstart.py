@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from sandloom.core.cli.project import (
     QUICKSTART,
     generate_project,
     quickstart,
+    quickstart_module,
     write_generated_files,
 )
 from sandloom.core.tests._root_support import redis_free_infra_env
@@ -49,6 +51,31 @@ def test_the_docs_quickstart_is_what_sandloom_new_prints() -> None:
     if not DOCS.is_file():
         pytest.skip("no source tree (installed wheel)")
     assert _docs_block() == ["```bash", *quickstart("myapp"), "```"]
+
+
+def test_repository_readme_uses_the_scaffolded_dev_workflow() -> None:
+    readme = REPO / "README.md"
+    if not readme.is_file():
+        pytest.skip("no source tree (installed wheel)")
+    block = (
+        readme.read_text(encoding="utf-8")
+        .split("<!-- readme:quickstart:start -->\n```bash\n", 1)[1]
+        .split("\n```\n<!-- readme:quickstart:end -->", 1)[0]
+    )
+    new, *setup = [shlex.split(line, comments=True) for line in block.splitlines()]
+    # Derive the project and sample module from the copyable invocation.
+    # Breaking the connection to the CLI's actual quickstart should fail here
+    # (e.g. direct Compose misses the ports and URLs from `dev up`).
+    app = new[new.index("new") + 1]
+    module = new[new.index("--module") + 1]
+    canonical = [shlex.split(line, comments=True) for line in quickstart(app, module)]
+    # `new --module` already provides a route. The README defers adding the
+    # second module and running tests to the "Make your first change" section.
+    deferred = (
+        ["uv", "run", "sandloom", "add", "module", quickstart_module(module)],
+        ["uv", "run", "sandloom", "test"],
+    )
+    assert setup == [command for command in canonical if command not in deferred]
 
 
 def test_the_quickstart_covers_the_inner_loop() -> None:
