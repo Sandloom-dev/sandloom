@@ -943,7 +943,7 @@ x-app-env: &app-env
   SANDLOOM_ACCEPTED_RISKS: $${SANDLOOM_ACCEPTED_RISKS:-local_storage_in_prod}
   JWT_SECRET: $${JWT_SECRET:?set JWT_SECRET (openssl rand -hex 32)}
   INTERNAL_API_TOKEN: $${INTERNAL_API_TOKEN:?set INTERNAL_API_TOKEN}
-
+$production_tenancy
 $billing_env
 x-app-build: &app-build
   # The project root (one level up from deploy/) holds the Dockerfile.
@@ -1072,6 +1072,16 @@ volumes:
   app_data:
 """
 )
+
+# A deployment without the tenancy battery must choose its own mode instead
+# of inheriting the SDK's multi-tenant default. Compose passes the optional
+# UUID through by name (no value); the settings require it only in single mode.
+_PRODUCTION_TENANCY = """\
+  # With no tenant authority, choose single and set a stable production UUID.
+  # Choose multi only if the application has a module that grants tenant IDs.
+  TENANCY_MODE: ${TENANCY_MODE:?set TENANCY_MODE (single or multi)}
+  SINGLE_TENANT_ID:
+"""
 
 # The starter environment of a bundled module ``sandloom new`` was asked for,
 # written before the package is installed (edge row B-N6): a copy of the
@@ -1501,6 +1511,9 @@ def generate_project(
     # their tokens for ``sandloom add stack``. A package too old, broken or
     # registered twice is a ``StackServiceError`` (a ``ValueError``).
     service = _stack.available(chosen.driver)
+    # No tenancy module (``--no-batteries``, or identity / billing / admin
+    # without tenancy): nothing vouches for a tenant.
+    single_tenant = "tenancy" not in bundled
     ctx = {
         "app": app,
         "runtime_hardening": (
@@ -1540,6 +1553,7 @@ def generate_project(
             else ""
         ),
         "billing_note": _BILLING_NOTE if "billing" in bundled else "",
+        "production_tenancy": _PRODUCTION_TENANCY if single_tenant else "",
         "quickstart_section": _quickstart_section(
             quickstart(app, sample_module)[1:], admin="admin" in bundled
         ),
@@ -1548,9 +1562,6 @@ def generate_project(
         + (_env_text(_BILLING_ENV) if "billing" in bundled else "")
         + (_env_text(_ADMIN_ENV) if "admin" in bundled else ""),
     }
-    # No tenancy module (``--no-batteries``, or identity / billing / admin
-    # without tenancy): nothing vouches for a tenant.
-    single_tenant = "tenancy" not in bundled
     tenant_id = str(uuid.uuid4())
     example_ctx = {
         **ctx,

@@ -714,6 +714,24 @@ def test_a_no_batteries_app_binds_one_tenant_in_its_env(tmp_path: Path) -> None:
     assert ids[0] != ids[1]
 
 
+@pytest.mark.parametrize("batteries", [[], ["identity"]])
+def test_prod_without_tenancy_requires_explicit_mode(
+    tmp_path: Path, batteries: list[str]
+) -> None:
+    """Every process in the generated monolith gets the operator's choice."""
+    generate_project("probe_prod", tmp_path, with_batteries=batteries)
+    services = _compose(tmp_path / "probe_prod")["services"]
+    for service in ("app", "migrate", "worker", "beat"):
+        env = services[service]["environment"]
+        with pytest.raises(AssertionError, match="compose requires TENANCY_MODE"):
+            _interpolate(env["TENANCY_MODE"], {})
+        for mode in ("single", "multi"):
+            assert _interpolate(env["TENANCY_MODE"], {"TENANCY_MODE": mode}) == mode
+        # A null map entry forwards a configured UUID, without assigning ""
+        # (not a UUID) when the operator chooses multi and leaves it unset.
+        assert env["SINGLE_TENANT_ID"] is None
+
+
 @pytest.mark.parametrize(
     "batteries",
     [["tenancy"], ["identity", "tenancy"], ["identity", "tenancy", "billing"]],
@@ -728,6 +746,9 @@ def test_an_app_with_tenancy_writes_no_tenancy_lines(
         text = _read(root, name)
         assert "TENANCY_MODE" not in text, name
         assert "SINGLE_TENANT_ID" not in text, name
+    prod = _compose(root)["services"]["app"]["environment"]
+    assert "TENANCY_MODE" not in prod
+    assert "SINGLE_TENANT_ID" not in prod
     readme = _read(root, "README.md")
     assert "no identity and no tenancy battery" not in readme
     assert "composes no tenancy battery" not in readme
