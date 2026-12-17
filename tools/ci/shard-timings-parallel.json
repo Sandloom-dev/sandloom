@@ -1,0 +1,20 @@
+{
+  "src/sandloom/core/tests/test_dev/test_dev_command.py": 18890,
+  "src/sandloom/core/tests/test_dx_sp_s3.py": 73150,
+  "src/sandloom/core/tests/test_dx_sp_s4.py": 22730,
+  "src/sandloom/core/tests/test_inspection_merge.py": 21690,
+  "src/sandloom/core/tests/test_nesting_policy.py": 233640,
+  "src/sandloom/core/tests/test_project.py": 26520,
+  "tests/integration/module_subsets/test_module_subsets_infrastructure.py": 30080,
+  "tests/integration/module_subsets/test_module_subsets_repository.py": 29630,
+  "tests/integration/module_subsets/test_module_subsets_wheels.py": 67490,
+  "tests/integration/test_driver_dependency_wheel.py": 26460,
+  "tests/integration/test_migration_revision_cli.py": 38120,
+  "tests/integration/test_package_distributions.py": 99880,
+  "tests/integration/test_run_tests_composition.py": 60230,
+  "tests/integration/with_batteries/test_archcheck_library_installed_modules.py": 50770,
+  "tests/integration/with_batteries/test_sqlite_platform_boot.py": 18550,
+  "tests/integration/with_batteries/test_static_cli_check_bundled_manifest.py": 102620,
+  "tests/sdk/test_sdk_generators.py": 206860,
+  "tests/split_conformance/test_split_conformance.py": 112190
+}

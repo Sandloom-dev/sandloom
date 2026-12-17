@@ -57,6 +57,7 @@ AREA_JOBS = {
     "admin-contracts": ("admin",),
 }
 FULL_JOBS = {
+    "backend-coverage",
     "backend-tests-isolation",
     "quickstart",
     "app-split",

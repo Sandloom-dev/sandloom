@@ -278,6 +278,8 @@ filterwarnings = [
 ]
 
 [tool.coverage.run]
+# CI combines data from separate runner workspaces.
+relative_files = true
 source = [
     "src",
 ]
