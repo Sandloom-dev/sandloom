@@ -36,7 +36,7 @@ httptools==0.9.0
 httpx==0.28.1
 idna==3.20
 itsdangerous==2.2.0
-joserfc==1.7.7
+joserfc==1.8.0
 jsonschema==4.26.0
 jsonschema-rs==0.59.0
 jsonschema-specifications==2025.9.1
