@@ -98,18 +98,21 @@ def test_bad_configuration_disables_the_shadow(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize(
-    "raw",
+    ("raw", "expected"),
     [
-        [],
-        {"ttls": []},
-        {"ttls": [-1]},
-        {"ttls": [True]},
-        {"invalidated_by": []},
-        {"invalidated_by": {"x.v1": "organization_id"}},
+        ([], "must be an object"),
+        ({"ttls": []}, "ttls must be positive numbers"),
+        ({"ttls": [-1]}, "ttls must be positive numbers"),
+        ({"ttls": [True]}, "ttls must be positive numbers"),
+        ({"invalidated_by": []}, "invalidated_by must be an object"),
+        (
+            {"invalidated_by": {"x.v1": "organization_id"}},
+            "must be a list of payload field names",
+        ),
     ],
 )
-def test_config_validation(raw: Any) -> None:
-    with pytest.raises(ValueError):
+def test_config_validation(raw: Any, expected: str) -> None:
+    with pytest.raises(ValueError, match=expected):
         ShadowContractConfig.parse(CONTRACT, raw)
 
 
@@ -463,7 +466,7 @@ def test_rank_config_validation() -> None:
     assert dict(cfg.rank) == RANK
     bad: dict[str, Any]
     for bad in ({"rank": []}, {"rank": {"admin": "high"}}, {"rank": {"admin": True}}):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="must map answers to integers"):
             ShadowContractConfig.parse(CONTRACT, bad)
 
 
@@ -727,12 +730,17 @@ def _memory_broadcast() -> Any:
     )
 
 
-async def _until(condition: Callable[[], bool]) -> None:
-    for _ in range(200):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("the condition never held")
+async def _wait_for(
+    updated: asyncio.Event, condition: Callable[[], bool], timeout: float = 5.0
+) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not condition():
+        updated.clear()
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise AssertionError("the condition never held")
+        await asyncio.wait_for(updated.wait(), timeout=remaining)
 
 
 @pytest.mark.asyncio
@@ -748,7 +756,7 @@ async def test_no_listener_without_a_broadcast_instance(
     with caplog.at_level("INFO", logger=shadow.logger.name):
         shadow._ensure_listener(observer)
         shadow._ensure_listener(observer)
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
     assert shadow._listener is None
     assert flushes == []
     assert len([r for r in caplog.records if "no broadcast" in r.getMessage()]) == 1
@@ -763,15 +771,21 @@ async def test_a_published_invalidation_reaches_the_listener(
     monkeypatch.setattr(shadow, "_listener", None)
     observer = _cache(Clock())
     seen: list[Any] = []
-    monkeypatch.setattr(observer, "flush", lambda why: seen.append(("flush", why)))
-    monkeypatch.setattr(observer, "invalidate", lambda c, p: seen.append((c, p)))
+    updated = asyncio.Event()
+
+    def record(entry: Any) -> None:
+        seen.append(entry)
+        updated.set()
+
+    monkeypatch.setattr(observer, "flush", lambda why: record(("flush", why)))
+    monkeypatch.setattr(observer, "invalidate", lambda c, p: record((c, p)))
     shadow._ensure_listener(observer)
     try:
-        await _until(lambda: seen == [("flush", "subscribed")])
+        await _wait_for(updated, lambda: seen == [("flush", "subscribed")])
         await shadow._broadcast([{"c": "x.changed.v1", "p": {"user": "u1"}}])
-        await _until(lambda: ("x.changed.v1", {"user": "u1"}) in seen)
+        await _wait_for(updated, lambda: ("x.changed.v1", {"user": "u1"}) in seen)
         await provider.publish(shadow.INVALIDATION_CHANNEL, b"not json")
-        await _until(lambda: ("flush", "malformed") in seen)
+        await _wait_for(updated, lambda: ("flush", "malformed") in seen)
     finally:
         await shadow.stop_listener()
         await provider.aclose()
@@ -787,18 +801,24 @@ async def test_a_lost_subscription_flushes_and_resubscribes(
     monkeypatch.setattr(shadow, "_listener", None)
     observer = _cache(Clock())
     seen: list[Any] = []
-    monkeypatch.setattr(observer, "flush", lambda why: seen.append(("flush", why)))
-    monkeypatch.setattr(observer, "invalidate", lambda c, p: seen.append((c, p)))
+    updated = asyncio.Event()
+
+    def record(entry: Any) -> None:
+        seen.append(entry)
+        updated.set()
+
+    monkeypatch.setattr(observer, "flush", lambda why: record(("flush", why)))
+    monkeypatch.setattr(observer, "invalidate", lambda c, p: record((c, p)))
     shadow._ensure_listener(observer)
     try:
-        await _until(lambda: seen == [("flush", "subscribed")])
+        await _wait_for(updated, lambda: seen == [("flush", "subscribed")])
         for subscription in tuple(provider._subscriptions):
             subscription._overflowed = True  # what a lost connection looks like
             subscription._wake()
-        await _until(lambda: ("flush", "subscription_lost") in seen)
-        await _until(lambda: seen.count(("flush", "subscribed")) == 2)
+        await _wait_for(updated, lambda: ("flush", "subscription_lost") in seen)
+        await _wait_for(updated, lambda: seen.count(("flush", "subscribed")) == 2)
         await shadow._broadcast([{"c": "y.v1", "p": {}}])
-        await _until(lambda: ("y.v1", {}) in seen)
+        await _wait_for(updated, lambda: ("y.v1", {}) in seen)
     finally:
         await shadow.stop_listener()
         await provider.aclose()
@@ -806,11 +826,18 @@ async def test_a_lost_subscription_flushes_and_resubscribes(
 
 @pytest.mark.asyncio
 async def test_a_failed_publish_is_swallowed_ttl_bounds_it(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    attempts = 0
+
     class _Down:
         async def publish(self, channel: str, payload: bytes) -> None:
+            nonlocal attempts
+            attempts += 1
             raise RuntimeError("down")
 
     monkeypatch.setattr(shadow, "_broadcast_provider", lambda: _Down())
-    await shadow._broadcast([{"c": "z.v1", "p": {}}])  # no exception
+    with caplog.at_level("DEBUG", logger=shadow.logger.name):
+        await shadow._broadcast([{"c": "z.v1", "p": {}}])  # no exception
+    assert attempts == 1
+    assert any("broadcast failed" in r.getMessage() for r in caplog.records)

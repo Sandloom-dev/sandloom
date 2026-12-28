@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +37,16 @@ from sandloom.core.tests._pipelined_support import (
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
+def _load_test_env() -> Iterator[None]:
     env_test = Path(__file__).resolve().parents[4] / ".env.test"
+    saved = os.environ.copy()
     if env_test.exists():
         reload_test_env(env_test)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 # == transport ==================================================================

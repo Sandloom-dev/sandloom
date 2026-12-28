@@ -348,7 +348,8 @@ async def test_permanent_subscription_contract_error_is_not_retried_forever() ->
     )
 
     await runtime.start()
-    await asyncio.sleep(0.05)
+    # Wait for the supervisor task to exit (non-retryable error exits immediately).
+    await asyncio.wait_for(asyncio.gather(*tuple(runtime._monitor_tasks)), timeout=5.0)
 
     assert bus.attempts == 1
     assert runtime.snapshot().consumers[0].state == "failed"

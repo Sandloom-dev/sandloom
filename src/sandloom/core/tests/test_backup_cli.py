@@ -81,9 +81,15 @@ ENV_TEST = Path(__file__).resolve().parents[4] / ".env.test"
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
+def _load_test_env() -> Iterator[None]:
+    saved = os.environ.copy()
     if ENV_TEST.exists():
         reload_test_env(ENV_TEST)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 CHAINS = [("core", str(core_chain_dir()), CORE_VERSION_TABLE), IDENTITY_CHAIN]

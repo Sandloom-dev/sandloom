@@ -19,6 +19,7 @@ from sandloom.core.config.settings import Settings, settings
 from sandloom.core.consumers.callbacks import VolatileBusError, subscribe_to_bus
 from sandloom.core.drivers.bootstrap import volatile_event_bus_allowed
 from sandloom.core.drivers.log_notifier import log_notifier_features
+from sandloom.core.eventing.memory_bus import InMemoryEventBus
 from sandloom.core.eventing.volatile_provider import make_volatile_bus_drivers
 from sandloom.core.infra.config import InstanceConfig
 from sandloom.core.schema.registry import InMemorySchemaRegistry
@@ -95,7 +96,7 @@ def test_volatile_bus_driver_admitted_in_prod_by_the_risk(
     with pytest.raises(RuntimeError, match="volatile_event_bus"):
         drivers["memory"](cfg)
     prod.setattr(settings, "sandloom_accepted_risks", ["volatile_event_bus"])
-    assert drivers["memory"](cfg).bus() is not None
+    assert isinstance(drivers["memory"](cfg).bus(), InMemoryEventBus)
 
 
 class _PubSubLikeBus:

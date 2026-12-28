@@ -16,5 +16,3 @@ def test_architecture_checker_runs_without_violations() -> None:
     except SystemExit as exc:
         code = int(getattr(exc, "code", 1) or 0)
         assert code == 0, "Architecture checker reported violations"
-    except Exception as exc:  # pragma: no cover
-        raise AssertionError(f"Failed to run architecture checker: {exc}") from exc

@@ -388,9 +388,9 @@ def _boot_refusal(**kwargs: Any) -> str:
     """The text of ``create_app``'s refusal, with its causes."""
     from sandloom.core.app_factory import create_app
 
-    # Any refusal (a module load failure or ConfigurationError); its text is
-    # what the tests check.
-    with pytest.raises(BaseException) as exc:
+    # Any refusal (a module load failure, ConfigurationError, or boot SystemExit);
+    # its text is what the tests check.
+    with pytest.raises((Exception, SystemExit)) as exc:
         create_app(**kwargs)
     texts: list[str] = []
     err: BaseException | None = exc.value

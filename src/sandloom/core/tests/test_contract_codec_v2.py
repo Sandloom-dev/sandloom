@@ -22,7 +22,7 @@ import httpx
 import msgpack
 import pytest
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from sandloom.core import contract_wire
 from sandloom.core.contract_testing import rpc_request_headers, rpc_settings
@@ -151,16 +151,18 @@ def test_local_plan_equals_v1_roundtrip(annotation: Any, value: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("annotation", "value"),
+    ("annotation", "value", "expected_error"),
     [
-        (str, 5),
-        (UUID, "not-a-uuid"),
-        (Item, {"id": "x"}),
-        (Annotated[int, Field(ge=0)], -1),
+        (str, 5, ValidationError),
+        (UUID, "not-a-uuid", ValidationError),
+        (Item, {"id": "x"}, ValidationError),
+        (Annotated[int, Field(ge=0)], -1, ValidationError),
     ],
 )
-def test_local_plan_rejects_like_v1(annotation: Any, value: Any) -> None:
-    with pytest.raises(Exception) as v1:
+def test_local_plan_rejects_like_v1(
+    annotation: Any, value: Any, expected_error: type[Exception]
+) -> None:
+    with pytest.raises(expected_error) as v1:
         contract_wire.roundtrip(value, annotation)
     with pytest.raises(type(v1.value)):
         wire_plan(annotation).local(value)

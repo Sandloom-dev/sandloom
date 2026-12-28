@@ -227,6 +227,7 @@ def _run_task_script(mode: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.mark.subprocess_probe
 def test_two_sequential_task_bodies_share_the_pool_with_run_async() -> None:
     proc = _run_task_script("run_async")
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -237,10 +238,9 @@ def test_two_sequential_task_bodies_share_the_pool_with_run_async() -> None:
     assert first == second
     assert "CLOSED" in proc.stdout
     assert "Shutdown task failed" not in proc.stderr, proc.stderr
-    assert "CLOSED" in proc.stdout
-    assert "Shutdown task failed" not in proc.stderr, proc.stderr
 
 
+@pytest.mark.subprocess_probe
 def test_asyncio_run_per_task_breaks_the_loop_bound_pool() -> None:
     """Control: the pattern ``run_async`` replaces fails on the 2nd task."""
     proc = _run_task_script("asyncio_run")
