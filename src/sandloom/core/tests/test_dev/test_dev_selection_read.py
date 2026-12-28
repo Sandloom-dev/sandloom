@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from sandloom.core.cli.dev import commands, errors, identity
+from sandloom.core.cli.dev import context as dev_context
 
 _SELECTION = 'DEFAULT_INFRA = {"cache": {"default": {"driver": "redis"}}}\n'
 
@@ -70,9 +71,9 @@ def test_a_child_that_prints_no_answer_is_refused(
     checkout: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (checkout / "shopapp" / "__init__.py").write_text(_SELECTION)
-    monkeypatch.setattr(commands, "_SELECTION_SENTINEL", "OTHER:")
+    monkeypatch.setattr(dev_context, "_SELECTION_SENTINEL", "OTHER:")
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "_READ_SELECTION",
         'print(\'{"infra": {}, "url_options": {}}\')\n',
     )
@@ -188,7 +189,7 @@ def test_dev_up_reads_the_selection_once_per_checkout(
         reads.append(at)
         return real(ctx, env_text, at)
 
-    monkeypatch.setattr(commands, "composition_selection", counting)
+    monkeypatch.setattr(dev_context, "composition_selection", counting)
     ctx = _ctx(checkout, environ)
     row = commands.CheckoutRow(
         path=str(checkout),
