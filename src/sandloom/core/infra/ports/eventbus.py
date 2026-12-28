@@ -31,6 +31,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
+import meteorjson
+
 from sandloom.core.infra.errors import AlreadyExists, InfraError, Unsupported
 from sandloom.core.infra.ports._base import CapabilitySpec, InfraProvider
 
@@ -185,6 +187,25 @@ class EventTransport(Protocol):
         """
         ...
 
+    async def publish_encoded(self, stream: str, encoded: bytes) -> str:
+        """Append pre-serialized envelope JSON ``encoded`` to ``stream``.
+
+        Optional fast path for buses that already serialized the envelope;
+        transports that do not override it decode and delegate to
+        :meth:`publish`.
+        """
+        ...
+
+    async def publish_many_encoded(
+        self, items: Sequence[tuple[str, bytes]]
+    ) -> list[str]:
+        """Append every pre-serialized ``(stream, encoded)`` IN ORDER.
+
+        Any failure raises :class:`PartialPublish`. Optional fast path
+        matching :meth:`publish_many`.
+        """
+        ...
+
     # -- consuming ----------------------------------------------------------
     async def ensure_group(
         self, stream: str, group: str, *, start_id: str = "0"
@@ -283,8 +304,14 @@ class EventTransport(Protocol):
 
     async def stream_info(self, stream: str) -> StreamInfo: ...
 
-    async def oldest_unacked_age_seconds(self, stream: str, group: str) -> float | None:
-        """Age of the oldest entry ``group`` has not acknowledged (0: none)."""
+    async def oldest_unacked_age_seconds(
+        self, stream: str, group: str, group_info: GroupInfo | None = None
+    ) -> float | None:
+        """Age of the oldest entry ``group`` has not acknowledged (0: none).
+
+        Callers that already fetched :class:`GroupInfo` for ``group`` may pass
+        it as ``group_info`` to avoid a redundant metadata round trip.
+        """
         ...
 
     # -- inventory ----------------------------------------------------------
@@ -331,6 +358,28 @@ class EventTransportProvider(InfraProvider):
         Any failure raises :class:`PartialPublish`. A result with fewer ids than
         items is refused by the bus, never read as success.
         """
+
+    async def publish_encoded(self, stream: str, encoded: bytes) -> str:
+        """Append pre-serialized envelope JSON ``encoded`` to ``stream``.
+
+        Default fallback decodes and delegates to :meth:`publish`; transports
+        that store serialized bytes override this to avoid serializing twice.
+        """
+        return await self.publish(stream, meteorjson.loads(encoded))
+
+    async def publish_many_encoded(
+        self, items: Sequence[tuple[str, bytes]]
+    ) -> list[str]:
+        """Append every pre-serialized ``(stream, encoded)`` IN ORDER.
+
+        Default fallback decodes and delegates to :meth:`publish_many`;
+        transports that store serialized bytes override this to avoid
+        serializing twice.
+        """
+        if not items:
+            return []
+        decoded = [(stream, meteorjson.loads(encoded)) for stream, encoded in items]
+        return await self.publish_many(decoded)
 
     # -- consuming (required) ----------------------------------------------
     @abstractmethod
@@ -429,7 +478,9 @@ class EventTransportProvider(InfraProvider):
     async def stream_info(self, stream: str) -> StreamInfo:
         raise Unsupported("inspection", capability="eventbus")
 
-    async def oldest_unacked_age_seconds(self, stream: str, group: str) -> float | None:
+    async def oldest_unacked_age_seconds(
+        self, stream: str, group: str, group_info: GroupInfo | None = None
+    ) -> float | None:
         raise Unsupported("inspection", capability="eventbus")
 
     # -- ``inventory`` -----------------------------------------------------

@@ -11,6 +11,8 @@ from dataclasses import replace
 from types import MappingProxyType
 from typing import ClassVar
 
+import meteorjson
+
 from sandloom.core.eventing.envelope import EventEnvelope
 from sandloom.core.eventing.transport_base import (
     _DEFAULT_MAX_DELIVERIES,
@@ -143,6 +145,17 @@ class MemoryTransport(TransportDefaults):
 
     async def publish(self, stream: str, envelope: EventEnvelope) -> str:
         return self._append(stream, envelope, target_group=None)
+
+    async def publish_encoded(self, stream: str, encoded: bytes) -> str:
+        return await self.publish(stream, meteorjson.loads(encoded))
+
+    async def publish_many_encoded(
+        self, items: Sequence[tuple[str, bytes]]
+    ) -> list[str]:
+        if not items:
+            return []
+        decoded = [(stream, meteorjson.loads(encoded)) for stream, encoded in items]
+        return await self.publish_many(decoded)
 
     def _append(
         self, stream: str, envelope: EventEnvelope, *, target_group: str | None
@@ -327,7 +340,9 @@ class MemoryTransport(TransportDefaults):
         age = max(0.0, time.time() - appended_ms / 1000) if appended_ms else None
         return StreamInfo(length=len(log), last_id=last_id, last_entry_age_seconds=age)
 
-    async def oldest_unacked_age_seconds(self, stream: str, group: str) -> float | None:
+    async def oldest_unacked_age_seconds(
+        self, stream: str, group: str, group_info: GroupInfo | None = None
+    ) -> float | None:
         key = (stream, group)
         if key not in self._cursor:
             return None

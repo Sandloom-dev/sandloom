@@ -283,3 +283,159 @@ def test_a_poison_reply_still_burns_attempts() -> None:
     assert not relay.is_broker_unavailable(mapped)
     assert not relay.is_broker_unavailable(_ClientReply("LOADING-looking reply"))
     assert not relay.is_broker_unavailable(ValueError("LOADING-looking payload"))
+
+
+# == publish_encoded / publish_many_encoded ====================================
+
+
+class _EncodedTransport:
+    """Minimal transport implementing native ``publish_encoded`` /
+    ``publish_many_encoded``."""
+
+    supported_features = frozenset({"durable"})
+    performance_hints = {"publish_many": "one_round_trip"}
+
+    def __init__(self) -> None:
+        self.single_encoded: list[tuple[str, bytes]] = []
+        self.batches_encoded: list[list[tuple[str, bytes]]] = []
+
+    async def publish(self, stream: str, envelope: EventEnvelope) -> str:
+        raise AssertionError("native encoded transport must not call publish()")
+
+    async def publish_many(self, items: list[tuple[str, EventEnvelope]]) -> list[str]:
+        raise AssertionError("native encoded transport must not call publish_many()")
+
+    async def publish_encoded(self, stream: str, encoded: bytes) -> str:
+        self.single_encoded.append((stream, encoded))
+        return f"{len(self.single_encoded)}-0"
+
+    async def publish_many_encoded(self, items: list[tuple[str, bytes]]) -> list[str]:
+        self.batches_encoded.append(list(items))
+        return [f"{i + 1}-0" for i in range(len(items))]
+
+
+@pytest.mark.asyncio
+async def test_streams_bus_serializes_payload_once_for_encoded_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import meteorjson
+
+    from sandloom.core.config.settings import settings
+    from sandloom.core.eventing import bus_base
+
+    dumps_calls = 0
+    real_dumps = meteorjson.dumps
+
+    def counting_dumps(obj: Any, *args: Any, **kwargs: Any) -> bytes:
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(bus_base.meteorjson, "dumps", counting_dumps)
+    monkeypatch.setattr(settings, "event_payload_max_bytes", 1024)
+
+    t = _EncodedTransport()
+    bus = StreamsEventBus(InMemorySchemaRegistry(), t)  # type: ignore[arg-type]
+
+    # Single publish_event with non-str key (OPT_NON_STR_KEYS) and big int fallback
+    await bus.publish_event(
+        CHANNEL,
+        {1: "one", "n": 2},
+        event_id="e1",
+        prevalidated=True,
+    )
+    assert len(t.single_encoded) == 1
+    ch, raw = t.single_encoded[0]
+    assert ch == CHANNEL
+    decoded = meteorjson.loads(raw)
+    assert decoded["id"] == "e1"
+    assert decoded["payload"] == {"1": "one", "n": 2}
+    # 1 call for payload + 1 call for envelope wrapper (Fragment, no re-encode)
+    assert dumps_calls == 2
+
+    # Big int falls back to json.dumps while Fragment still wraps cleanly
+    await bus.publish_event(
+        CHANNEL,
+        {"big": 2**80},
+        event_id="e-big",
+        prevalidated=True,
+    )
+    assert meteorjson.loads(t.single_encoded[1][1])["payload"] == {"big": 2**80}
+
+    # Batch publish uses publish_many_encoded
+    res = await bus.publish_event_batch(
+        [
+            OutboundEvent(CHANNEL, {"n": 10}, "v1", "b1"),
+            OutboundEvent(CHANNEL, {2: "two"}, "v1", "b2"),
+        ],
+        prevalidated=True,
+    )
+    assert res.complete and res.published == 2
+    assert len(t.batches_encoded) == 1
+    assert [meteorjson.loads(raw)["id"] for _c, raw in t.batches_encoded[0]] == [
+        "b1",
+        "b2",
+    ]
+    assert meteorjson.loads(t.batches_encoded[0][1][1])["payload"] == {"2": "two"}
+
+    # Oversized payload still rejected with ValueError
+    monkeypatch.setattr(settings, "event_payload_max_bytes", 8)
+    with pytest.raises(ValueError, match="Payload too large"):
+        await bus.publish_event(
+            CHANNEL,
+            {"data": "too long"},
+            event_id="too-big",
+            prevalidated=True,
+        )
+    assert len(t.single_encoded) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [None, [], ["only-one"]])
+async def test_streams_bus_refuses_publish_many_encoded_with_wrong_id_count(
+    answer: Any,
+) -> None:
+    class _LyingEncoded(_EncodedTransport):
+        async def publish_many_encoded(self, items: list[tuple[str, bytes]]) -> Any:
+            return answer
+
+    bus = StreamsEventBus(InMemorySchemaRegistry(), _LyingEncoded())  # type: ignore[arg-type]
+    res = await bus.publish_event_batch(
+        [OutboundEvent(CHANNEL, {"n": i}, "v1", str(i)) for i in range(2)],
+        prevalidated=True,
+    )
+    assert res.published == 0 and not res.complete
+    assert isinstance(res.error, PartialPublish)
+
+
+@pytest.mark.asyncio
+async def test_streams_bus_calls_plain_publish_when_subclass_overrides_only_plain() -> (
+    None
+):
+    class _OverridePlain(_EncodedTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.plain: list[str] = []
+            self.plain_batches: list[list[str]] = []
+
+        async def publish(self, stream: str, envelope: EventEnvelope) -> str:
+            self.plain.append(envelope["id"])
+            return "1-0"
+
+        async def publish_many(
+            self, items: list[tuple[str, EventEnvelope]]
+        ) -> list[str]:
+            self.plain_batches.append([e["id"] for _s, e in items])
+            return [f"{i + 1}-0" for i in range(len(items))]
+
+    t = _OverridePlain()
+    bus = StreamsEventBus(InMemorySchemaRegistry(), t)  # type: ignore[arg-type]
+    await bus.publish_event(CHANNEL, {"n": 1}, event_id="p1", prevalidated=True)
+    res = await bus.publish_event_batch(
+        [OutboundEvent(CHANNEL, {"n": 2}, "v1", "p2")], prevalidated=True
+    )
+    assert res.complete
+    assert t.plain == ["p1"]
+    assert t.plain_batches == [["p2"]]
+    assert t.single_encoded == []
+    assert t.batches_encoded == []

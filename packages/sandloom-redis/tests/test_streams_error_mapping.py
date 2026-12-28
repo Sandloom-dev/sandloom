@@ -163,7 +163,11 @@ def _transport(error: BaseException) -> RedisStreamsTransport:
 #: the client (an empty batch would return before any I/O).
 OPERATIONS: dict[str, Callable[[RedisStreamsTransport], Awaitable[Any]]] = {
     "publish": lambda t: t.publish("s", ENVELOPE),
+    "publish_encoded": lambda t: t.publish_encoded("s", b'{"id":"e1"}'),
     "publish_many": lambda t: t.publish_many([("s", ENVELOPE), ("s", ENVELOPE)]),
+    "publish_many_encoded": lambda t: t.publish_many_encoded(
+        [("s", b'{"id":"e1"}'), ("s", b'{"id":"e2"}')]
+    ),
     "list_dlq": lambda t: t.list_dlq("s"),
     "replay_dlq": lambda t: t.replay_dlq("s"),
     "consume": lambda t: t.consume("s", group="g", consumer="c"),
