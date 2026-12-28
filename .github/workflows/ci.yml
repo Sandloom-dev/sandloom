@@ -985,7 +985,7 @@ jobs:
           fi
           tail -n 5 "$RUNNER_TEMP/no-redis-collect.log"
           pending=$(.venv-kernel/bin/python -c "from tools.ci.no_redis import load_pending; print(*sorted({t.split('::', 1)[0] for t in load_pending()[1]}))")
-          .venv-kernel/bin/python -m pytest -q -n auto --dist loadfile --no-cov \
+          .venv-kernel/bin/python -m pytest -q -n auto --dist worksteal --no-cov \
             --durations=25 --sandloom-shuffle=random \
             -p tools.ci.no_batteries -p tools.ci.no_redis \
             $pending \

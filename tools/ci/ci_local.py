@@ -502,7 +502,7 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:backend-coverage": "08dd2621cb73c68b",
     "ci.yml:backend-tests-isolation": "491af5bf4c05b3e2",
     "ci.yml:kernel-without-batteries": "0f599e8016196a1f",
-    "ci.yml:kernel-without-redis": "bcec61d5c60f70fc",
+    "ci.yml:kernel-without-redis": "c64f20272a5343f6",
     "ci.yml:redis-drivers": "c206e253f392dde4",
     "ci.yml:celery-drivers": "225717c9be621271",
     "ci.yml:second-db-test-lane": "846d23b6b3f423b3",
