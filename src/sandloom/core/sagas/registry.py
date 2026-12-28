@@ -112,6 +112,10 @@ class SagaRegistry:
     def get(self, saga_type: str, version: int) -> RegisteredSaga | None:
         return self._by_key.get((saga_type, int(version)))
 
+    def versions_of(self, saga_type: str) -> list[RegisteredSaga]:
+        """All versions of ``saga_type`` registered in this process."""
+        return [r for r in self._by_key.values() if r.saga_type == saga_type]
+
     def of(self, definition: Saga[Any]) -> RegisteredSaga:
         found = self.get(definition.saga_type, definition.version)
         if found is None or found.definition is not definition:

@@ -836,3 +836,30 @@ async def test_rpc_transport_setting_selects_the_shared_client(
     monkeypatch.setattr(settings, "rpc_transport", "httpx")
     assert isinstance(rpc_client._rpc_client(), httpx.AsyncClient)
     await rpc.close_rpc_client()
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_read_treats_zero_limit_as_unlimited() -> None:
+    from sandloom.core.rpc_transport import AiohttpRpcClient
+
+    class _Content:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    class _Resp:
+        def __init__(self, content_length: int | None, body: bytes) -> None:
+            self.content_length = content_length
+            self._body = body
+            self.content = _Content([body])
+
+        async def read(self) -> bytes:
+            return self._body
+
+    client = object.__new__(AiohttpRpcClient)
+    client._max_response_bytes = 0
+
+    assert await client._read(_Resp(5, b"hello")) == b"hello"
+    assert await client._read(_Resp(None, b"world")) == b"world"

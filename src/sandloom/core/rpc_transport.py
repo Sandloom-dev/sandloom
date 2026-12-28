@@ -609,7 +609,7 @@ class AiohttpRpcClient:
         limit = self._max_response_bytes
         length = resp.content_length
         if length is not None:
-            if length > limit:
+            if limit > 0 and length > limit:
                 raise RpcResponseTooLarge(
                     f"response of {length} bytes exceeds RPC_MAX_RESPONSE_BYTES={limit}"
                 )
@@ -622,7 +622,7 @@ class AiohttpRpcClient:
             if not chunk:
                 return b"".join(chunks)
             size += len(chunk)
-            if size > limit:
+            if limit > 0 and size > limit:
                 raise RpcResponseTooLarge(
                     f"response exceeds RPC_MAX_RESPONSE_BYTES={limit}"
                 )

@@ -280,6 +280,41 @@ async def test_list_and_show(saga_harness) -> None:
     }
 
 
+async def test_resolve_preserves_existing_step_history(saga_harness) -> None:
+    _ledger(saga_harness)
+    saga_harness.fail_step("notify", error="refused")
+    run = await saga_harness.run(ENROLL, input=enroll_input())
+    assert run.park_reason == "retriable_refused"
+
+    _row_before, steps_before = await ops.show_instance(
+        saga_harness.runtime, ENROLL.saga_type, run.saga_id, operator="alice"
+    )
+    notify_before = next(
+        s for s in steps_before if s["step"] == "notify" and s["direction"] == "do"
+    )
+    assert notify_before["attempts"] >= 1
+    assert notify_before["operation_key"] is not None
+    assert notify_before["last_error"] is not None
+
+    resolved = await ops.resolve(
+        saga_harness.runtime, ENROLL.saga_type, run.saga_id, "notify", "applied", APPLY
+    )
+    assert resolved.after == "completed"
+
+    _row_after, steps_after = await ops.show_instance(
+        saga_harness.runtime, ENROLL.saga_type, run.saga_id, operator="alice"
+    )
+    notify_after = next(
+        s for s in steps_after if s["step"] == "notify" and s["direction"] == "do"
+    )
+    assert notify_after["status"] == "resolved_applied"
+    assert notify_after["attempts"] == notify_before["attempts"]
+    assert notify_after["operation_key"] == notify_before["operation_key"]
+    assert notify_after["last_error"] == notify_before["last_error"]
+    assert notify_after["outcome"] == notify_before["outcome"]
+    assert notify_after["first_attempt_at"] == notify_before["first_attempt_at"]
+
+
 # --------------------------------------------------------------------------- #
 # the timer sweep
 # --------------------------------------------------------------------------- #

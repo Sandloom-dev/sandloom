@@ -202,22 +202,38 @@ async def _record_resolution(
     resolved = data.get("resolved")
     if resolved is None:
         return
+    step_name = data["step"]
+    direction = data["direction"]
+    existing = next(
+        (
+            s
+            for s in await _store.steps_of(session, row.id)
+            if s["step"] == step_name and s["direction"] == direction
+        ),
+        None,
+    )
     await _store.upsert_step(
         session,
         {
             "instance_id": row.id,
-            "step": data["step"],
-            "direction": data["direction"],
+            "step": step_name,
+            "direction": direction,
             "saga_type": row.saga_type,
             "tenant_id": row.tenant_id,
             "status": f"resolved_{resolved}",
-            "outcome": None,
-            "attempts": 0,
-            "operation_key": None,
-            "first_attempt_at": None,
+            "outcome": existing["outcome"] if existing is not None else None,
+            "attempts": existing["attempts"] if existing is not None else 0,
+            "operation_key": (
+                existing["operation_key"] if existing is not None else None
+            ),
+            "first_attempt_at": (
+                existing["first_attempt_at"] if existing is not None else None
+            ),
             "last_attempt_at": row.updated_at,
-            "last_duration_ms": None,
-            "last_error": None,
+            "last_duration_ms": (
+                existing["last_duration_ms"] if existing is not None else None
+            ),
+            "last_error": existing["last_error"] if existing is not None else None,
         },
     )
 
