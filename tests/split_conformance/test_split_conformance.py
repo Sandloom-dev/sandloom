@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import socket
@@ -267,21 +268,26 @@ def _migrate_template(base: dict[str, str], url: str) -> None:
 
 async def _seed_template(url: str) -> None:
     """One subscription plan (price id 1) in every billing database."""
-    await _sql(
+    await _sql_many(
         url,
-        "INSERT INTO billing_products (id, name, type, is_active) "
-        "VALUES (1, 'Pro', 'subscription', true)",
-    )
-    await _sql(
-        url,
-        "INSERT INTO billing_prices (id, product_id, amount, currency, "
-        "recurring_interval, stripe_price_id) "
-        "VALUES (1, 1, 1000, 'usd', 'month', 'price_conf_pro')",
-    )
-    await _sql(
-        url,
-        "INSERT INTO billing_reconciler_runs (name, finished_at, runs) "
-        "VALUES ('reconcile_operation_intents', clock_timestamp(), 1)",
+        [
+            (
+                "INSERT INTO billing_products (id, name, type, is_active) "
+                "VALUES (1, 'Pro', 'subscription', true)",
+                {},
+            ),
+            (
+                "INSERT INTO billing_prices (id, product_id, amount, currency, "
+                "recurring_interval, stripe_price_id) "
+                "VALUES (1, 1, 1000, 'usd', 'month', 'price_conf_pro')",
+                {},
+            ),
+            (
+                "INSERT INTO billing_reconciler_runs (name, finished_at, runs) "
+                "VALUES ('reconcile_operation_intents', clock_timestamp(), 1)",
+                {},
+            ),
+        ],
     )
 
 
@@ -322,16 +328,21 @@ async def _drop_databases(base_url: str, names: list[str]) -> None:
         await admin.dispose()
 
 
-async def _sql(url: str, statement: str, **params: Any) -> None:
+async def _sql_many(url: str, statements: list[tuple[str, dict[str, Any]]]) -> None:
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
 
     engine = create_async_engine(url)
     try:
         async with engine.begin() as conn:
-            await conn.execute(text(statement), params)
+            for statement, params in statements:
+                await conn.execute(text(statement), params)
     finally:
         await engine.dispose()
+
+
+async def _sql(url: str, statement: str, **params: Any) -> None:
+    await _sql_many(url, [(statement, params)])
 
 
 def _cleanup_streams(cache_url: str, prefix: str) -> None:
@@ -596,6 +607,26 @@ def _proc_env(
     return env
 
 
+def _stop_procs(procs: list[Proc]) -> None:
+    """Send SIGTERM to all live processes first so uvicorn lifespans shut down
+    concurrently, then wait and close their reserved ports."""
+    alive = [p for p in procs if p.served is not None and p.served.proc.poll() is None]
+    for proc in alive:
+        assert proc.served is not None
+        proc.served.proc.terminate()
+    deadline = time.monotonic() + 10.0
+    for proc in alive:
+        assert proc.served is not None
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            proc.served.proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:  # pragma: no cover
+            proc.served.proc.kill()
+            proc.served.proc.wait(timeout=5)
+    for proc in procs:
+        proc.listener.close()
+
+
 def _wait_ready(procs: list[Proc]) -> None:
     deadline = time.monotonic() + STARTUP_TIMEOUT
     pending = list(procs)
@@ -610,7 +641,7 @@ def _wait_ready(procs: list[Proc]) -> None:
                 raise AssertionError(f"{exc}\n{proc.logs()}") from None
             if ready:
                 pending.remove(proc)
-        time.sleep(0.2)
+        time.sleep(0.05)
     if pending:
         names = ", ".join(f"{p.deployment}/{p.label}" for p in pending)
         raise AssertionError(f"did not start: {names}\n{pending[0].logs()}")
@@ -1275,12 +1306,17 @@ async def _send(
 async def _action(step: Step, state: RunState, base_db_url: str) -> None:
     dep = state.deployment
     if step.action == "tick":
-        await asyncio.sleep(1.05)
+        if dep.host(I) is not None:
+            now = time.time()
+            # Revocation marks use whole-second ``iat < mark``: sleep only
+            # past the next second boundary rather than a full 1.05s every time.
+            await asyncio.sleep(max(0.0, math.floor(now) + 1.05 - now))
     elif step.action == "past-skew":
-        # A revocation mark is ``now + AUTH_REVOCATION_CLOCK_SKEW_SECONDS``
-        # (2 s): a token minted blind (no issuance check, whole-second iat —
-        # "issued elsewhere") must wait for the mark's second to pass.
-        await asyncio.sleep(3.2)
+        if dep.host(T) is not None:
+            # A revocation mark is ``now + AUTH_REVOCATION_CLOCK_SKEW_SECONDS``
+            # (2 s): a token minted blind (no issuance check, whole-second iat —
+            # "issued elsewhere") must wait for the mark's second to pass.
+            await asyncio.sleep(3.2)
     elif step.action == "verify":
         proc = dep.host(I)
         if proc is not None:
@@ -1305,31 +1341,32 @@ async def _action(step: Step, state: RunState, base_db_url: str) -> None:
             return
         url = _db_url(base_db_url, proc.db_name)
         org = state.ident("org")
-        await _sql(
+        await _sql_many(
             url,
-            "INSERT INTO billing_customers (id, organization_id) "
-            "VALUES (CAST(:cid AS uuid), CAST(:org AS uuid)) "
-            "ON CONFLICT (organization_id) DO NOTHING",
-            cid=str(uuid.uuid4()),
-            org=org,
-        )
-        await _sql(
-            url,
-            # origin 'intent': an AUTHORIZED subscription (a row without an
-            # origin is intent-less and grants nothing - ADR-0003 item 9).
-            "INSERT INTO billing_subscriptions (customer_id, price_id, status, "
-            "current_period_end, cancel_at_period_end, origin) "
-            "SELECT id, 1, 'active', now() + interval '30 days', false, 'intent' "
-            "FROM billing_customers WHERE organization_id = CAST(:org AS uuid)",
-            org=org,
-        )
-        await _sql(
-            url,
-            "INSERT INTO billing_credit_balances (customer_id, amount) "
-            "SELECT id, 100 FROM billing_customers "
-            "WHERE organization_id = CAST(:org AS uuid) "
-            "ON CONFLICT (customer_id) DO UPDATE SET amount = 100",
-            org=org,
+            [
+                (
+                    "INSERT INTO billing_customers (id, organization_id) "
+                    "VALUES (CAST(:cid AS uuid), CAST(:org AS uuid)) "
+                    "ON CONFLICT (organization_id) DO NOTHING",
+                    {"cid": str(uuid.uuid4()), "org": org},
+                ),
+                (
+                    # origin 'intent': an AUTHORIZED subscription (a row without an
+                    # origin is intent-less and grants nothing - ADR-0003 item 9).
+                    "INSERT INTO billing_subscriptions (customer_id, price_id, status, "
+                    "current_period_end, cancel_at_period_end, origin) "
+                    "SELECT id, 1, 'active', now() + interval '30 days', false, 'intent' "
+                    "FROM billing_customers WHERE organization_id = CAST(:org AS uuid)",
+                    {"org": org},
+                ),
+                (
+                    "INSERT INTO billing_credit_balances (customer_id, amount) "
+                    "SELECT id, 100 FROM billing_customers "
+                    "WHERE organization_id = CAST(:org AS uuid) "
+                    "ON CONFLICT (customer_id) DO UPDATE SET amount = 100",
+                    {"org": org},
+                ),
+            ],
         )
 
 
@@ -1448,37 +1485,57 @@ def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Matrix]:
                 for proc in dep.procs:
                     proc.start(_proc_env(base, dep, proc, db_url), log_dir)
             _wait_ready(wave_procs)
-            for proc in wave_procs:
-                key = f"{proc.deployment}/{proc.label}"
-                response = httpx.get(
-                    f"{proc.url}/ready",
-                    headers={"X-Internal-Token": INTERNAL_TOKEN},
-                    timeout=10,
-                )
-                ready[key] = response.status_code
-                ready_checks[key] = response.json()
 
-            async def _run_wave(wave: list[str] = wave) -> dict[str, RunState]:
+            async def _run_wave(
+                wave: list[str] = wave, wave_procs: list[Proc] = wave_procs
+            ) -> tuple[dict[str, tuple[int, Any]], dict[str, RunState]]:
+                async with httpx.AsyncClient(timeout=10) as client:
+
+                    async def _fetch_ready(target: Proc) -> tuple[str, int, Any]:
+                        response = await client.get(
+                            f"{target.url}/ready",
+                            headers={"X-Internal-Token": INTERNAL_TOKEN},
+                        )
+                        return (
+                            f"{target.deployment}/{target.label}",
+                            response.status_code,
+                            response.json(),
+                        )
+
+                    ready_rows = await asyncio.gather(
+                        *(_fetch_ready(p) for p in wave_procs)
+                    )
+                ready_map = {k: (status, body) for k, status, body in ready_rows}
+                # Only deployments without identity call _mint_like (which needs
+                # monolith's RunState). When every non-fault deployment in this
+                # wave hosts identity, run monolith concurrently with them.
+                targets = [n for n in wave if n != FAULT_DEPLOYMENT]
+                if "monolith" in wave and all(
+                    deployments[n].host(I) is not None for n in targets
+                ):
+                    states = await asyncio.gather(
+                        *(run_script(deployments[n], db_url, None) for n in targets)
+                    )
+                    return ready_map, {s.deployment.name: s for s in states}
                 out: dict[str, RunState] = {}
                 if "monolith" in wave:
                     out["monolith"] = await run_script(
                         deployments["monolith"], db_url, None
                     )
                 mono = out.get("monolith") or runs["monolith"]
-                others = [
-                    deployments[n]
-                    for n in wave
-                    if n not in ("monolith", FAULT_DEPLOYMENT)
-                ]
+                others = [deployments[n] for n in targets if n != "monolith"]
                 states = await asyncio.gather(
                     *(run_script(d, db_url, mono) for d in others)
                 )
-                return {**out, **{s.deployment.name: s for s in states}}
+                return ready_map, {**out, **{s.deployment.name: s for s in states}}
 
-            runs.update(asyncio.run(_run_wave()))
+            wave_ready, wave_runs = asyncio.run(_run_wave())
+            for key, (status, body) in wave_ready.items():
+                ready[key] = status
+                ready_checks[key] = body
+            runs.update(wave_runs)
             if i < len(waves) - 1:  # the last wave stays up for live tests
-                for proc in wave_procs:
-                    proc.stop()
+                _stop_procs(wave_procs)
         dump = os.environ.get("SANDLOOM_CONFORMANCE_DUMP")
         if dump:  # debugging aid: every deployment's normalised responses
             Path(dump).write_text(
@@ -1495,8 +1552,7 @@ def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Matrix]:
             )
         yield Matrix(deployments, runs, ready, ready_checks)
     finally:
-        for proc in all_procs:
-            proc.stop()
+        _stop_procs(all_procs)
         _cleanup_streams(cache_url, f"conf-{RUN}-")
         asyncio.run(_drop_databases(db_url, [*db_names, template]))
 

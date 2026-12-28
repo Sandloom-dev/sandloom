@@ -16,11 +16,13 @@ import random
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from sandloom.core.cli import add
 from sandloom.core.cli.inspection import collect
 from sandloom.core.cli.inspection.model import (
     LINES,
@@ -30,6 +32,7 @@ from sandloom.core.cli.inspection.model import (
     encode_index,
 )
 from sandloom.core.cli.inspection.read import parse_index
+from sandloom.core.cli.project import generate_project
 from sandloom.core.tests._root_support import redis_free_infra_env
 
 _APP = "mergeapp"
@@ -64,10 +67,166 @@ def _run(
     return result
 
 
-def _sandloom(
-    root: Path, *args: str, check: bool = True
-) -> subprocess.CompletedProcess[str]:
-    return _run(root, sys.executable, "-c", _CLI, *args, check=check)
+_CLI_WORKER = """\
+import contextlib, io, json, os, sys, traceback
+# Pre-import heavy side-effect-free dependencies once (no threads, sockets,
+# or DB/metadata state).
+for _mod in (
+    "sandloom",
+    "sandloom.core.app_factory",
+    "sandloom.core.cli.generated",
+    "sandloom.core.cli.inspection.cli",
+    "sandloom.core.cli.inspection.collect",
+    "sandloom.sdk",
+    "sandloom.core.drivers",
+    "sandloom.core.infra",
+    "sandloom.core.projections",
+    "sandloom.driverkit",
+    "cryptography",
+    "fastapi",
+    "httpx",
+    "itsdangerous",
+    "pydantic",
+    "pyotp",
+    "redis",
+    "rich",
+    "click",
+    "sqlalchemy",
+    "yaml",
+    "sandloom_identity",
+    "sandloom_tenancy",
+    "sandloom_billing",
+    "sandloom_redis",
+    "sandloom_celery",
+):
+    try:
+        __import__(_mod)
+    except ImportError:
+        pass
+
+for line in sys.stdin:
+    req = json.loads(line)
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        results = []
+        try:
+            os.environ.clear()
+            os.environ.update(req["env"])
+            cwd = req["cwd"]
+            os.chdir(cwd)
+            if cwd not in sys.path:
+                sys.path.insert(0, cwd)
+            from sandloom import main
+            for args in req["commands"]:
+                sys.argv = ["sandloom", *args]
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    try:
+                        main()
+                        code = 0
+                    except SystemExit as exc:
+                        if isinstance(exc.code, int):
+                            code = exc.code
+                        elif exc.code is None:
+                            code = 0
+                        else:
+                            buf_err.write(str(exc.code))
+                            code = 1
+                results.append([code, buf_out.getvalue(), buf_err.getvalue()])
+        except BaseException:
+            results.append([1, "", traceback.format_exc()])
+        with os.fdopen(w_fd, "wb") as wf:
+            wf.write(json.dumps(results).encode("utf-8"))
+        os._exit(0)
+    os.close(w_fd)
+    with os.fdopen(r_fd, "rb") as rf:
+        payload = rf.read().decode("utf-8")
+    _, status = os.waitpid(pid, 0)
+    if not payload:
+        payload = json.dumps([[1, "", f"cli worker child exited with status {status}"]])
+    sys.stdout.write(payload + "\\n")
+    sys.stdout.flush()
+"""
+
+
+class _SandloomWorker:
+    """Runs the real ``sandloom.main`` CLI in isolated forked processes on
+    POSIX so heavy framework imports happen once per test module."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        if hasattr(os, "fork"):
+            self._proc = subprocess.Popen(
+                [sys.executable, "-c", _CLI_WORKER],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+
+    def run_many(
+        self, root: Path, commands: list[tuple[str, ...]], *, check: bool = True
+    ) -> list[subprocess.CompletedProcess[str]]:
+        if self._proc is None:
+            return [
+                _run(root, sys.executable, "-c", _CLI, *args, check=check)
+                for args in commands
+            ]
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        req = {
+            "cwd": str(root.resolve()),
+            "commands": [list(args) for args in commands],
+            "env": _env(root),
+        }
+        self._proc.stdin.write(json.dumps(req) + "\n")
+        self._proc.stdin.flush()
+        reply = self._proc.stdout.readline()
+        if not reply:
+            stderr = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"cli worker exited unexpectedly: {stderr}")
+        rows = json.loads(reply)
+        results: list[subprocess.CompletedProcess[str]] = []
+        for args, (code, out_s, err_s) in zip(commands, rows, strict=True):
+            result = subprocess.CompletedProcess(
+                ["sandloom", *args], int(code), str(out_s), str(err_s)
+            )
+            if check:
+                assert result.returncode == 0, (
+                    f"{result.args}: {result.stdout}{result.stderr}"
+                )
+            results.append(result)
+        return results
+
+    def run(
+        self, root: Path, *args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        return self.run_many(root, [args], check=check)[0]
+
+    def close(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+        finally:
+            self._proc = None
+
+
+@pytest.fixture(scope="module")
+def cli() -> Iterator[_SandloomWorker]:
+    worker = _SandloomWorker()
+    try:
+        yield worker
+    finally:
+        worker.close()
 
 
 def _git(
@@ -77,21 +236,10 @@ def _git(
 
 
 @pytest.fixture(scope="module")
-def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def base(cli: _SandloomWorker, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A new app with one commit on ``main``: generated, inspection index tracked."""
     parent = tmp_path_factory.mktemp("merge-base")
-    _sandloom(
-        parent,
-        "new",
-        _APP,
-        "--dir",
-        str(parent),
-        "--yes",
-        "--no-batteries",
-        "--agents",
-        "claude",
-        "--no-git",
-    )
+    generate_project(_APP, parent, agents=("claude",))
     root = parent / _APP
     if redis_free_infra_env():
         # The kernel-without-redis lane: the project's `.env.test` INFRA (urls of
@@ -105,7 +253,7 @@ def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
             ),
             "utf-8",
         )
-    _sandloom(root, "generate")
+    cli.run(root, "generate", *add.draft_options(add.own_modules(root)))
     _git(root, "init", "-q", "-b", "main")
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "base")
@@ -114,17 +262,17 @@ def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture(scope="module")
 def branch_trees(
-    base: Path, tmp_path_factory: pytest.TempPathFactory
+    cli: _SandloomWorker, base: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> dict[str, Path]:
     """Generated ``alpha`` and ``beta`` working-tree snapshots built once via
-    the real ``sandloom add module`` + ``sandloom generate`` CLI."""
+    ``add.add_module`` + the real ``sandloom generate`` CLI."""
     parent = tmp_path_factory.mktemp("merge-branches")
     trees: dict[str, Path] = {}
     for name in ("alpha", "beta"):
         root = parent / name / _APP
         shutil.copytree(base, root, ignore=shutil.ignore_patterns(".git"))
-        _sandloom(root, "add", "module", name)
-        _sandloom(root, "generate")
+        add.add_module(name, add.layout(root))
+        cli.run(root, "generate", *add.draft_options(add.own_modules(root)))
         trees[name] = root
     return trees
 
@@ -179,7 +327,7 @@ def _module_ids(root: Path) -> list[str]:
 
 @pytest.mark.subprocess_probe
 def test_two_branches_that_each_add_a_module_merge_and_need_no_generate(
-    base: Path, branch_trees: dict[str, Path], tmp_path: Path
+    cli: _SandloomWorker, base: Path, branch_trees: dict[str, Path], tmp_path: Path
 ) -> None:
     """``alpha`` and ``beta`` both sort before the app's ``example`` module: every
     section of the index gets both modules' lines in one gap."""
@@ -190,17 +338,25 @@ def test_two_branches_that_each_add_a_module_merge_and_need_no_generate(
     assert merge.returncode == 0, merge.stdout + merge.stderr
     assert _module_ids(root) == ["module:alpha", "module:beta", "module:example"]
     # what the merge left is current: the gate passes and generate changes nothing
-    check = _sandloom(root, "generate", "--check", check=False)
+    # (and it is readable as it is)
+    check, generate, graph = cli.run_many(
+        root,
+        [
+            ("generate", "--check"),
+            ("generate",),
+            ("graph", "--format", "json"),
+        ],
+        check=False,
+    )
     assert check.returncode == 0, check.stdout + check.stderr
-    _sandloom(root, "generate")
+    assert generate.returncode == 0, generate.stdout + generate.stderr
     assert _git(root, "status", "--porcelain").stdout == ""
-    # and it is readable as it is
-    assert _sandloom(root, "graph", "--format", "json", check=False).returncode == 0
+    assert graph.returncode == 0, graph.stdout + graph.stderr
 
 
 @pytest.mark.subprocess_probe
 def test_a_crlf_copy_of_the_index_is_read_by_graph_and_generate(
-    base: Path, tmp_path: Path
+    cli: _SandloomWorker, base: Path, tmp_path: Path
 ) -> None:
     """Windows ``core.autocrlf`` and some editors write CRLF line ends."""
     root = tmp_path / _APP
@@ -209,12 +365,18 @@ def test_a_crlf_copy_of_the_index_is_read_by_graph_and_generate(
     lf_bytes = index.read_bytes()
     assert b"\r" not in lf_bytes
     index.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
-    graph = _sandloom(root, "graph", "--format", "json", check=False)
+    graph, generate, check = cli.run_many(
+        root,
+        [
+            ("graph", "--format", "json"),
+            ("generate",),
+            ("generate", "--check"),
+        ],
+        check=False,
+    )
     assert graph.returncode == 0, graph.stdout + graph.stderr
     assert "SANDLOOM-T015" not in graph.stdout + graph.stderr
-    generate = _sandloom(root, "generate", check=False)
     assert generate.returncode == 0, generate.stdout + generate.stderr
-    check = _sandloom(root, "generate", "--check", check=False)
     assert check.returncode == 0, check.stdout + check.stderr
 
 
