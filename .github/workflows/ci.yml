@@ -357,8 +357,8 @@ jobs:
       # Importing the package instantiates Settings at module load, and xdist
       # workers read SANDLOOM_TEST_DATABASE_URL ahead of .env.test (so no
       # PostgreSQL service is contacted).
-      DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/arch-static/sandloom_test.db
-      SANDLOOM_TEST_DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/arch-static/sandloom_test.db
+      DATABASE_URL: sqlite+aiosqlite:////tmp/arch-static/sandloom_test.db
+      SANDLOOM_TEST_DATABASE_URL: sqlite+aiosqlite:////tmp/arch-static/sandloom_test.db
       JWT_SECRET: ci-architecture-tests-not-a-real-secret
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1151,8 +1151,8 @@ jobs:
       run:
         working-directory: .
     env:
-      DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/celery-drivers/sandloom_test.db
-      SANDLOOM_TEST_DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/celery-drivers/sandloom_test.db
+      DATABASE_URL: sqlite+aiosqlite:////tmp/celery-drivers/sandloom_test.db
+      SANDLOOM_TEST_DATABASE_URL: sqlite+aiosqlite:////tmp/celery-drivers/sandloom_test.db
       JWT_SECRET: ci-celery-drivers-not-a-real-secret
       SANDLOOM_TEST_OWNER: ci-celery-drivers
       SANDLOOM_CELERY_REQUIRED: "1"

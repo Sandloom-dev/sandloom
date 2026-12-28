@@ -496,7 +496,7 @@ CHECKED_WORKFLOWS = ("ci.yml", "docs.yml", "architecture-check.yml")
 FINGERPRINTS: dict[str, str] = {
     "ci.yml:workflow-policy": "bd6288e4afd2fbf4",
     "ci.yml:changes": "1777994394060a98",
-    "ci.yml:backend-static": "82708460fd31e8f8",
+    "ci.yml:backend-static": "c5c625899543a92a",
     "ci.yml:supply-chain": "f97313a67b7eacd0",
     "ci.yml:backend-tests": "0b1f62016f4dd9d8",
     "ci.yml:backend-coverage": "08dd2621cb73c68b",
@@ -504,7 +504,7 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:kernel-without-batteries": "0f599e8016196a1f",
     "ci.yml:kernel-without-redis": "c64f20272a5343f6",
     "ci.yml:redis-drivers": "c206e253f392dde4",
-    "ci.yml:celery-drivers": "225717c9be621271",
+    "ci.yml:celery-drivers": "c3a8cd09596c7cca",
     "ci.yml:second-db-test-lane": "846d23b6b3f423b3",
     "ci.yml:skip-ledger": "26c3a5f95f413506",
     "ci.yml:benchmarks-security": "27f1de980280a470",

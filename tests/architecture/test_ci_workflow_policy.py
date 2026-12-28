@@ -908,10 +908,26 @@ def test_architecture_tests_of_backend_static_run_on_four_workers_with_a_server(
     step = next(s for s in job["steps"] if "tests/architecture" in s.get("run", ""))
     assert "-n 4 --dist worksteal " in step["run"]
     assert "postgres" not in job.get("services", {})
-    expected_url = "sqlite+aiosqlite:///${{ runner.temp }}/arch-static/sandloom_test.db"
+    expected_url = "sqlite+aiosqlite:////tmp/arch-static/sandloom_test.db"
     assert job["env"]["DATABASE_URL"] == expected_url
     assert job["env"]["SANDLOOM_TEST_DATABASE_URL"] == expected_url
     assert "DATABASE_URL" not in step.get("env", {})
+
+
+def test_workflow_job_env_uses_no_step_only_contexts():
+    """GitHub Actions rejects ``runner.*``, ``steps.*``, ``job.*`` and ``env.*``
+    inside job-level ``env:`` at workflow parse time (zero jobs start)."""
+    forbidden = ("runner.", "steps.", "job.", "env.")
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job_name, job in (workflow(path.name).get("jobs") or {}).items():
+            for key, value in (job.get("env") or {}).items():
+                text = str(value)
+                for expr in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.S):
+                    for bad in forbidden:
+                        assert bad not in expr, (
+                            f"{path.name}: jobs.{job_name}.env.{key} references "
+                            f"{bad!r} which is unavailable in job-level env"
+                        )
 
 
 def test_packages_workflow_keeps_only_the_wheel_matrix_of_module_subsets():
