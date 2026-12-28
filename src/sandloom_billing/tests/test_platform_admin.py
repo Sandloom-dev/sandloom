@@ -32,6 +32,7 @@ def operator():
         "webhooks",
         "intents",
         "payment-states",
+        "attention-summary",
         "provider",
     ],
 )
@@ -46,6 +47,72 @@ async def test_all_operator_reads_deny_tenant_accounts(async_client, user_a, pat
     ).status_code == 403
     response = await async_client.get(f"{PREFIX}/{path}", headers=operator()[1])
     assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_attention_summary_counts_and_caps(async_client, test_db):
+    from datetime import UTC, datetime
+
+    from sandloom_billing.models.stripe_event import StripeEvent
+    from sandloom_billing.services.platform_service import PlatformBillingService
+
+    headers = operator()[1]
+    empty = await async_client.get(f"{PREFIX}/attention-summary", headers=headers)
+    assert empty.status_code == 200, empty.text
+    assert empty.json() == {
+        "failed_webhooks": 0,
+        "failed_webhooks_has_more": False,
+        "followup_intents": 0,
+        "followup_intents_has_more": False,
+    }
+
+    user_id = uuid.uuid4()
+    customer = BillingCustomer(user_id=user_id)
+    test_db.add(customer)
+    await test_db.flush()
+
+    for i in range(PlatformBillingService.ATTENTION_COUNT_CAP + 2):
+        test_db.add(StripeEvent(event_id=f"evt_fail_{i}", status="failed"))
+    test_db.add(StripeEvent(event_id="evt_ok", status="processed"))
+    test_db.add(StripeEvent(event_id="evt_proc", status="processing"))
+
+    for i in range(2):
+        test_db.add(
+            OperationIntent(
+                customer_id=customer.id,
+                tenant_type="user",
+                tenant_id=user_id,
+                actor_id=user_id,
+                operation="checkout",
+                status="revoked",
+                params_digest=f"digest-followup-{i}",
+                psp_idempotency_key=f"psp-followup-{i}",
+                followup_at=datetime.now(UTC),
+            )
+        )
+    test_db.add(
+        OperationIntent(
+            customer_id=customer.id,
+            tenant_type="user",
+            tenant_id=user_id,
+            actor_id=user_id,
+            operation="checkout",
+            status="pending",
+            params_digest="digest-nofollow",
+            psp_idempotency_key="psp-nofollow",
+            followup_at=None,
+        )
+    )
+    await test_db.flush()
+
+    summary = await async_client.get(f"{PREFIX}/attention-summary", headers=headers)
+    assert summary.status_code == 200, summary.text
+    assert summary.json() == {
+        "failed_webhooks": PlatformBillingService.ATTENTION_COUNT_CAP,
+        "failed_webhooks_has_more": True,
+        "followup_intents": 2,
+        "followup_intents_has_more": False,
+    }
 
 
 @pytest.mark.asyncio

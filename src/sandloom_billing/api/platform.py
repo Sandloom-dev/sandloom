@@ -14,6 +14,7 @@ from sandloom_billing.config import billing_settings
 from sandloom_billing.schemas.platform import (
     CreditAdjustment,
     CreditAdjustmentResult,
+    PlatformAttentionSummary,
     PlatformBalance,
     PlatformCustomer,
     PlatformGrant,
@@ -315,6 +316,15 @@ async def payment_states(
         )
         for row in rows
     ]
+
+
+@platform_billing_router.get(
+    "/attention-summary",
+    response_model=PlatformAttentionSummary,
+)
+async def attention_summary(db: DbSession) -> PlatformAttentionSummary:
+    """Bounded counts of failed webhooks and operation intents awaiting follow-up."""
+    return await PlatformBillingService.attention_summary(db)
 
 
 @platform_billing_router.get(

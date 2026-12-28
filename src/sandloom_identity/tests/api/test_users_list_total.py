@@ -97,3 +97,133 @@ async def test_search_filters_by_substring(
     assert resp.headers["X-Total-Count"] == "1"
     resp = await async_client.get("/api/v1/users?q=", headers=admin_headers)
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_batch_ids_returns_requested_users_without_count(
+    async_client: AsyncClient,
+    test_db: AsyncSession,
+    admin_headers: dict[str, str],
+    statements: list[str],
+) -> None:
+    from uuid import uuid4
+
+    from sandloom_identity.services.user_service import UserService
+
+    inactive = User(
+        email="inactive@example.com",
+        full_name="Inactive User",
+        hashed_password="dummy_hash",
+        is_verified=True,
+        is_active=False,
+    )
+    active = User(
+        email="active@example.com",
+        full_name="Active User",
+        hashed_password="dummy_hash",
+        is_verified=True,
+        is_active=True,
+    )
+    other = User(
+        email="other@example.com",
+        full_name="Other User",
+        hashed_password="dummy_hash",
+        is_verified=True,
+    )
+    test_db.add_all([inactive, active, other])
+    await test_db.commit()
+    missing = uuid4()
+
+    statements.clear()
+    resp = await async_client.get(
+        "/api/v1/users",
+        params=[
+            ("ids", str(active.id)),
+            ("ids", str(missing)),
+            ("ids", str(inactive.id)),
+            ("ids", str(active.id)),
+        ],
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200
+    assert [u["id"] for u in resp.json()] == [str(active.id), str(inactive.id)]
+    assert resp.headers["X-Total-Count"] == "2"
+    assert _counts(statements) == 0
+
+    no_total = await async_client.get(
+        "/api/v1/users",
+        params=[("ids", str(active.id)), ("include_total", "false")],
+        headers=admin_headers,
+    )
+    assert no_total.status_code == 200
+    assert "X-Total-Count" not in no_total.headers
+
+    # Hard cap: 100 IDs allowed, 101 rejected (even when duplicated).
+    at_cap = await async_client.get(
+        "/api/v1/users",
+        params=[("ids", str(uuid4())) for _ in range(UserService.MAX_BATCH_IDS)],
+        headers=admin_headers,
+    )
+    assert at_cap.status_code == 200
+    assert at_cap.json() == []
+
+    over_cap = await async_client.get(
+        "/api/v1/users",
+        params=[("ids", str(uuid4())) for _ in range(UserService.MAX_BATCH_IDS + 1)],
+        headers=admin_headers,
+    )
+    assert over_cap.status_code == 422
+
+    # Invalid UUID rejected.
+    bad_uuid = await async_client.get(
+        "/api/v1/users",
+        params=[("ids", "not-a-uuid")],
+        headers=admin_headers,
+    )
+    assert bad_uuid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_batch_ids_enforces_strict_authz(
+    async_client: AsyncClient,
+    test_user: User,
+    authenticated_headers: dict[str, str],
+) -> None:
+    from uuid import uuid4
+
+    # Unauthenticated -> 401.
+    unauth = await async_client.get(
+        "/api/v1/users", params=[("ids", str(test_user.id))]
+    )
+    assert unauth.status_code == 401
+
+    # Regular user requesting another user or self -> 403 (admin-only route).
+    other = await async_client.get(
+        "/api/v1/users",
+        params=[("ids", str(uuid4()))],
+        headers=authenticated_headers,
+    )
+    assert other.status_code == 403
+
+    own = await async_client.get(
+        "/api/v1/users",
+        params=[("ids", str(test_user.id))],
+        headers=authenticated_headers,
+    )
+    assert own.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_user_service_get_by_ids_bounds_and_empty(test_db: AsyncSession) -> None:
+    from uuid import uuid4
+
+    from fastapi import HTTPException
+
+    from sandloom_identity.services.user_service import UserService
+
+    assert await UserService.get_by_ids([], test_db) == []
+    with pytest.raises(HTTPException) as exc_info:
+        await UserService.get_by_ids(
+            [uuid4() for _ in range(UserService.MAX_BATCH_IDS + 1)], test_db
+        )
+    assert exc_info.value.status_code == 422

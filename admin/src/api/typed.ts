@@ -62,6 +62,15 @@ export function queryString(query: Record<string, unknown> = {}): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query).sort(([a], [b]) => a.localeCompare(b))) {
     if (value === undefined || value === null || value === '') continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === undefined || item === null || item === '') continue;
+        if (typeof item !== 'string' && typeof item !== 'number' && typeof item !== 'boolean')
+          throw new Error(`Unsupported query parameter: ${key}`);
+        params.append(key, String(item));
+      }
+      continue;
+    }
     if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean')
       throw new Error(`Unsupported query parameter: ${key}`);
     params.set(key, String(value));

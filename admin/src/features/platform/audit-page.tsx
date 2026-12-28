@@ -18,7 +18,7 @@ import { useConfig } from '@/app/config-context';
 import { recordHref } from '@/features/resources/routes';
 import type { Field } from '@/schema/types';
 import { platformPath, type AuditRow } from './api';
-import { useActorNames, useUserEmails } from './actors';
+import { actorLabel, useUserEmails } from './actors';
 import { sourceName, usePlatformSources } from './sources';
 
 const RANGES = [
@@ -126,9 +126,15 @@ export function AuditPage() {
   });
   const rows = result.data?.data;
   const next = result.data?.headers.get('X-Next-Cursor') ?? null;
-  const actorName = useActorNames((rows ?? []).map((row) => row.actor_id));
   const emailOf = useUserEmails(
-    (rows ?? []).map((row) => (row.resource_type === 'user' ? row.resource_id : null)),
+    (rows ?? []).flatMap((row) => [
+      row.actor_id,
+      row.resource_type === 'user' ? row.resource_id : null,
+    ]),
+  );
+  const actorName = useMemo(
+    () => (id: string | null) => actorLabel(id, emailOf, subject),
+    [emailOf, subject],
   );
   const pagesAvailable = useMemo(
     () => new Set(manifest.resources.filter((r) => r.detail).map((r) => r.name)),

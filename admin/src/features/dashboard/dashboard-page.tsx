@@ -9,7 +9,8 @@ import {
   Zap,
   type LucideIcon,
 } from 'lucide-react';
-import { api } from '@/api/client';
+import { api, HttpError, type ApiClient } from '@/api/client';
+import { typedApi } from '@/api/typed';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -22,7 +23,7 @@ import { fetchListPage } from '@/features/resources/data';
 import { listHref } from '@/features/resources/routes';
 import { sourceName, usePlatformSources, useServiceHealth } from '@/features/platform/sources';
 import { platformKeys, platformPath, type DeadLetter } from '@/features/platform/api';
-import { allowed } from '@/schema/types';
+import { allowed, type AdminResource } from '@/schema/types';
 import { auditParties, useUserEmails } from '@/features/platform/actors';
 
 interface AttentionCheck {
@@ -96,41 +97,101 @@ function HealthTiles() {
   );
 }
 
+function formatAttentionCount(count: number, hasMore: boolean): string {
+  return `${count}${hasMore ? '+' : ''}`;
+}
+
+export interface BillingAttentionCheck {
+  check: AttentionCheck;
+  resource: AdminResource;
+}
+
+/**
+ * Fetch billing attention counts via the lightweight summary endpoint, falling
+ * back to the legacy filtered list row counts when talking to an older backend
+ * that does not yet expose `/api/v1/platform/billing/attention-summary`.
+ */
+export async function fetchBillingAttention(
+  apiClient: ApiClient,
+  checks: readonly BillingAttentionCheck[],
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
+  const counts = new Map<string, string>();
+  if (checks.length === 0) return counts;
+  const typed = typedApi(apiClient);
+  try {
+    const summary = await typed.get('/api/v1/platform/billing/attention-summary', {
+      ...(signal ? { signal } : {}),
+    });
+    const wanted = new Set(checks.map(({ check }) => check.resource));
+    if (wanted.has('billing_webhooks') && summary.failed_webhooks > 0) {
+      counts.set(
+        'billing_webhooks',
+        formatAttentionCount(summary.failed_webhooks, summary.failed_webhooks_has_more),
+      );
+    }
+    if (wanted.has('billing_intents') && summary.followup_intents > 0) {
+      counts.set(
+        'billing_intents',
+        formatAttentionCount(summary.followup_intents, summary.followup_intents_has_more),
+      );
+    }
+    return counts;
+  } catch (error) {
+    if (!(error instanceof HttpError && (error.status === 404 || error.status === 405))) {
+      throw error;
+    }
+  }
+  const pages = await Promise.all(
+    checks.map(async ({ check, resource }) => {
+      const page = await fetchListPage(
+        apiClient,
+        resource,
+        {
+          page: 1,
+          pageSize: Math.min(100, resource.pagination.max_page_size),
+          filters: check.filters,
+          sort: null,
+          scope: '',
+        },
+        new Map(),
+        signal,
+      );
+      return { resource: check.resource, page };
+    }),
+  );
+  for (const { resource, page } of pages) {
+    if (page.rows.length > 0) {
+      counts.set(resource, formatAttentionCount(page.rows.length, page.hasNextPage));
+    }
+  }
+  return counts;
+}
+
 function NeedsAttention() {
   const subject = useSubject();
   const { session } = useSession();
   const { manifest } = useConfig();
-  const checks = CHECKS.flatMap((check) => {
+  const checks: BillingAttentionCheck[] = CHECKS.flatMap((check) => {
     const resource = manifest.resources.find((r) => r.name === check.resource);
     return resource && session && allowed(resource.access, session.roles) && resource.filters.length
       ? [{ check, resource }]
       : [];
   });
-  const results = useQueries({
-    queries: checks.map(({ check, resource }) => ({
-      queryKey: ['dashboard', subject, check.resource, check.filters],
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        fetchListPage(
-          api,
-          resource,
-          {
-            page: 1,
-            pageSize: Math.min(100, resource.pagination.max_page_size),
-            filters: check.filters,
-            sort: null,
-            scope: '',
-          },
-          new Map(),
-          signal,
-        ),
-      refetchInterval: 60_000,
-    })),
+  const attention = useQuery({
+    queryKey: [
+      'dashboard',
+      subject,
+      'billing-attention',
+      checks.map(({ check }) => check.resource),
+    ],
+    enabled: checks.length > 0,
+    queryFn: ({ signal }) => fetchBillingAttention(api, checks, signal),
+    refetchInterval: 60_000,
   });
-  const items = checks.flatMap(({ check }, index) => {
-    const result = results[index];
-    if (!result?.data || result.data.rows.length === 0) return [];
-    const count = `${result.data.rows.length}${result.data.hasNextPage ? '+' : ''}`;
-    return [{ check, count }];
+  const items = checks.flatMap(({ check }) => {
+    const count = attention.data?.get(check.resource);
+    return count ? [{ check, count }] : [];
   });
   const sources = usePlatformSources('services').map(sourceName);
   const dead = useQueries({
@@ -145,8 +206,8 @@ function NeedsAttention() {
     const count = dead[index]?.data?.length ?? 0;
     return count > 0 ? [{ source, count }] : [];
   });
-  const pending = results.some((r) => r.isPending) || dead.some((r) => r.isPending);
-  const failed = results.find((r) => r.isError) ?? dead.find((r) => r.isError);
+  const pending = (checks.length > 0 && attention.isPending) || dead.some((r) => r.isPending);
+  const failed = (attention.isError ? attention : undefined) ?? dead.find((r) => r.isError);
   return (
     <Card className="flex-1 basis-96">
       <CardHeader>

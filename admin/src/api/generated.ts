@@ -372,6 +372,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/platform/billing/attention-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Attention Summary
+         * @description Bounded counts of failed webhooks and operation intents awaiting follow-up.
+         */
+        get: operations["attention_summary_api_v1_platform_billing_attention_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/platform/billing/audit": {
         parameters: {
             query?: never;
@@ -2807,6 +2827,20 @@ export interface components {
             /** Products */
             products: components["schemas"]["ProductOut"][];
         };
+        /**
+         * PlatformAttentionSummary
+         * @description Bounded counts of billing items awaiting operator attention.
+         */
+        PlatformAttentionSummary: {
+            /** Failed Webhooks */
+            failed_webhooks: number;
+            /** Failed Webhooks Has More */
+            failed_webhooks_has_more: boolean;
+            /** Followup Intents */
+            followup_intents: number;
+            /** Followup Intents Has More */
+            followup_intents_has_more: boolean;
+        };
         /** PlatformBalance */
         PlatformBalance: {
             /** Amount */
@@ -4260,6 +4294,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    attention_summary_api_v1_platform_billing_attention_summary_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlatformAttentionSummary"];
                 };
             };
         };
@@ -6158,6 +6212,8 @@ export interface operations {
                 is_active?: boolean | null;
                 /** @description Count every matching user into the X-Total-Count header; false skips that COUNT (cheaper paging) */
                 include_total?: boolean;
+                /** @description Fetch specific users by ID in one query (up to 100 IDs; duplicates collapsed, unknown IDs omitted). When provided, skip/limit/q/is_active are ignored. */
+                ids?: string[] | null;
             };
             header?: never;
             path?: never;
