@@ -38,6 +38,16 @@ def _storage_error(exc: OSError) -> InfraError:
     return Unavailable(message, capability="objectstore")
 
 
+def _prepare_temp_upload(parent: str) -> tuple[int, str]:
+    os.makedirs(parent, exist_ok=True)
+    return mkstemp(dir=parent, prefix=".sandloom-upload-")
+
+
+def _unlink_quietly(path: str) -> None:
+    with suppress(OSError):
+        os.unlink(path)
+
+
 class Storage:
     def __init__(
         self,
@@ -95,15 +105,16 @@ class Storage:
         naming only its type; an error of the source itself propagates."""
         if self.type != "local":
             raise NotImplementedError(f"Storage type '{self.type}' not implemented.")
-        full_path = self._resolve(filename)
+        full_path = await asyncio.to_thread(self._resolve, filename)
         parent = os.path.dirname(full_path)
         limit = getattr(self, "max_upload_size_bytes", 0) or 0
         written = 0
+
         try:
-            os.makedirs(parent, exist_ok=True)
-            fd, temporary_path = mkstemp(dir=parent, prefix=".sandloom-upload-")
+            fd, temporary_path = await asyncio.to_thread(_prepare_temp_upload, parent)
         except OSError as exc:
             raise _storage_error(exc) from exc
+        published = False
         try:
             with os.fdopen(fd, "wb") as target:
                 async for chunk in iter_object_chunks(file, _CHUNK_SIZE):
@@ -126,18 +137,19 @@ class Storage:
                 except OSError as exc:
                     raise _storage_error(exc) from exc
             try:
-                os.replace(temporary_path, full_path)
+                await asyncio.to_thread(os.replace, temporary_path, full_path)
+                published = True
             except OSError as exc:
                 raise _storage_error(exc) from exc
         finally:
-            with suppress(OSError):
-                os.unlink(temporary_path)
+            if not published:
+                await asyncio.to_thread(_unlink_quietly, temporary_path)
         return full_path
 
     async def delete(self, filename: str) -> None:
         if self.type != "local":
             raise NotImplementedError(f"Storage type '{self.type}' not implemented.")
-        full_path = self._resolve(filename)
+        full_path = await asyncio.to_thread(self._resolve, filename)
         try:
             await asyncio.to_thread(os.remove, full_path)
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
@@ -161,7 +173,7 @@ class Storage:
         """
         if self.type != "local":
             raise NotImplementedError(f"Storage type '{self.type}' not implemented.")
-        full_path = self._resolve(filename)
+        full_path = await asyncio.to_thread(self._resolve, filename)
         limit = getattr(self, "max_upload_size_bytes", 0) or 0
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:

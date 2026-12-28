@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import smtplib
 import ssl
+import threading
 from collections.abc import Mapping
 from email.message import EmailMessage
 from typing import Any, Self, TypeVar
@@ -87,6 +88,26 @@ class SmtpNotifierProvider(NotifierProvider):
     def from_config(cls, config: InstanceConfig) -> Self:
         return _build_smtp_notifier(cls, config)
 
+    def __init__(
+        self,
+        *,
+        name: str,
+        driver: str,
+        options: dict[str, object],
+    ) -> None:
+        super().__init__(name=name, driver=driver, options=options)
+        self._ssl_context: ssl.SSLContext | None = None
+        self._ssl_context_lock = threading.Lock()
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        ctx = self._ssl_context
+        if ctx is not None:
+            return ctx
+        with self._ssl_context_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
+
     async def isolation_identity(self) -> str | None:
         """``smtp:<host>:<port>``: the server the mail goes through, whatever
         the instance's name; no credential."""
@@ -115,7 +136,7 @@ class SmtpNotifierProvider(NotifierProvider):
         port = int(self.options.get("port") or 25)
         with smtplib.SMTP(host, port, timeout=10) as client:
             if _use_tls(self.options):
-                client.starttls(context=ssl.create_default_context())
+                client.starttls(context=self._get_ssl_context())
             username = self.options.get("username")
             password = self.options.get("password")
             if username and password:

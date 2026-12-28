@@ -12,6 +12,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
+from functools import lru_cache
 from typing import Any, Protocol, TypeVar, cast
 
 from sandloom.core.url_mask import mask_query_secrets, mask_url_userinfo
@@ -69,6 +70,7 @@ _PUBLIC_NAMES = frozenset({"RPC_SERVICE_KEYS", "RPC_SERVICE_DH_KEYS"})
 _LOOKUP_KEY_QUALIFIERS = frozenset(
     {"OPERATION", "IDEMPOTENCY", "DEDUPE", "CLAIM", "MARK", "CACHE"}
 )
+_SPLIT_NON_ALNUM = re.compile(r"[^A-Z0-9]+")
 
 
 def is_secret_name(name: str) -> bool:
@@ -84,17 +86,17 @@ def is_secret_name(name: str) -> bool:
     upper = str(name).upper()
     if upper in _PUBLIC_NAMES:
         return False
-    segments = set(re.split(r"[^A-Z0-9]+", upper)) - {""}
-    if segments & _PUBLIC_SEGMENTS:
+    parts = [p for p in _SPLIT_NON_ALNUM.split(upper) if p]
+    if any(p in _PUBLIC_SEGMENTS for p in parts):
         return False
-    if segments & _SECRET_SEGMENTS:
+    if any(p in _SECRET_SEGMENTS for p in parts):
         return True
-    parts = [p for p in re.split(r"[^A-Z0-9]+", upper) if p]
     if parts and parts[-1] in {"KEY", "KEYS"}:
         return len(parts) < 2 or parts[-2] not in _LOOKUP_KEY_QUALIFIERS
     return upper.endswith("ACCESS_KEY_ID")
 
 
+@lru_cache(maxsize=2048)
 def _is_sensitive(key: str) -> bool:
     """Whether the log redactor masks the value of ``key``.
 
