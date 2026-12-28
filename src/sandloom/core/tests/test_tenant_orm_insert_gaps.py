@@ -84,6 +84,7 @@ from sandloom.core.di import UnsafeTenantOperationError, bind_tenant, unscoped
 from sandloom.core.orm import TenantScoped
 from sandloom.core.sql_alchemy.write_admission import install_write_admission
 from sandloom.core.tenant import UnsafeTenantModelError
+from sandloom.core.tenant import schema_checks as tenant_schema_checks
 from sandloom.core.testing import reload_test_env
 
 #: A case defines its models in the base and the suffix it is given.
@@ -1229,7 +1230,7 @@ def test_a_definition_costs_its_own_keys_and_the_keys_that_point_at_it(
         looked_at.append(len(pairs))
         return pairs
 
-    monkeypatch.setattr(tenant_module, "_foreign_keys_involving", counting)
+    monkeypatch.setattr(tenant_schema_checks, "_foreign_keys_involving", counting)
     length = 120
     for parent_first in (True, False):
         looked_at.clear()

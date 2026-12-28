@@ -22,6 +22,7 @@ from sqlalchemy.orm.util import LoaderCriteriaOption
 
 from sandloom.core import tenant as tenant_mod
 from sandloom.core.orm import TenantScoped
+from sandloom.core.tenant import guard_hooks as tenant_guard_hooks
 from sandloom.core.tenant_context import MissingTenantError, bind_tenant
 
 
@@ -77,12 +78,12 @@ def _criteria(statement: Any) -> list[Any]:
 def test_no_tenant_models_skips_all_guard_work(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(tenant_mod, "_tenant_tables", lambda: frozenset())
+    monkeypatch.setattr(tenant_guard_hooks, "_tenant_tables", lambda: frozenset())
 
     def _must_not_walk(_statement: Any) -> bool:
         raise AssertionError("the guard walked a statement with no tenant tables")
 
-    monkeypatch.setattr(tenant_mod, "_references_tenant_scoped", _must_not_walk)
+    monkeypatch.setattr(tenant_guard_hooks, "_references_tenant_scoped", _must_not_walk)
     session.execute(select(_Plain)).all()  # unbound
     with bind_tenant(uuid.uuid4()):
         session.execute(select(_Plain)).all()  # bound

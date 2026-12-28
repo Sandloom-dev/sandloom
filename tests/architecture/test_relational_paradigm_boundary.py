@@ -33,7 +33,7 @@ CORE_ROOT = SANDLOOM_ROOT / "core"
 # SQLAlchemy at runtime. A trailing "/" marks a whole subtree. Every entry is
 # the relational paradigm doing its job; everything else is paradigm-agnostic.
 RELATIONAL_PARADIGM_ALLOWLIST = {
-    "core/tenant.py",  # TenantScoped column + the do_orm_execute scoping hook
+    "core/tenant/",  # TenantScoped column + the do_orm_execute scoping hook
     "core/di.py",  # DbSession / Database(name): the relational session surface
     "core/_internal/",  # raw get_db session adapter + relational-session predicates
     "core/sql_alchemy/",  # the relational UoW / outbox / audit / inbox / model impl
