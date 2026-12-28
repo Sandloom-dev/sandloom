@@ -3234,6 +3234,7 @@
         "tools/checks/supply_chain.sh",
         "tools/checks/test_resources.py",
         "tools/ci/__init__.py",
+        "tools/ci/durations-parallel.json",
         "tools/ci/ci_local.py",
         "tools/ci/ci_local.sh",
         "tools/ci/ci_lock.py",
