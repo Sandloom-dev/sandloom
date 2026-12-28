@@ -57,6 +57,7 @@ AREA_JOBS = {
     "admin-contracts": ("admin",),
 }
 FULL_JOBS = {
+    "backend-coverage",
     "backend-tests-isolation",
     "quickstart",
     "app-split",
@@ -74,10 +75,15 @@ ALL_JOBS = ALWAYS | AREA_JOBS.keys() | FULL_JOBS | PR_JOBS.keys()
 # Jobs that run the same commands in the PR and the full profile. A release
 # may skip one when a green PR run tested the release commit's exact tree
 # (tools/ci/pr_evidence.py); backend-tests is not here, because the full
-# matrix runs other Pythons, coverage and the slow suites.
+# matrix runs other Pythons, coverage and the slow suites. second-db-test-lane
+# is not here either so the release skip-ledger always has a sqlite lane.
 REUSABLE_JOBS = (
     "backend-static",
     "supply-chain",
+    "kernel-without-batteries",
+    "kernel-without-redis",
+    "redis-drivers",
+    "celery-drivers",
     "benchmarks-security",
     "examples",
     "deploy-profiles",
