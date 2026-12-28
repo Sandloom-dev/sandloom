@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import logging
-import time
+import types
 
 import pytest
 
 from sandloom.core.config.settings import settings as global_settings
+from sandloom.core.eventing import memory_bus
 from sandloom.core.eventing.memory_bus import InMemoryEventBus
 from sandloom.core.observability.logging import init_logging
 from sandloom.core.testing import register_event_schemas
@@ -25,7 +25,7 @@ async def test_event_payload_size_guard(
     await bus.publish_event("core.system.heartbeat.v1", {"x": "ok"})
     # large fails
     big_payload = {"data": "x" * 100}
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Payload too large"):
         await bus.publish_event("core.system.heartbeat.v1", big_payload)
 
 
@@ -36,13 +36,17 @@ async def test_event_callback_time_budget(
     bus: InMemoryEventBus,
 ) -> None:
     monkeypatch.setattr(global_settings, "event_callback_time_budget_seconds", 0.05)
+    now = [100.0]
+    monkeypatch.setattr(
+        memory_bus, "time", types.SimpleNamespace(perf_counter=lambda: now[0])
+    )
 
     slow_called = False
 
     async def slow_cb(msg: dict[str, object]) -> None:
         nonlocal slow_called
         slow_called = True
-        await asyncio.sleep(0.08)
+        now[0] += 0.08
 
     register_event_schemas(["core.system.heartbeat.v1"], target=bus)
     await bus.subscribe("core.system.heartbeat.v1", slow_cb)
@@ -58,7 +62,10 @@ async def test_event_callback_time_budget(
 
 
 @pytest.mark.asyncio
-async def test_safe_task_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_safe_task_wrapper(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from sandloom.core.observability import guardrails as guardrails_mod
     from sandloom.core.observability.guardrails import safe_task
 
     async def boom() -> int:
@@ -73,16 +80,24 @@ async def test_safe_task_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result is None
     assert captured and "fail" in captured[0]
 
-    start = time.perf_counter()
+    now = [10.0]
+    monkeypatch.setattr(
+        guardrails_mod, "time", types.SimpleNamespace(perf_counter=lambda: now[0])
+    )
 
     async def slow() -> int:
-        await asyncio.sleep(0.02)
+        now[0] += 0.02
         return 5
 
-    out = await safe_task(slow, time_budget=0.001)
+    with caplog.at_level(
+        logging.WARNING, logger="sandloom.core.observability.guardrails"
+    ):
+        out = await safe_task(slow, time_budget=0.001)
     assert out == 5
-    # elapsed just to ensure call executed; rely on log for warning (not asserted)
-    assert (time.perf_counter() - start) >= 0.02
+    assert any(
+        "Safe task exceeded time budget 0.001s (0.020s)" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_redaction_formatter_masks_sensitive(caplog: pytest.LogCaptureFixture) -> None:

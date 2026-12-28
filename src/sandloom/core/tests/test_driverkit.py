@@ -150,7 +150,14 @@ def test_an_unselected_package_is_never_imported(
             _entry("notification.broken", RuntimeError("must not load")),
         ],
     )
-    load_selected_plugins(_strict(), _config())
+    registry = _strict()
+    config = _config()
+    load_selected_plugins(registry, config)
+    registry.set_config(config)
+    assert isinstance(
+        registry.resolve("notification", features=frozenset({"email"})), _Notifier
+    )
+    assert registry._registration("notification", "broken") is None
 
 
 def test_a_missing_import_in_the_entry_point_is_b022(

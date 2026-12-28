@@ -584,12 +584,18 @@ def test_a_module_using_array_is_refused_on_sqlite(module_models: None) -> None:
         assert part in message
 
 
-def test_a_module_using_array_loads_on_postgresql(module_models: None) -> None:
+def test_a_module_using_array_loads_on_postgresql(
+    module_models: None, caplog: pytest.LogCaptureFixture
+) -> None:
     desc = ModuleDescriptor(name="slice9mod", version="1", capabilities=[])
-    _preflight_capabilities(_core(_PG_URL), desc)  # no raise
+    with caplog.at_level("WARNING"):
+        _preflight_capabilities(_core(_PG_URL), desc)
+    assert caplog.records == []
 
 
-def test_a_declared_feature_is_refused_with_the_same_code() -> None:
+def test_a_declared_feature_is_refused_with_the_same_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     desc = ModuleDescriptor(
         name="slice9decl",
         version="1",
@@ -599,7 +605,9 @@ def test_a_declared_feature_is_refused_with_the_same_code() -> None:
     )
     with pytest.raises(DatabaseFeatureMissing, match="declared in capabilities="):
         _preflight_capabilities(_core(_LITE_URL), desc)
-    _preflight_capabilities(_core(_PG_URL), desc)
+    with caplog.at_level("WARNING"):
+        _preflight_capabilities(_core(_PG_URL), desc)
+    assert caplog.records == []
     optional = ModuleDescriptor(
         name="slice9decl",
         version="1",
@@ -609,10 +617,18 @@ def test_a_declared_feature_is_refused_with_the_same_code() -> None:
             )
         ],
     )
-    _preflight_capabilities(_core(_LITE_URL), optional)  # only warns
+    with caplog.at_level("WARNING"):
+        _preflight_capabilities(_core(_LITE_URL), optional)
+    assert any(
+        "Optional capability database/default unavailable for slice9decl"
+        in r.getMessage()
+        for r in caplog.records
+    )
 
 
-def test_sqlite_serves_a_module_declaring_json_path_and_transaction_locks() -> None:
+def test_sqlite_serves_a_module_declaring_json_path_and_transaction_locks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     desc = ModuleDescriptor(
         name="slice9lite",
         version="1",
@@ -622,7 +638,9 @@ def test_sqlite_serves_a_module_declaring_json_path_and_transaction_locks() -> N
             )
         ],
     )
-    _preflight_capabilities(_core(_LITE_URL), desc)
+    with caplog.at_level("WARNING"):
+        _preflight_capabilities(_core(_LITE_URL), desc)
+    assert caplog.records == []
 
 
 # -- the static rule (SANDLOOM-C030) ------------------------------------------

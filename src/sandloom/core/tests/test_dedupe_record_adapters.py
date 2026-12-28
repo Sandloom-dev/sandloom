@@ -179,8 +179,8 @@ def adapter(request: pytest.FixtureRequest) -> Adapter:
     return Adapter(request.param, _LOGS[request.param], scope)
 
 
-@pytest_asyncio.fixture
-async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+@pytest_asyncio.fixture(scope="module")
+async def _dedupe_engine() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL not configured for tests")
@@ -194,27 +194,35 @@ async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], Non
     async with eng.begin() as conn:
         for table in tables:
             await conn.run_sync(lambda c, t=table: t.create(c, checkfirst=True))
-        await conn.execute(
-            text("DELETE FROM consumer_inbox WHERE consumer LIKE 'test-dedupe@%'")
-        )
-        await conn.execute(
-            text("DELETE FROM contract_command_log WHERE contract LIKE 'test-dedupe@%'")
-        )
-        await conn.execute(
-            text("DELETE FROM http_idempotency_log WHERE scope LIKE 'test-dedupe@%'")
-        )
-    yield async_sessionmaker(bind=eng, expire_on_commit=False)
-    async with eng.begin() as conn:
-        await conn.execute(
-            text("DELETE FROM consumer_inbox WHERE consumer LIKE 'test-dedupe@%'")
-        )
-        await conn.execute(
-            text("DELETE FROM contract_command_log WHERE contract LIKE 'test-dedupe@%'")
-        )
-        await conn.execute(
-            text("DELETE FROM http_idempotency_log WHERE scope LIKE 'test-dedupe@%'")
-        )
+    yield eng
     await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def sessionmaker(
+    _dedupe_engine: AsyncEngine,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    async with _dedupe_engine.begin() as conn:
+        await conn.execute(
+            text("DELETE FROM consumer_inbox WHERE consumer LIKE 'test-dedupe@%'")
+        )
+        await conn.execute(
+            text("DELETE FROM contract_command_log WHERE contract LIKE 'test-dedupe@%'")
+        )
+        await conn.execute(
+            text("DELETE FROM http_idempotency_log WHERE scope LIKE 'test-dedupe@%'")
+        )
+    yield async_sessionmaker(bind=_dedupe_engine, expire_on_commit=False)
+    async with _dedupe_engine.begin() as conn:
+        await conn.execute(
+            text("DELETE FROM consumer_inbox WHERE consumer LIKE 'test-dedupe@%'")
+        )
+        await conn.execute(
+            text("DELETE FROM contract_command_log WHERE contract LIKE 'test-dedupe@%'")
+        )
+        await conn.execute(
+            text("DELETE FROM http_idempotency_log WHERE scope LIKE 'test-dedupe@%'")
+        )
 
 
 def test_every_store_is_an_adapter_of_one_dedupe_log() -> None:
@@ -280,6 +288,28 @@ async def test_claim_never_flushes_the_callers_pending_objects(
             )
 
 
+async def _wait_blocked_on_lock(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    pid: int,
+    racer: asyncio.Task[bool],
+) -> None:
+    """Wait until backend ``pid`` blocks on a lock held by the first claim."""
+    async with sessionmaker() as observer:
+        for _ in range(500):
+            if racer.done():
+                raise AssertionError("the second claim must wait for the first")
+            wait_event_type = (
+                await observer.execute(
+                    text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :p"),
+                    {"p": pid},
+                )
+            ).scalar_one_or_none()
+            if wait_event_type == "Lock":
+                return
+            await asyncio.sleep(0.01)
+    raise AssertionError(f"backend {pid} never blocked on the first claim's lock")
+
+
 @pytest.mark.parametrize("first_commits", [True, False])
 async def test_concurrent_claim_is_decided_by_the_in_flight_transaction(
     adapter: Adapter,
@@ -294,9 +324,12 @@ async def test_concurrent_claim_is_decided_by_the_in_flight_transaction(
         await first.begin()
         assert await adapter.claim(first, "e1") is True
         await second.begin()
+        second_pid = int(
+            (await second.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        )
         if adapter.waits_for_in_flight:
             racer = asyncio.create_task(adapter.claim(second, "e1"))
-            await asyncio.sleep(0.3)
+            await _wait_blocked_on_lock(sessionmaker, second_pid, racer)
             assert not racer.done(), "the second claim must wait for the first"
         else:
             with pytest.raises(RequestLogBusy):
