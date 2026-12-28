@@ -38,7 +38,7 @@ from _hypothesis_profile import examples
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import DateTime, Integer, String, Table, Uuid, select
+from sqlalchemy import DateTime, Integer, String, Table, Uuid, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -783,6 +783,35 @@ async def test_denorm_hand_parent_update_racing_child_insert_is_not_lost(
     assert (row.parent_name, row.parent_version) == ("Platform v2", 2)
 
 
+async def _wait_until_blocked_or_done(
+    sessionmaker: async_sessionmaker[Any],
+    holder_pid: int,
+    waiter: asyncio.Task[None],
+    *,
+    timeout: float = 10.0,
+) -> bool:
+    """Wait until ``waiter`` either finishes or blocks on ``holder_pid``'s lock.
+
+    Returns ``True`` if ``waiter`` was observed blocked on the holder lock.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if waiter.done():
+            return False
+        async with sessionmaker() as probe:
+            found = await probe.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE :pid = ANY(pg_blocking_pids(pid))"
+                ),
+                {"pid": holder_pid},
+            )
+            if int(found.scalar_one()) > 0:
+                return True
+        await asyncio.sleep(0.01)
+    raise AssertionError("parent handler neither finished nor waited on the child tx")
+
+
 @pytest.mark.asyncio
 async def test_denorm_hand_parent_update_waits_for_uncommitted_child_insert(
     db_engine: AsyncEngine,
@@ -795,10 +824,18 @@ async def test_denorm_hand_parent_update_waits_for_uncommitted_child_insert(
     tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
     inserted = asyncio.Event()
     release = asyncio.Event()
+    child_pid: list[int] = []
 
     @asynccontextmanager
     async def held_opener(_name: str) -> AsyncIterator[Any]:
         async with sessionmaker() as session:
+            child_pid.append(
+                int(
+                    (
+                        await session.execute(text("SELECT pg_backend_pid()"))
+                    ).scalar_one()
+                )
+            )
             with bind_test_uow(session):
                 yield session
             inserted.set()
@@ -829,14 +866,18 @@ async def test_denorm_hand_parent_update_waits_for_uncommitted_child_insert(
             parent_cb(_parent_envelope("p2-w", tenant_id, parent_id, version=2))
         )
         deliveries.append(parent_task)
-        await asyncio.sleep(0.3)
-        waited = not parent_task.done()
+        waited = await _wait_until_blocked_or_done(
+            sessionmaker, child_pid[0], parent_task
+        )
         release.set()
         await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
     finally:
         release.set()
-        for task in deliveries:
+        pending = [task for task in deliveries if not task.done()]
+        for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     assert waited, "parent handler did not serialise behind the child tx"
     async with sessionmaker() as session:
@@ -1117,10 +1158,18 @@ async def test_denorm_decl_parent_update_waits_for_uncommitted_child_insert(
     tenant_id, parent_id, child_id = uuid4(), uuid4(), uuid4()
     inserted = asyncio.Event()
     release = asyncio.Event()
+    child_pid: list[int] = []
 
     @asynccontextmanager
     async def held_opener(_name: str) -> AsyncIterator[Any]:
         async with sessionmaker() as session:
+            child_pid.append(
+                int(
+                    (
+                        await session.execute(text("SELECT pg_backend_pid()"))
+                    ).scalar_one()
+                )
+            )
             with bind_test_uow(session):
                 yield session
             inserted.set()
@@ -1151,14 +1200,18 @@ async def test_denorm_decl_parent_update_waits_for_uncommitted_child_insert(
             parent_cb(_parent_envelope("dp2-w", tenant_id, parent_id, version=2))
         )
         deliveries.append(parent_task)
-        await asyncio.sleep(0.3)
-        waited = not parent_task.done()
+        waited = await _wait_until_blocked_or_done(
+            sessionmaker, child_pid[0], parent_task
+        )
         release.set()
         await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
     finally:
         release.set()
-        for task in deliveries:
+        pending = [task for task in deliveries if not task.done()]
+        for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     assert waited, "declarative parent handler did not serialise behind child tx"
     async with sessionmaker() as session:

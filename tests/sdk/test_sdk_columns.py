@@ -108,20 +108,36 @@ def test_the_fallback_moves_to_the_next_millisecond_when_the_counter_is_full(
 _CHILD = "from sandloom.sdk import new_id; print(new_id())"
 
 
+def _wait_next_ms(after_ms: int, timeout_s: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.time_ns() // 1_000_000 <= after_ms:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"wall clock did not advance past {after_ms} ms")
+        time.sleep(0.0005)
+
+
 def test_ids_of_different_processes_order_by_time() -> None:
     """Across processes the millisecond orders ids: an id made after another
-    process's (a few ms later) sorts after it, and the reverse."""
+    process's sorts after it, and the reverse."""
     child = uuid.UUID(
         subprocess.run(
-            [sys.executable, "-c", _CHILD], capture_output=True, text=True, check=True
+            [sys.executable, "-c", _CHILD],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
         ).stdout.strip()
     )
-    time.sleep(0.003)
+    _wait_next_ms(_ms(child))
     mine = new_id()
-    time.sleep(0.003)
+    _wait_next_ms(_ms(mine))
     later = uuid.UUID(
         subprocess.run(
-            [sys.executable, "-c", _CHILD], capture_output=True, text=True, check=True
+            [sys.executable, "-c", _CHILD],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
         ).stdout.strip()
     )
     assert child < mine < later

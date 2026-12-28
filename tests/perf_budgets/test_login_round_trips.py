@@ -111,11 +111,12 @@ async def test_refresh_round_trips(
     assert resp.status_code == 200, resp.text
     assert sql_counter.count <= BUDGET_REFRESH_SQL, sql_counter.statements
     assert not any(s.startswith("SELECT users.") for s in sql_counter.statements)
-    # The old token is consumed exactly once; the new one works.
+    # Within the rotation grace window, re-presenting the old token returns 409
+    # without revoking the family, so the newly issued token still works.
     again = await client.post(
         "/auth/refresh", json={"refresh_token": login.json()["refresh_token"]}
     )
-    assert again.status_code in (401, 409), again.text
+    assert again.status_code == 409, again.text
     fresh = await client.post(
         "/auth/refresh", json={"refresh_token": resp.json()["refresh_token"]}
     )

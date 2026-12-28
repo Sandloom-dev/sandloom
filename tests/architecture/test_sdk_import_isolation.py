@@ -31,7 +31,13 @@ def _audit(tmp_path: Path, *modules: str, help_target: str = "") -> dict[str, li
     if help_target:
         args += ["--help-target", help_target]
     result = subprocess.run(
-        args, cwd=tmp_path, env={}, capture_output=True, text=True, check=False
+        args,
+        cwd=tmp_path,
+        env={},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
     assert result.stdout, result.stderr[-4000:]
     report: dict[str, list] = json.loads(result.stdout)

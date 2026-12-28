@@ -59,10 +59,7 @@ def test_no_new_guard_modules() -> None:
 
 
 def _defines_requirement_subclass(path: Path) -> bool:
-    try:
-        tree = ast.parse(path.read_text())
-    except (SyntaxError, UnicodeDecodeError):  # pragma: no cover - defensive
-        return False
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
             continue

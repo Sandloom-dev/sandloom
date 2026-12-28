@@ -65,6 +65,7 @@ def test_the_script_runs_with_a_plain_interpreter_from_the_checkout_root() -> No
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout == tool.render("kernel", REPO)
@@ -91,6 +92,7 @@ def test_the_script_imports_no_sandloom_module(topic: str) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().endswith("[]"), done.stdout[-200:]
