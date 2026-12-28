@@ -344,6 +344,60 @@ class TestBackupCodes:
             )
         assert exc.value.status_code == 400
 
+    @pytest.mark.asyncio
+    async def test_get_2fa_status_incomplete_setup_has_no_backup_codes(
+        self, test_db, make_user
+    ) -> None:
+        user = await make_user("pending-status@example.com")
+        await TwoFAService.init_2fa(user, test_db, current_password=PASSWORD)
+        status = await TwoFAService.get_2fa_status(user, test_db)
+        assert status.enabled is False
+        assert status.has_backup_codes is False
+
+    @pytest.mark.asyncio
+    async def test_disable_2fa_enforces_lockout(
+        self, test_db, make_user, sandloom_cache
+    ) -> None:
+        from sandloom_identity import lockout
+
+        user, init = await _enabled_user(test_db, make_user, "lock-dis@example.com")
+        for _ in range(lockout.FAIL_THRESHOLD):
+            with pytest.raises(HTTPException) as exc:
+                await TwoFAService.disable_2fa(
+                    user, "000000", test_db, current_password=PASSWORD
+                )
+            assert exc.value.status_code == 400
+        with pytest.raises(HTTPException) as exc:
+            await TwoFAService.disable_2fa(
+                user,
+                pyotp.TOTP(init.secret).now(),
+                test_db,
+                current_password=PASSWORD,
+            )
+        assert exc.value.status_code == 429
+
+    @pytest.mark.asyncio
+    async def test_regenerate_backup_codes_enforces_lockout(
+        self, test_db, make_user, sandloom_cache
+    ) -> None:
+        from sandloom_identity import lockout
+
+        user, init = await _enabled_user(test_db, make_user, "lock-regen@example.com")
+        for _ in range(lockout.FAIL_THRESHOLD):
+            with pytest.raises(HTTPException) as exc:
+                await TwoFAService.regenerate_backup_codes(
+                    user, test_db, otp="000000", current_password=PASSWORD
+                )
+            assert exc.value.status_code == 400
+        with pytest.raises(HTTPException) as exc:
+            await TwoFAService.regenerate_backup_codes(
+                user,
+                test_db,
+                otp=pyotp.TOTP(init.secret).now(),
+                current_password=PASSWORD,
+            )
+        assert exc.value.status_code == 429
+
 
 class TestSecretCrypto:
     def test_undecryptable_secret_fails_loudly(self) -> None:

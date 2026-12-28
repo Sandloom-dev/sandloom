@@ -740,3 +740,70 @@ class TestSameSecondTie:
         )
         assert (await _post(async_client, tie)).json()["status"] == "processed"
         assert (await _sub(test_db)).status == "past_due"
+
+    async def test_tie_refetches_before_locking_subscription(
+        self,
+        async_client: AsyncClient,
+        test_db: AsyncSession,
+        catalog,
+        fake_psp,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """External PSP re-fetch on a same-second tie runs before FOR UPDATE."""
+        from sandloom_billing.services.webhook_service import WebhookService
+
+        await _customer(test_db)
+        await _post(
+            async_client,
+            _sub_event("customer.subscription.created", created=NOW, status="active"),
+        )
+        fake_psp.subscriptions["sub_h1"] = _sub_event(
+            "customer.subscription.updated", created=NOW, status="past_due"
+        )["data"]["object"]
+
+        order: list[str] = []
+        orig_retrieve = fake_psp.retrieve_subscription
+        orig_lock = WebhookService._lock_subscription
+
+        async def tracked_retrieve(sub_id: str) -> dict:
+            order.append("refetch")
+            return await orig_retrieve(sub_id)
+
+        async def tracked_lock(sub_id: str, db: AsyncSession) -> Any:
+            order.append("lock")
+            return await orig_lock(sub_id, db)
+
+        monkeypatch.setattr(fake_psp, "retrieve_subscription", tracked_retrieve)
+        monkeypatch.setattr(WebhookService, "_lock_subscription", tracked_lock)
+
+        tie = _sub_event("customer.subscription.updated", created=NOW, status="active")
+        assert (await _post(async_client, tie)).json()["status"] == "processed"
+        assert order == ["refetch", "lock"]
+        assert (await _sub(test_db)).status == "past_due"
+
+    async def test_session_conflict_with_different_payment_intent_reports_session_error(
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+    ) -> None:
+        """A CreditGrant conflict on psp_session_id reports the right message."""
+        customer = await _customer(test_db)
+        first = _checkout_event(
+            "checkout.session.completed",
+            customer=customer,
+            price_id=catalog["pack_price"].id,
+            session_id="cs_dup_sess",
+        )
+        first["data"]["object"]["payment_intent"] = "pi_first"
+        assert (await _post(async_client, first)).json()["status"] == "processed"
+
+        second = _checkout_event(
+            "checkout.session.completed",
+            customer=customer,
+            price_id=catalog["pack_price"].id,
+            session_id="cs_dup_sess",
+        )
+        second["data"]["object"]["payment_intent"] = "pi_second"
+        resp = await _post(async_client, second)
+        assert resp.status_code == 200 and resp.json()["status"] == "failed"
+        note = (await _journal(test_db, second["id"])).note or ""
+        assert "Session was already granted for another payment intent" in note
+        assert await BillingService.get_credit_balance(customer.id, test_db) == 100

@@ -418,10 +418,36 @@ class TestAuthServiceComprehensive:
     async def test_logout_success(
         self, mock_revoke_token: AsyncMock, mock_db: AsyncMock, sample_actor: EventActor
     ) -> None:
-        """Test successful logout."""
+        """Test successful logout performs a single token lookup via revoke_token."""
+        mock_revoke_token.return_value = None
         await AuthService.logout("refresh_token_123", mock_db, sample_actor)
 
         mock_revoke_token.assert_called_once_with("refresh_token_123", mock_db)
+        mock_db.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("sandloom_identity.services.token_service.TokenService.revoke_token")
+    async def test_logout_publishes_event_using_revoke_token_user_id(
+        self,
+        mock_revoke_token: AsyncMock,
+        mock_db: AsyncMock,
+        sample_user: Mock,
+        sample_actor: EventActor,
+    ) -> None:
+        """Logout publishes UserLoggedOutEvent using the user id returned by revoke_token."""
+        mock_revoke_token.return_value = sample_user.id
+        mock_event = Mock()
+        mock_event.publish = AsyncMock()
+        with patch(
+            "sandloom_identity.services.auth_service.create_user_logged_out_event",
+            return_value=mock_event,
+        ) as create_event:
+            await AuthService.logout("refresh_token_123", mock_db, sample_actor)
+
+        mock_revoke_token.assert_called_once_with("refresh_token_123", mock_db)
+        mock_db.execute.assert_not_called()
+        create_event.assert_called_once_with(user_id=sample_user.id, actor=sample_actor)
+        mock_event.publish.assert_called_once()
 
     # EMAIL CONFIRMATION TESTS
     @pytest.mark.asyncio
