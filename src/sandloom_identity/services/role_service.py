@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from sandloom.sdk import record_audit
 from sandloom.sdk.data import transaction_lock
+from sandloom.sdk.effects import sensitive_effect
 from sandloom.sdk.security import revoke_users_tokens_on_commit
 from sandloom_identity.events import (
     EventActor,
@@ -494,6 +495,7 @@ class PermissionService:
         )
 
     @classmethod
+    @sensitive_effect("admin")
     async def revoke_permission_from_role(
         cls,
         role_id: UUID,
@@ -537,7 +539,6 @@ class PermissionService:
         )
         holder_ids = list(dict.fromkeys(holders.scalars().all()))
         if holder_ids:
-            # sandloom: allow SANDLOOM-C022 caller owns risk
             valid_after = await revoke_users_tokens_on_commit(
                 holder_ids,
                 reason="role_permission_revoked",

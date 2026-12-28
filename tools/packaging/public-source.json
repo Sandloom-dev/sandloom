@@ -3740,11 +3740,13 @@
     ".agents/skills/sandloom-kernel-map": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
     ".agents/skills/sandloom-infra-map": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
     ".agents/skills/sandloom-plan": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
+    ".agents/skills/writing-tests": "Local agent skill for writing, reviewing, fixing, and speeding up automated tests; not part of the framework's public source.",
     ".claude/skills/sandloom-registries": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
     ".claude/skills/sandloom-ci-map": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
     ".claude/skills/sandloom-kernel-map": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
     ".claude/skills/sandloom-infra-map": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
-    ".claude/skills/sandloom-plan": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source."
+    ".claude/skills/sandloom-plan": "The owner's fleet-agent reference skill (runs tools/agent_reference.py); not part of the framework's public source.",
+    ".claude/skills/writing-tests": "Local agent skill for writing, reviewing, fixing, and speeding up automated tests; not part of the framework's public source."
   },
   "symlinks": {
     "packages/editable/sandloom/sandloom": "../../../src/sandloom",
