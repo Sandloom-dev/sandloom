@@ -424,16 +424,20 @@ def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
     installed = installed_module_packages(rules)
     for file in sorted(rules.modules_path.rglob("*.py")):
         rel_mod = file.relative_to(rules.modules_path)
-        rel = file.relative_to(rules.root) if rules.root in file.parents else file
+        if any(p.startswith(".") for p in rel_mod.parts):
+            continue
         in_kernel = bool(rules.kernel_package) and (
             rel_mod.parts[0] == rules.kernel_package
         )
-        if any(p.startswith(".") for p in rel_mod.parts):
-            continue
-        # One report per imported module (``from m import a, b`` yields m.a, m.b).
-        imports = list(
-            dict.fromkeys(az.parse_imports(file, source_root=rules.source_root))
-        )
+        if in_kernel:
+            if not rules.layers_enabled:
+                continue
+        else:
+            if rel_mod.parts[0] in rules.framework_packages:
+                continue  # framework code above the kernel: import-linter's job
+            if _skip(rel_mod, migrations=True):
+                continue
+        rel = file.relative_to(rules.root) if rules.root in file.parents else file
         try:
             tree = az.parse_file(file)
         except SyntaxError as exc:
@@ -441,22 +445,20 @@ def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
                 Violation("framework-imports", file, f"syntax error: {exc}")
             )
             continue
-        import_lines: dict[str, list[int]] = {}
-        for line, imported, _text in az.import_refs(
+        # One report per imported module (``from m import a, b`` yields m.a, m.b).
+        refs = az.import_refs(
             tree,
             list(file.relative_to(rules.source_root).parts[:-1]),
-        ):
+        )
+        imports = list(dict.fromkeys(imported for _line, imported, _text in refs))
+        if in_kernel:
+            violations += _layer_violations(rules, file, rel, imports)
+            continue
+        import_lines: dict[str, list[int]] = {}
+        for line, imported, _text in refs:
             lines = import_lines.setdefault(imported, [])
             if line not in lines:
                 lines.append(line)
-        if in_kernel:
-            if rules.layers_enabled:
-                violations += _layer_violations(rules, file, rel, imports)
-            continue
-        if rel_mod.parts[0] in rules.framework_packages:
-            continue  # framework code above the kernel: import-linter's job
-        if _skip(rel_mod, migrations=True):
-            continue
         # ``sys.modules['x']`` is an import that never says ``import``: a read the
         # scan can name is judged as one, a read it cannot follow is refused.
         reads, refused = az.sys_modules_reads(tree)
