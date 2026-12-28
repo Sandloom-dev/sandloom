@@ -57,7 +57,11 @@ def test_entry_point_loader_merges_saga_requirements(
 ) -> None:
     from fastapi import FastAPI
 
-    from sandloom.core.descriptors import ModuleDescriptor, ModuleLoadSummary
+    from sandloom.core.descriptors import (
+        ModuleDescriptor,
+        ModuleLoadSummary,
+        module_names,
+    )
     from sandloom.core.facade import CoreFacade
 
     class _Module:
@@ -79,6 +83,9 @@ def test_entry_point_loader_merges_saga_requirements(
             return [_EP()] if group == "sandloom.modules" else []
 
     monkeypatch.setattr(loader.metadata, "entry_points", lambda: _EntryPoints())
+    # importlib.metadata is patched process-wide: the module-name cache filled
+    # meanwhile must not outlive the test (monkeypatch restores the real one).
+    monkeypatch.setattr(module_names, "_cache", None)
     monkeypatch.setattr(
         loader,
         "pending_saga_requirements",
