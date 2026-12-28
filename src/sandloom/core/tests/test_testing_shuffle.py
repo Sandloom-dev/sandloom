@@ -7,6 +7,7 @@ Each case collects a tiny project in a real ``pytest`` subprocess.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -15,6 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+
+from sandloom.core.testing import shuffle
 
 _FILES = {
     f"test_{name}.py": "".join(f"def test_{name}_{i}(): pass\n" for i in range(6))
@@ -237,3 +240,162 @@ def test_a_shard_needs_a_seed_and_a_valid_part(tmp_path: Path, args: list[str]) 
     )
     assert proc.returncode == 4, proc.stdout + proc.stderr
     assert "--sandloom-shard" in proc.stderr
+
+
+def test_deal_balances_by_duration_with_count_tie_break() -> None:
+    files = ["heavy.py", "mid.py", "u1.py", "u2.py", "u3.py", "u4.py"]
+    durations = {
+        "heavy.py": 30.0,
+        "mid.py": 10.0,
+        "u1.py": 0.0,
+        "u2.py": 0.0,
+        "u3.py": 0.0,
+        "u4.py": 0.0,
+    }
+    tie_counts = {
+        "heavy.py": 1,
+        "mid.py": 1,
+        "u1.py": 2,
+        "u2.py": 2,
+        "u3.py": 2,
+        "u4.py": 2,
+    }
+    parts = shuffle._deal(files, durations, 2, tie_counts=tie_counts)
+    assert parts[0] == {"heavy.py"}
+    assert parts[1] == {"mid.py", "u1.py", "u2.py", "u3.py", "u4.py"}
+
+    # Empty durations: tie-breaking by test count distributes evenly like fallback.
+    zero = dict.fromkeys(files, 0.0)
+    even = shuffle._deal(files, zero, 2, tie_counts=dict.fromkeys(files, 1))
+    assert len(even[0]) == 3 and len(even[1]) == 3
+
+
+@pytest.mark.subprocess_probe
+def test_durations_orders_longest_file_first_and_balances_shards(
+    tmp_path: Path,
+) -> None:
+    root = _project(tmp_path / "p")
+    (root / "test_fast_many.py").write_text(
+        "".join(f"def test_fast_{i}(): pass\n" for i in range(12))
+    )
+    (root / "test_slow_one.py").write_text("def test_slow_only(): pass\n")
+    (root / "test_mid.py").write_text("def test_mid_0(): pass\n")
+    durations_file = root / "durations.json"
+    durations_file.write_text(
+        json.dumps(
+            {
+                "./test_slow_one.py": 30.0,
+                "test_mid.py": 12.0,
+                "test_fast_many.py": 1.0,
+                "test_a.py": 0.2,
+                "test_b.py": 0.2,
+                "test_c.py": 0.2,
+                "test_d.py": 0.2,
+            }
+        )
+    )
+    (seeded, out_seeded), (plain, out_plain), (shard1, _), (shard2, _) = _collect_all(
+        root,
+        ["--sandloom-shuffle=5", f"--sandloom-durations={durations_file}"],
+        [f"--sandloom-durations={durations_file}"],
+        [
+            "--sandloom-shuffle=5",
+            f"--sandloom-durations={durations_file}",
+            "--sandloom-shard=1/2",
+        ],
+        [
+            "--sandloom-shuffle=5",
+            f"--sandloom-durations={durations_file}",
+            "--sandloom-shard=2/2",
+        ],
+    )
+    for ids in (seeded, plain):
+        files = list(dict.fromkeys(i.split("::")[0] for i in ids))
+        assert files[:3] == ["test_slow_one.py", "test_mid.py", "test_fast_many.py"]
+    assert f"--sandloom-durations={durations_file}" in out_seeded
+    assert "durations (LPT)" in out_plain
+    # Shards isolate the 30s one-test file on shard 1 and pack the rest on shard 2.
+    s1_files = {i.split("::")[0] for i in shard1}
+    s2_files = {i.split("::")[0] for i in shard2}
+    assert s1_files == {"test_slow_one.py"}
+    assert "test_mid.py" in s2_files and "test_fast_many.py" in s2_files
+    assert not (s1_files & s2_files)
+    assert sorted(shard1 + shard2) == sorted(seeded)
+
+
+@pytest.mark.subprocess_probe
+def test_xdist_respects_lpt_durations_order(tmp_path: Path) -> None:
+    pytest.importorskip("xdist")
+    root = _project(tmp_path / "p")
+    (root / "test_b.py").write_text(
+        "".join(f"def test_b_{i}(): pass\n" for i in range(12))
+    )
+    (root / "test_one_slow.py").write_text("def test_one(): pass\n")
+    (root / "conftest.py").write_text(
+        "from pathlib import Path\n\n"
+        "def pytest_runtest_logstart(nodeid, location):\n"
+        "    with (Path(__file__).parent / 'ran.txt').open('a') as ran:\n"
+        "        ran.write(nodeid.split('::')[0] + '\\n')\n"
+    )
+    durations_file = root / "durations.json"
+    durations_file.write_text(json.dumps({"test_one_slow.py": 45.0, "test_b.py": 0.5}))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "xdist",
+            "-p",
+            "sandloom.core.testing.shuffle",
+            "-n",
+            "1",
+            "--dist",
+            "loadfile",
+            "-q",
+            "--sandloom-shuffle=3",
+            f"--sandloom-durations={durations_file}",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ran = list(dict.fromkeys((root / "ran.txt").read_text().split()))
+    assert ran[0] == "test_one_slow.py"
+
+
+@pytest.mark.subprocess_probe
+@pytest.mark.parametrize(
+    "payload",
+    ["not-json", "[]", '{"a.py": -1}', '{"a.py": true}', '{"a.py": "1.2"}'],
+)
+def test_invalid_durations_file_is_a_usage_error(tmp_path: Path, payload: str) -> None:
+    root = _project(tmp_path / "p")
+    bad = root / "bad.json"
+    bad.write_text(payload)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "sandloom.core.testing.shuffle",
+            "--collect-only",
+            "-q",
+            f"--sandloom-durations={bad}",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 4, proc.stdout + proc.stderr
+    assert "--sandloom-durations" in proc.stderr

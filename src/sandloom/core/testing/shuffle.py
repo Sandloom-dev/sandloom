@@ -28,19 +28,29 @@ fewest tests so far. The N parts of one seed are disjoint and together
 are the whole selection; another seed deals the files differently, so two
 files that never meet in one process under one seed meet under others.
 
+``--sandloom-durations=<json>`` accepts a ``{path: seconds}`` mapping so
+files are ordered longest-processing-time-first (LPT) for xdist and
+``--sandloom-shard`` balances shards by duration instead of test count alone
+(falling back to test count for ties or when no durations file is given).
+
 Imports nothing from the framework: it only reorders the collected items.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import random
 from collections import defaultdict
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 _SEED_KEY = pytest.StashKey[int]()
+_DURATIONS_KEY = pytest.StashKey[dict[str, float] | None]()
 _SHARD_KEY = pytest.StashKey[tuple[int, int, int, int]]()
 #: A file with a test marked this way is handed out first (see above).
 SLOW_MARKER = "slow"
@@ -67,6 +77,68 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "(whole files, balanced by test count) of the shuffled run"
         ),
     )
+    parser.getgroup("sandloom").addoption(
+        "--sandloom-durations",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help=(
+            "optional JSON file mapping test file paths to durations in "
+            "seconds; enables longest-processing-time-first (LPT) ordering "
+            "for xdist and duration-balanced sharding"
+        ),
+    )
+
+
+def _normalize_path(path: str) -> str:
+    return path.replace("\\", "/").removeprefix("./")
+
+
+def _load_durations(raw: str) -> dict[str, float]:
+    path = Path(raw)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise pytest.UsageError(
+            f"--sandloom-durations={raw}: could not read JSON ({exc})"
+        ) from None
+    if not isinstance(data, dict):
+        raise pytest.UsageError(
+            f"--sandloom-durations={raw}: expected a JSON object mapping "
+            "path to seconds"
+        )
+    parsed: dict[str, float] = {}
+    for key, value in data.items():
+        if (
+            not isinstance(key, str)
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise pytest.UsageError(
+                f"--sandloom-durations={raw}: invalid entry {key!r}: {value!r} "
+                "(expected string path -> non-negative finite number)"
+            )
+        parsed[_normalize_path(key)] = float(value)
+    return parsed
+
+
+def _durations(config: pytest.Config) -> dict[str, float] | None:
+    if _DURATIONS_KEY in config.stash:
+        return config.stash[_DURATIONS_KEY]
+    worker_input = getattr(config, "workerinput", None)
+    if worker_input is not None and "sandloom_durations" in worker_input:
+        loaded: dict[str, float] | None = {
+            _normalize_path(k): float(v)
+            for k, v in worker_input["sandloom_durations"].items()
+        }
+        config.stash[_DURATIONS_KEY] = loaded
+        return loaded
+    raw = config.getoption("sandloom_durations", None)
+    loaded = None if raw is None else _load_durations(str(raw))
+    config.stash[_DURATIONS_KEY] = loaded
+    return loaded
 
 
 def _shard(config: pytest.Config) -> tuple[int, int] | None:
@@ -106,8 +178,12 @@ def pytest_configure(config: pytest.Config) -> None:
     if config.pluginmanager.hasplugin("xdist"):
         config.pluginmanager.register(_XdistHooks(), "sandloom-shuffle-xdist")
     _shard(config)
-    if _seed(config) is not None and hasattr(config.option, "loadscopereorder"):
-        # The controller hands out the files in the seeded order (see above).
+    seed = _seed(config)
+    durations = _durations(config)
+    if (seed is not None or durations is not None) and hasattr(
+        config.option, "loadscopereorder"
+    ):
+        # The controller hands out the files in the seeded / LPT order (see above).
         config.option.loadscopereorder = False
 
 
@@ -119,16 +195,57 @@ class _XdistHooks:
         seed = _seed(node.config)
         if seed is not None:
             node.workerinput["sandloom_shuffle_seed"] = seed
+        durations = _durations(node.config)
+        if durations is not None:
+            node.workerinput["sandloom_durations"] = durations
 
 
 def pytest_report_header(config: pytest.Config) -> str | None:
     seed = _seed(config)
-    if seed is None:
+    durations = _durations(config)
+    if seed is None and durations is None:
         return None
+    parts: list[str] = []
+    if seed is not None:
+        parts.append(f"seed {seed}")
+    if durations is not None:
+        parts.append("durations (LPT)")
     shard = _shard(config)
-    return f"sandloom-shuffle: seed {seed}" + (
-        "" if shard is None else f", shard {shard[0]}/{shard[1]}"
-    )
+    if shard is not None:
+        parts.append(f"shard {shard[0]}/{shard[1]}")
+    return "sandloom-shuffle: " + ", ".join(parts)
+
+
+def _order_files(
+    by_file: Mapping[str, list[pytest.Item]],
+    *,
+    seed: int | None,
+    durations: Mapping[str, float] | None,
+) -> tuple[list[str], dict[str, float] | None]:
+    slow = {
+        name
+        for name, tests in by_file.items()
+        if any(t.get_closest_marker(SLOW_MARKER) is not None for t in tests)
+    }
+    if durations is not None:
+        weights = {name: durations.get(_normalize_path(name), 0.0) for name in by_file}
+        if seed is not None:
+            return (
+                sorted(
+                    by_file, key=lambda n: (-weights[n], n not in slow, _rank(seed, n))
+                ),
+                weights,
+            )
+        original_order = {name: idx for idx, name in enumerate(by_file)}
+        return (
+            sorted(
+                by_file, key=lambda n: (-weights[n], n not in slow, original_order[n])
+            ),
+            weights,
+        )
+    if seed is not None:
+        return sorted(by_file, key=lambda n: (n not in slow, _rank(seed, n))), None
+    return list(by_file), None
 
 
 @pytest.hookimpl(trylast=True)
@@ -136,23 +253,21 @@ def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
     seed = _seed(config)
-    if seed is None:
+    durations = _durations(config)
+    if seed is None and durations is None:
         return
     by_file: dict[str, list[pytest.Item]] = defaultdict(list)
     for item in items:
         by_file[item.nodeid.split("::", 1)[0]].append(item)
-    slow = {
-        name
-        for name, tests in by_file.items()
-        if any(t.get_closest_marker(SLOW_MARKER) is not None for t in tests)
-    }
-    files = sorted(by_file, key=lambda n: (n not in slow, _rank(seed, n)))
+    files, weights = _order_files(by_file, seed=seed, durations=durations)
     shard = _shard(config)
     if shard is not None:
         index, total = shard
-        kept = _deal(files, {name: len(by_file[name]) for name in files}, total)[
-            index - 1
-        ]
+        counts = {name: len(by_file[name]) for name in files}
+        if weights is not None:
+            kept = _deal(files, weights, total, tie_counts=counts)[index - 1]
+        else:
+            kept = _deal(files, counts, total)[index - 1]
         dropped = [i for name in files if name not in kept for i in by_file[name]]
         if dropped:
             config.hook.pytest_deselected(items=dropped)
@@ -163,21 +278,36 @@ def pytest_collection_modifyitems(
             len(items),
         )
         files = [name for name in files if name in kept]
-    shuffled: list[pytest.Item] = []
+    reordered: list[pytest.Item] = []
     for name in files:
-        shuffled.extend(sorted(by_file[name], key=lambda i: _rank(seed, i.nodeid)))
-    items[:] = shuffled
+        if seed is not None:
+            reordered.extend(sorted(by_file[name], key=lambda i: _rank(seed, i.nodeid)))
+        else:
+            reordered.extend(by_file[name])
+    items[:] = reordered
 
 
-def _deal(files: list[str], sizes: dict[str, int], total: int) -> list[set[str]]:
-    """Deal ``files`` (already in their seeded order) to ``total`` parts, each
-    to the part with the fewest tests so far (the lowest index on a tie)."""
+def _deal(
+    files: list[str],
+    sizes: Mapping[str, int | float],
+    total: int,
+    *,
+    tie_counts: Mapping[str, int] | None = None,
+) -> list[set[str]]:
+    """Deal ``files`` (already in their seeded / LPT order) to ``total`` parts,
+    each to the part with the smallest load so far (fewest tests then lowest
+    index on a tie when ``tie_counts`` is given, else lowest index)."""
     parts: list[set[str]] = [set() for _ in range(total)]
+    loads = [0.0] * total
     counts = [0] * total
     for name in files:
-        smallest = counts.index(min(counts))
+        if tie_counts is None:
+            smallest = min(range(total), key=lambda i: (loads[i], i))
+        else:
+            smallest = min(range(total), key=lambda i: (loads[i], counts[i], i))
+            counts[smallest] += tie_counts[name]
         parts[smallest].add(name)
-        counts[smallest] += sizes[name]
+        loads[smallest] += float(sizes[name])
     return parts
 
 
@@ -192,10 +322,15 @@ def pytest_terminal_summary(
     terminalreporter: pytest.TerminalReporter, config: pytest.Config
 ) -> None:
     seed = _seed(config)
+    durations_raw = config.getoption("sandloom_durations", None)
     if seed is None:
+        if durations_raw is not None:
+            terminalreporter.write_line("sandloom-shuffle: durations (LPT)")
         return
     shard = _shard(config)
     replay = f"--sandloom-shuffle={seed}"
+    if durations_raw is not None:
+        replay += f" --sandloom-durations={durations_raw}"
     if shard is not None:
         replay += f" --sandloom-shard={shard[0]}/{shard[1]}"
         if _SHARD_KEY in config.stash:

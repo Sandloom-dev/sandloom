@@ -17,7 +17,12 @@ in ANOTHER run. The harness therefore:
   clear message instead (:func:`check_headroom`);
 * caps ``pytest -n auto`` to the workers the headroom affords
   (:func:`affordable_workers`), keeping :data:`SUBPROCESS_RESERVE` free for
-  the multi-process suites (split conformance boots up to that many).
+  the multi-process suites (split conformance boots up to that many). Fast
+  runs that select no ``slow`` / ``e2e`` subprocess suites may disable that
+  reserve (:data:`RESERVE_SUBPROCESS_ENV` / ``reserve_subprocess=False``), and
+  pure unit / architecture runs that open no PostgreSQL connections may bypass
+  the database cap altogether (:data:`NO_DATABASE_ENV` /
+  ``needs_database=False``).
 
 ``SANDLOOM_TEST_SKIP_CONNECTION_CHECK=1`` disables the check (not the profile).
 
@@ -35,6 +40,13 @@ from sandloom.core.migrations.pg_sync import psycopg2
 from sandloom.core.url_split import split_url
 
 SKIP_ENV = "SANDLOOM_TEST_SKIP_CONNECTION_CHECK"
+#: Set to ``0`` / ``false`` / ``no`` on fast runs that select no ``slow`` or
+#: ``e2e`` multi-process suites so :data:`SUBPROCESS_RESERVE` is not held back.
+RESERVE_SUBPROCESS_ENV = "SANDLOOM_TEST_RESERVE_SUBPROCESS"
+#: Set to ``1`` / ``true`` / ``yes`` on pure unit / architecture / fake runs
+#: that open no PostgreSQL connections so ``affordable_workers`` returns the
+#: full requested CPU worker count without probing the server.
+NO_DATABASE_ENV = "SANDLOOM_TEST_NO_DB"
 
 #: The production defaults of the pool settings (``sandloom.core.config.settings``;
 #: mirrored here so this module never imports the settings — a test pins them).
@@ -164,15 +176,44 @@ def check_headroom(
     )
 
 
+def _flag(raw: str | None, *, default: bool) -> bool:
+    """Parse an env boolean flag, returning ``default`` when empty or unknown."""
+    value = (raw or "").strip().lower()
+    if value in {"1", "true", "yes"}:
+        return True
+    if value in {"0", "false", "no"}:
+        return False
+    return default
+
+
 def affordable_workers(
-    requested: int, database_url: str, env: Mapping[str, str] | None = None
+    requested: int,
+    database_url: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    reserve_subprocess: bool | None = None,
+    needs_database: bool | None = None,
 ) -> int:
-    """``requested`` xdist workers capped to what the server can take."""
-    room = server_headroom(database_url) if database_url else None
+    """``requested`` xdist workers capped to what the server can take.
+
+    Pass ``needs_database=False`` (or set :data:`NO_DATABASE_ENV`) for pure
+    unit / architecture / fake runs that open no PostgreSQL connections.
+    Pass ``reserve_subprocess=False`` (or set :data:`RESERVE_SUBPROCESS_ENV`
+    to ``0``) for fast runs that select no ``slow`` / ``e2e`` subprocess suites.
+    """
+    values = os.environ if env is None else env
+    if needs_database is None:
+        needs_database = not _flag(values.get(NO_DATABASE_ENV), default=False)
+    if not needs_database or not database_url:
+        return requested
+    room = server_headroom(database_url)
     if room is None:
         return requested
-    per_worker = process_connection_need(env)
-    fits = (room.free - SUBPROCESS_RESERVE) // max(1, per_worker)
+    if reserve_subprocess is None:
+        reserve_subprocess = _flag(values.get(RESERVE_SUBPROCESS_ENV), default=True)
+    reserve = SUBPROCESS_RESERVE if reserve_subprocess else 0
+    per_worker = process_connection_need(values)
+    fits = (room.free - reserve) // max(1, per_worker)
     return max(1, min(requested, fits))
 
 
@@ -180,6 +221,8 @@ __all__ = [
     "AD_HOC_RESERVE",
     "ConnectionBudgetError",
     "Headroom",
+    "NO_DATABASE_ENV",
+    "RESERVE_SUBPROCESS_ENV",
     "SETTINGS_DEFAULTS",
     "SKIP_ENV",
     "SUBPROCESS_RESERVE",
