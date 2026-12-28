@@ -58,6 +58,7 @@ class InfraRegistry:
             refuse_development_only=lambda cfg, reg: self._refuse_development_only(
                 cfg, reg
             ),
+            provider_lookup=lambda capability, name: self.provider(capability, name),
         )
 
     @property

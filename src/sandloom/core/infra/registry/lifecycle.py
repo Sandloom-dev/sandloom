@@ -87,10 +87,12 @@ class ProviderLifecycle:
         catalog: DriverCatalog,
         config_state: ConfigState,
         refuse_development_only: Callable[[InstanceConfig, DriverRegistration], None],
+        provider_lookup: Callable[[str, str], InfraProvider] | None = None,
     ) -> None:
         self._catalog = catalog
         self._config_state = config_state
         self._refuse_development_only = refuse_development_only
+        self._provider_lookup = provider_lookup
         # (capability, instance_name) -> built provider (lazy cache)
         self.providers: dict[tuple[str, str], InfraProvider] = {}
         self.retired_providers: list[InfraProvider] = []
@@ -240,7 +242,7 @@ class ProviderLifecycle:
                 f"written for {version}",
                 fix="align the CapabilityRef with the capability's major version",
             )
-        provider = self.provider(capability, name)
+        provider = (self._provider_lookup or self.provider)(capability, name)
         if contract is not None and not isinstance(provider, contract):
             raise ProviderContractError(
                 f"{capability}/{name} provider {type(provider).__name__} does "
@@ -259,7 +261,7 @@ class ProviderLifecycle:
 
         async def probe(capability: str, name: str) -> tuple[str, HealthResult]:
             try:
-                provider = self.provider(capability, name)
+                provider = (self._provider_lookup or self.provider)(capability, name)
                 result = await asyncio.wait_for(
                     provider.health(),
                     timeout=_current_settings().health_check_timeout_seconds,
@@ -325,7 +327,7 @@ class ProviderLifecycle:
             problem = self._config_state.unavailable(capability, name)
             if problem is not None:
                 raise problem
-            provider = self.provider(capability, name)
+            provider = (self._provider_lookup or self.provider)(capability, name)
             await provider.aopen()
         except DriverUnavailableError as exc:
             # An installation fact, not reachability: the message says what
