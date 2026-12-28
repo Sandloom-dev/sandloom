@@ -49,11 +49,14 @@ from sqlalchemy import (
     Integer,
     MetaData,
     Table,
+    bindparam,
     delete,
     event,
     func,
     insert,
+    literal,
     select,
+    union_all,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -116,6 +119,13 @@ class _Backend:
     channel: str
     ref: str
     serial: bool
+    insert_stmt: Any = None
+    read_ids_stmt: Any = None
+    snapshot_stmt: Any = None
+    delete_table_stmt: Any = None
+    delete_outbox_stmt: Any = None
+    delete_claims_stmt: Any = None
+    _read_only_factory: Callable[[], SQLAlchemyUnitOfWork] | None = None
     ran: list[str] = field(default_factory=list)
     #: the items of the events the bus got, in order
     published: list[int] = field(default_factory=list)
@@ -125,27 +135,32 @@ class _Backend:
         return self.core.get_service(self.ref)
 
     def read_only_factory(self) -> Callable[[], SQLAlchemyUnitOfWork]:
-        engine = self.provider.engine
-        maker = async_sessionmaker(
-            bind=engine.execution_options(
-                **transaction_options_for(engine, read_only=True, snapshot=None)
-            ),
-            expire_on_commit=False,
-        )
-        return lambda: SQLAlchemyUnitOfWork(session_factory=maker)
+        if self._read_only_factory is None:
+            engine = self.provider.engine
+            maker = async_sessionmaker(
+                bind=engine.execution_options(
+                    **transaction_options_for(engine, read_only=True, snapshot=None)
+                ),
+                expire_on_commit=False,
+            )
+            self._read_only_factory = lambda: SQLAlchemyUnitOfWork(
+                session_factory=maker
+            )
+        return self._read_only_factory
 
 
 def _items_provider(backend: _Backend) -> type:
-    table, channel, ref, ran = backend.table, backend.channel, backend.ref, backend.ran
+    channel, ran = backend.channel, backend.ran
+    insert_stmt, snapshot_stmt = backend.insert_stmt, backend.snapshot_stmt
 
     class Items:
         """Commands write a row, publish and queue a callback; reads report
-        what is committed."""
+        what is committed in one read-only snapshot."""
 
         @classmethod
         @contract_method(command=True, idempotency_key="operation_key")
         async def add(cls, item: int, operation_key: str) -> int:
-            await db().execute(insert(table).values(id=item))
+            await db().execute(insert_stmt, {"id": item})
             await publish_event(channel, {"item": item})
             await on_commit(lambda: ran.append(f"call {item}"))
             return item
@@ -153,41 +168,24 @@ def _items_provider(backend: _Backend) -> type:
         @classmethod
         @contract_method(command=True, idempotency_key="operation_key")
         async def fail(cls, item: int, operation_key: str) -> int:
-            await db().execute(insert(table).values(id=item))
+            await db().execute(insert_stmt, {"id": item})
             raise LookupError("the provider failed")
 
         @classmethod
         @contract_method
-        async def ids(cls) -> list[int]:
-            rows = await db().execute(select(table.c.id).order_by(table.c.id))
-            return [int(i) for i in rows.scalars()]
-
-        @classmethod
-        @contract_method
-        async def effects(cls) -> list[int]:
-            outbox = await db().execute(
-                select(func.count())
-                .select_from(OutboxMessage)
-                .where(OutboxMessage.channel == channel)
-            )
-            claims = await db().execute(
-                select(func.count())
-                .select_from(ContractCommandRecord)
-                .where(ContractCommandRecord.contract.startswith(ref))
-            )
-            delivered = await db().execute(
-                select(func.count())
-                .select_from(OutboxMessage)
-                .where(
-                    OutboxMessage.channel == channel,
-                    OutboxMessage.delivered_at.is_not(None),
-                )
-            )
-            return [
-                int(outbox.scalar_one()),
-                int(claims.scalar_one()),
-                int(delivered.scalar_one()),
-            ]
+        async def snapshot(cls) -> tuple[list[int], int, int, int]:
+            rows = await db().execute(snapshot_stmt)
+            ids: list[int] = []
+            outbox = claims = delivered = 0
+            for tag, a, b in rows:
+                if tag == 0:
+                    ids.append(int(a))
+                elif tag == 1:
+                    outbox, delivered = int(a), int(b)
+                else:
+                    claims = int(a)
+            ids.sort()
+            return ids, outbox, claims, delivered
 
     return Items
 
@@ -217,14 +215,35 @@ async def _open_backend(url: str) -> _Backend:
         await conn.run_sync(table.metadata.create_all)
     facade = CoreFacade(app=FastAPI())
     facade.database = lambda name="default": provider  # type: ignore[method-assign]
+    channel = f"nesting{run}.item.added.v1"
+    ref = f"nesting{run}.items.v1"
+    snapshot_stmt = union_all(
+        select(literal(0), table.c.id, literal(0)),
+        select(literal(1), func.count(), func.count(OutboxMessage.delivered_at))
+        .select_from(OutboxMessage)
+        .where(OutboxMessage.channel == channel),
+        select(literal(2), func.count(), literal(0))
+        .select_from(ContractCommandRecord)
+        .where(ContractCommandRecord.contract.startswith(ref)),
+    )
     backend = _Backend(
         provider=provider,
         core=facade,
         table=table,
-        channel=f"nesting{run}.item.added.v1",
-        ref=f"nesting{run}.items.v1",
+        channel=channel,
+        ref=ref,
         # the oracle's expectation comes from the database, not the code
         serial=url.startswith("sqlite"),
+        insert_stmt=insert(table).values(id=bindparam("id")),
+        read_ids_stmt=select(table.c.id),
+        snapshot_stmt=snapshot_stmt,
+        delete_table_stmt=delete(table),
+        delete_outbox_stmt=delete(OutboxMessage).where(
+            OutboxMessage.channel == channel
+        ),
+        delete_claims_stmt=delete(ContractCommandRecord).where(
+            ContractCommandRecord.contract.startswith(ref)
+        ),
     )
     facade.register_service(backend.ref, _items_provider(backend))
     facade.set_event_bus(_RecordingBus(backend))
@@ -395,6 +414,12 @@ class _Driver:
 
 
 def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
+    insert_stmt = backend.insert_stmt
+    read_ids_stmt = backend.read_ids_stmt
+    delete_table_stmt = backend.delete_table_stmt
+    delete_outbox_stmt = backend.delete_outbox_stmt
+    delete_claims_stmt = backend.delete_claims_stmt
+
     class NestedUnits(RuleBasedStateMachine):
         def __init__(self) -> None:
             super().__init__()
@@ -402,6 +427,8 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
             self.oracle = _Oracle(serial=backend.serial)
             self.units: list[Any] = []
             self.next_id = 1
+            self._undrained = False
+            self._db_dirty = True
             backend.ran.clear()
             backend.published.clear()
 
@@ -423,10 +450,10 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
                 session = await unit.__aenter__()
                 self.units.append(unit)
                 if kind == "writer that writes":
-                    await session.execute(insert(backend.table).values(id=item))
+                    await session.execute(insert_stmt, {"id": item})
                 if writable:
                     return None
-                rows = await session.execute(select(backend.table.c.id))
+                rows = await session.execute(read_ids_stmt)
                 return sorted(int(i) for i in rows.scalars())
 
             seen = self.run(job)
@@ -435,12 +462,15 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
             if kind == "writer that writes":
                 top.rows.append(item)
                 self.oracle.touch(top)
+                self._db_dirty = True
             if not writable:  # a read-only unit sees what is committed
                 assert seen == sorted(self.oracle.committed.rows)
 
         @precondition(lambda self: self.units)
         @rule(commit=st.booleans())
         def close_unit(self, commit: bool) -> None:
+            was_read = self.oracle.stack[-1].kind == "read"
+            prev_outbox = len(self.oracle.committed.outbox)
             unit = self.units.pop()
 
             async def job() -> None:
@@ -452,6 +482,10 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
 
             self.run(job)
             self.oracle.close(commit=commit)
+            if not was_read:
+                if len(self.oracle.committed.outbox) > prev_outbox:
+                    self._undrained = True
+                self._db_dirty = True
 
         # -- work in the innermost writing unit ---------------------------
 
@@ -462,10 +496,11 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
         @rule()
         def write_row(self) -> None:
             item = self._id()
-            self.run(lambda: db().execute(insert(backend.table).values(id=item)))
+            self.run(lambda: db().execute(insert_stmt, {"id": item}))
             top = self.oracle.stack[-1]
             top.rows.append(item)
             self.oracle.touch(top)
+            self._db_dirty = True
 
         @precondition(lambda self: self._top_writes())
         @rule()
@@ -480,6 +515,7 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
             top = self.oracle.stack[-1]
             top.outbox.append(item)
             self.oracle.touch(top)
+            self._db_dirty = True
 
         @precondition(lambda self: self._top_writes())
         @rule()
@@ -492,10 +528,14 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
 
         @rule()
         def call_command(self) -> None:
+            prev_outbox = len(self.oracle.committed.outbox)
             item = self._id()
             self.run(lambda: backend.items.add(item, operation_key=f"k-{item}"))
             into = self.oracle.call()
             into.take(_Layer("call", [item], [item], 1, [f"call {item}"]))
+            if len(self.oracle.committed.outbox) > prev_outbox:
+                self._undrained = True
+            self._db_dirty = True
 
         @rule()
         def call_failing_command(self) -> None:
@@ -506,10 +546,12 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
                     await backend.items.fail(item, operation_key=f"k-{item}")
 
             self.run(job)  # rolled back to its savepoint, or its own rollback
+            self._db_dirty = True
 
         @precondition(lambda self: self._top_writes())
         @rule(release=st.booleans())
         def savepoint_around_call(self, release: bool) -> None:
+            prev_outbox = len(self.oracle.committed.outbox)
             item = self._id()
 
             async def job() -> None:
@@ -528,16 +570,21 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
             into = self.oracle.call()
             if into is self.oracle.committed or release:
                 into.take(effect)
+            if len(self.oracle.committed.outbox) > prev_outbox:
+                self._undrained = True
+            self._db_dirty = True
 
         # -- what the oracle predicts -------------------------------------
 
         @invariant()
         def committed_state_matches(self) -> None:
             drained = not self.oracle.lock_held()
-            if drained:
+            if not self._db_dirty and not (drained and self._undrained):
+                return
+            if drained and self._undrained:
                 self.run.drain()
-            ids = self.run(lambda: backend.items.ids())
-            outbox, claims, delivered = self.run(lambda: backend.items.effects())
+                self._undrained = False
+            ids, outbox, claims, delivered = self.run(lambda: backend.items.snapshot())
             committed = self.oracle.committed
             assert ids == sorted(committed.rows)
             assert (outbox, claims) == (len(committed.outbox), committed.claims)
@@ -548,6 +595,7 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
             if drained:  # each committed event was dispatched after its COMMIT
                 assert published == Counter(committed.outbox)
                 assert delivered == outbox
+            self._db_dirty = False
 
         @invariant()
         def callbacks_ran_exactly_once(self) -> None:
@@ -570,29 +618,33 @@ def _machine(backend: _Backend, loop: asyncio.AbstractEventLoop) -> type:
             self.run(job)
 
         def teardown(self) -> None:
+            verified = False
             try:
                 if self.run.task.done() or self.run.broken:
                     self._abandon_units()
                     return
                 while self.units:
                     self.close_unit(commit=False)
+                self._db_dirty = True
                 self.committed_state_matches()
                 self.callbacks_ran_exactly_once()
+                verified = True
             finally:
+                committed = self.oracle.committed
+                need_rows = not verified or bool(committed.rows)
+                need_outbox = not verified or bool(committed.outbox)
+                need_claims = not verified or bool(committed.claims)
 
                 async def clean() -> None:
+                    if not (need_rows or need_outbox or need_claims):
+                        return
                     async with db_session() as session:
-                        await session.execute(delete(backend.table))
-                        await session.execute(
-                            delete(OutboxMessage).where(
-                                OutboxMessage.channel == backend.channel
-                            )
-                        )
-                        await session.execute(
-                            delete(ContractCommandRecord).where(
-                                ContractCommandRecord.contract.startswith(backend.ref)
-                            )
-                        )
+                        if need_rows:
+                            await session.execute(delete_table_stmt)
+                        if need_outbox:
+                            await session.execute(delete_outbox_stmt)
+                        if need_claims:
+                            await session.execute(delete_claims_stmt)
 
                 try:
                     self.run(clean)
