@@ -6,18 +6,20 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sandloom.sdk.data import WallClock, conflict_insert, open_uow
 from sandloom.sdk.infra import settings
 from sandloom.sdk.module import HealthResult
 from sandloom_billing.models import (
-    INTENT_PENDING,
-    INTENT_REVOKED,
     BillingReconcilerRun,
     OperationIntent,
 )
+from sandloom_billing.models.intent import OPEN_COMPENSATIONS_WHERE
+
+# sandloom: raw-sql the partial index's own predicate, shared with the model
+_OPEN_COMPENSATIONS_PREDICATE = text(OPEN_COMPENSATIONS_WHERE)
 
 RECONCILER_JOB = "reconcile_operation_intents"
 RECONCILER_HEALTH_CHECK = "billing_reconciler"
@@ -106,10 +108,10 @@ async def _compensations() -> tuple[int, int]:
     # ``IntentReconciler`` (stale pending checkout completed without an issued
     # URL) and ``webhook_service`` (unauthorized completion / grant refusal)
     # set ``status = 'revoked'`` and ``followup_at`` with
-    # ``reconcile_attempts = 0`` and ``psp_expired_at IS NULL``. Covering this
-    # probe without hiding those rows needs a partial index migration on
-    # ``(reconcile_error IS NOT NULL OR followup_at IS NOT NULL) WHERE status
-    # IN ('pending', 'revoked') AND psp_expired_at IS NULL``.
+    # ``reconcile_attempts = 0`` and ``psp_expired_at IS NULL``. Filters with
+    # ``_OPEN_COMPENSATIONS_PREDICATE`` (literal SQL shared with
+    # ``ix_billing_intents_open_compensations``) so PostgreSQL matches the
+    # partial index even under generic prepared-statement plans.
     async with open_uow() as db:
         failed, followups = (
             await db.execute(
@@ -119,10 +121,7 @@ async def _compensations() -> tuple[int, int]:
                         OperationIntent.followup_at.is_(None),
                     ),
                     func.count().filter(OperationIntent.followup_at.is_not(None)),
-                ).where(
-                    OperationIntent.status.in_((INTENT_PENDING, INTENT_REVOKED)),
-                    OperationIntent.psp_expired_at.is_(None),
-                )
+                ).where(_OPEN_COMPENSATIONS_PREDICATE)
             )
         ).one()
     return int(failed), int(followups)
