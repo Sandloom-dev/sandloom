@@ -22,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from sandloom.core.archcheck import analyzers, load_rules, run_checks
-from sandloom.core.archcheck.analyzers import find_cursor_listeners
+from sandloom.core.archcheck import load_rules, run_checks
+from sandloom.core.archcheck.analyzers import _ast, find_cursor_listeners
 from sandloom.core.archcheck.runner import RULES
 from sandloom.core.error_codes import CATALOGUE
 
@@ -483,13 +483,13 @@ def test_a_sibling_is_read_once_for_every_file_that_imports_it(
         },
     )
     reads: list[str] = []
-    real = analyzers.parse_file
+    real = _ast.parse_file
 
     def counting(path: Path) -> ast.AST:
         reads.append(path.name)
         return real(path)
 
-    monkeypatch.setattr(analyzers, "parse_file", counting)
+    monkeypatch.setattr(_ast, "parse_file", counting)
     assert find_cursor_listeners(package / "one.py")
     assert find_cursor_listeners(package / "two.py")
     assert reads.count("helper.py") == 1, reads
@@ -532,14 +532,14 @@ def test_a_failure_that_is_not_an_unreadable_sibling_is_not_swallowed(
         tmp_path,
         {"helper.py": _HELPER, "service.py": "from .helper import ev\n\n" + _USE},
     )
-    real = analyzers.parse_file
+    real = _ast.parse_file
 
     def parse(path: Path) -> ast.AST:
         if path.name == "helper.py":
             raise RuntimeError("not a read error of the sibling")
         return real(path)
 
-    monkeypatch.setattr(analyzers, "parse_file", parse)
+    monkeypatch.setattr(_ast, "parse_file", parse)
     with pytest.raises(RuntimeError, match="not a read error"):
         find_cursor_listeners(package / "service.py")
 
