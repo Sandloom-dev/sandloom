@@ -25,6 +25,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 import sandloom.core.sql_alchemy.portable as portable
+import sandloom.core.sql_alchemy.portable_dialect as portable_dialect
 from sandloom.core.descriptors import CapabilityRequirement, ModuleDescriptor
 from sandloom.core.drivers import sqlalchemy_database as driver
 from sandloom.core.drivers.sql_dialects import POSTGRESQL, SQLITE, SqliteSql
@@ -150,7 +151,7 @@ class _Older(SqliteSql):
 def test_a_renderer_without_it_refuses_it_naming_the_feature(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(portable, "sql_dialect", lambda _name: _Older())
+    monkeypatch.setattr(portable_dialect, "sql_dialect", lambda _name: _Older())
     _, items = _tables()
     with pytest.raises(UnsupportedSqlForm, match="list_aggregates") as refused:
         _sql(sa.select(aggregate_list(items.c.code)), LITE)
@@ -198,6 +199,7 @@ def test_a_module_needing_it_is_refused_at_startup_where_the_renderer_lacks_it(
     url = "sqlite+aiosqlite:///never-opened-slice10.db"
     _preflight_capabilities(_core(url), desc)  # the built-in renderer has it
     monkeypatch.setattr(portable, "sql_dialect", lambda _name: _Older())
+    monkeypatch.setattr(portable_dialect, "sql_dialect", lambda _name: _Older())
     with pytest.raises(DatabaseFeatureMissing, match="list_aggregates"):
         _preflight_capabilities(_core(url), desc)
 
