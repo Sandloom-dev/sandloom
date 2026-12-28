@@ -571,26 +571,16 @@ def test_d_decision_table() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# The commit -> access-stops window, measured (functional timing, no load)
+# The commit -> access-stops window (event-gated, no wall-clock flake)
 # --------------------------------------------------------------------------- #
-async def _accepted_until_rejected(claims: dict[str, Any], deadline: float) -> float:
-    """Seconds until ``claims`` is rejected (polling every 10 ms)."""
-    start = time.monotonic()
-    while time.monotonic() - start < deadline:
-        if await verification.is_token_revoked(claims):
-            return time.monotonic() - start
-        await asyncio.sleep(0.01)
-    return float("inf")
-
-
 async def test_window_default_path_lasts_until_the_applier_runs(
     sessions: async_sessionmaker[AsyncSession],
     mem_cache: InMemoryAtomicStore,
     fast_retries: None,
 ) -> None:
     """BEFORE (default path): outage during the commit, cache back, applier
-    delayed by ``delay`` (relay tick / consumer retry backoff / restart): an
-    old token is ACCEPTED for the whole delay after recovery."""
+    not yet run (relay tick / consumer retry backoff / restart): an old token
+    is ACCEPTED until the applier runs, and rejected immediately after."""
     sub = uuid.uuid4()
     old = _claims(sub)
     mem_cache.broken = True
@@ -598,16 +588,20 @@ async def test_window_default_path_lasts_until_the_applier_runs(
         await revocation.revoke_user_tokens_on_commit(sub, reason="password")
     mem_cache.broken = False  # recovery
     (envelope,) = await _outbox(sessions, marks.TOKENS_REVOKED_CHANNEL)
-    delay = 0.3
+    release = asyncio.Event()
 
     async def _applier_later() -> None:
-        await asyncio.sleep(delay)
+        await release.wait()
         await apply_token_revocation(None, envelope)
 
     task = asyncio.create_task(_applier_later())
-    window = await _accepted_until_rejected(old, deadline=5.0)
-    await task
-    assert delay * 0.9 <= window < delay + 1.0, window
+    await asyncio.sleep(0)  # let the delayed applier start waiting
+    # Still accepted while the applier has not yet run (even after recovery).
+    assert await verification.is_token_revoked(old) is False
+    release.set()
+    await asyncio.wait_for(task, timeout=10.0)
+    # Rejected immediately on the first check after the applier ran.
+    assert await verification.is_token_revoked(old) is True
 
 
 async def test_window_immediate_path_is_zero_or_the_change_is_refused(

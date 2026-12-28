@@ -31,10 +31,6 @@ fault switches) lives in process memory, so every topology starts clean; each
 gets its own user ids, so a revocation mark in the shared Redis never reaches
 another topology.
 
-The open gaps of validation §1.2 are strict ``xfail`` tests asserting the
-guarantee, each naming the task that closes it: when it is fixed the xpass
-fails the run, and that task turns the test into an ordinary one.
-
 Skips without PostgreSQL / Redis — unless ``SANDLOOM_E2E_REQUIRED=1`` (CI). The
 ``kernel-without-batteries`` CI job runs it with no module package importable.
 """

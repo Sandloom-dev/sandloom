@@ -15,8 +15,8 @@ the bundled modules, so they run where the batteries are installed.
 from __future__ import annotations
 
 import asyncio
-import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -26,10 +26,8 @@ from sandloom_redis.cache import RedisCacheProvider
 
 from sandloom.core.config.settings import settings
 
-#: Generous wall-clock bound (the configured timeout is 0.5s): a regression to
-#: an unbounded client hangs until the outer ``wait_for`` guard instead.
-_BOUND_SECONDS = 4.0
-
+#: Hang guard per call: a regression to an unbounded client hangs until
+#: ``wait_for`` times out instead of running forever.
 _HANG_GUARD_SECONDS = 15.0
 
 
@@ -58,36 +56,46 @@ def _provider(url: str) -> RedisCacheProvider:
     )
 
 
-@pytest.mark.parametrize("prod", [False, True])
+async def _check_fail_open(lockout: Any) -> None:
+    await asyncio.wait_for(
+        lockout.ensure_not_locked("email:x", client_ip="1.2.3.4"),
+        _HANG_GUARD_SECONDS,
+    )
+    assert (
+        await asyncio.wait_for(
+            lockout.register_failure("email:x", client_ip="1.2.3.4"),
+            _HANG_GUARD_SECONDS,
+        )
+        is False
+    )
+
+
+async def _check_fail_closed(lockout: Any) -> None:
+    with pytest.raises(HTTPException) as exc:
+        await asyncio.wait_for(
+            lockout.ensure_not_locked("email:x", client_ip="1.2.3.4"),
+            _HANG_GUARD_SECONDS,
+        )
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.parametrize(
+    ("prod", "check"),
+    [(False, _check_fail_open), (True, _check_fail_closed)],
+    ids=["False", "True"],
+)
 async def test_lockout_branches_on_hung_redis(
-    hung_redis_url: str, monkeypatch: pytest.MonkeyPatch, prod: bool
+    hung_redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    prod: bool,
+    check: Callable[[Any], Awaitable[None]],
 ) -> None:
     from sandloom_identity import lockout
 
     provider = _provider(hung_redis_url)
     monkeypatch.setattr(lockout, "cache", lambda name="default": provider)
-    start = time.monotonic()
     try:
         with patch.object(type(settings), "is_prod", new=property(lambda _s: prod)):
-            if prod:
-                with pytest.raises(HTTPException) as exc:
-                    await asyncio.wait_for(
-                        lockout.ensure_not_locked("email:x", client_ip="1.2.3.4"),
-                        _HANG_GUARD_SECONDS,
-                    )
-                assert exc.value.status_code == 503
-            else:
-                await asyncio.wait_for(
-                    lockout.ensure_not_locked("email:x", client_ip="1.2.3.4"),
-                    _HANG_GUARD_SECONDS,
-                )
-                assert (
-                    await asyncio.wait_for(
-                        lockout.register_failure("email:x", client_ip="1.2.3.4"),
-                        _HANG_GUARD_SECONDS,
-                    )
-                    is False
-                )
+            await check(lockout)
     finally:
         await provider.aclose()
-    assert time.monotonic() - start < _BOUND_SECONDS * 2

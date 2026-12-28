@@ -411,7 +411,7 @@ def check_run(
     if not celery and got.kind != "refused":
         assert not probe["celery_imported"], f"{run.subset} imported celery: {context}"
     assert run.help_returncode == 0, f"{run.subset}: sandloom --help\n{run.help_output}"
-    assert "Usage" in run.help_output or "usage" in run.help_output, run.help_output
+    assert "usage: sandloom" in run.help_output, run.help_output
 
 
 def subset_id(subset: Sequence[str]) -> str:
