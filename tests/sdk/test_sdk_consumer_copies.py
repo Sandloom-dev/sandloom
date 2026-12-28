@@ -502,10 +502,12 @@ def _app_plan(tree: dict[str, Any], source: str) -> list[cc.Planned]:
 
 
 def _no_provider_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sandloom.core.cli.consumer_copies import planner
+
     def fail(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("a provider was looked up although no stub is missing")
 
-    monkeypatch.setattr(cc, "importable_providers", fail)
+    monkeypatch.setattr(planner, "importable_providers", fail)
 
 
 def test_an_application_stub_is_planned_before_composition(
@@ -568,9 +570,11 @@ def test_an_import_no_provider_declares_is_refused_naming_the_file(
 def test_a_stub_name_two_contracts_share_is_refused(
     tree: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from sandloom.core.cli.consumer_copies import planner
+
     prov = tree["prov"]
     monkeypatch.setattr(
-        cc,
+        planner,
         "_stems",
         lambda *_a: {f"{prov}_quota_v1": [f"{prov}.quota.v1", "x.quota.v1"]},
     )
