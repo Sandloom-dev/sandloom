@@ -48,15 +48,24 @@ def test_default_resolves_to_log_notifier() -> None:
 def test_email_feature_is_satisfiable_by_default() -> None:
     # The log driver advertises every channel, so requiring "email" resolves.
     provider = _registry().resolve("notification", "default", features={"email"})
-    assert provider is not None
+    assert isinstance(provider, LogNotifierProvider)
+    assert "email" in provider.features()
 
 
 @pytest.mark.asyncio
-async def test_log_notifier_send_succeeds() -> None:
+async def test_log_notifier_send_succeeds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sandloom.core.drivers.log_notifier import recipient_fingerprint
+
     provider = _registry().resolve("notification", "default")
-    await provider.send(
-        Notification(channel="email", recipient="a@b.c", subject="Hi", body="Body")
-    )
+    with caplog.at_level("INFO", logger="sandloom.core.notification"):
+        await provider.send(
+            Notification(channel="email", recipient="a@b.c", subject="Hi", body="Body")
+        )
+    record = next(r for r in caplog.records if r.getMessage() == "notification.sent")
+    assert record.channel == "email"
+    assert record.recipient_hash == recipient_fingerprint("a@b.c")
 
 
 @pytest.mark.asyncio
@@ -166,14 +175,18 @@ def test_smtp_login_without_tls_is_refused_in_prod(
             )
         )
     # With TLS (or without credentials) the driver builds.
-    create_smtp_notifier(
+    from sandloom.core.drivers.smtp_notifier import SmtpNotifierProvider
+
+    with_tls = create_smtp_notifier(
         InstanceConfig("notification", "default", "smtp", {**creds, "use_tls": True})
     )
-    create_smtp_notifier(
+    without_creds = create_smtp_notifier(
         InstanceConfig(
             "notification", "default", "smtp", {"host": "mail", "use_tls": False}
         )
     )
+    assert isinstance(with_tls, SmtpNotifierProvider)
+    assert isinstance(without_creds, SmtpNotifierProvider)
 
 
 @pytest.mark.asyncio
@@ -212,13 +225,19 @@ def test_the_smtp_option_schema_defaults_tls_on() -> None:
         SmtpNotifierOptions(host="mail", use_tls="maybe")  # type: ignore[arg-type]
 
 
-def test_smtp_login_in_prod_builds_when_tls_is_left_to_the_default(
+@pytest.mark.asyncio
+async def test_smtp_login_in_prod_builds_when_tls_is_left_to_the_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sandloom.core.config.settings import settings
+    import ssl
 
+    from sandloom.core.config.settings import settings
+    from sandloom.core.drivers import smtp_notifier
+
+    _FakeSMTP.instances.clear()
+    monkeypatch.setattr(smtp_notifier.smtplib, "SMTP", _FakeSMTP)
     monkeypatch.setattr(type(settings), "is_prod", property(lambda self: True))
-    create_smtp_notifier(
+    provider = create_smtp_notifier(
         InstanceConfig(
             "notification",
             "default",
@@ -226,6 +245,14 @@ def test_smtp_login_in_prod_builds_when_tls_is_left_to_the_default(
             {"host": "mail", "username": "u", "password": "p"},
         )
     )
+    assert isinstance(provider, smtp_notifier.SmtpNotifierProvider)
+    await provider.send(_email())
+    (client,) = _FakeSMTP.instances
+    assert client.starttls_kwargs is not None
+    context = client.starttls_kwargs.get("context")
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert client.logged_in is True
 
 
 # --------------------------------------------------------------------------- #

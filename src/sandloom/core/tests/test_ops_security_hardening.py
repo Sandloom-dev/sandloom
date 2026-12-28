@@ -247,10 +247,12 @@ async def test_public_health_probes_are_cached_and_topology_hidden(
 # --------------------------------------------------------------------------- #
 # Redaction
 # --------------------------------------------------------------------------- #
-def _format(record: logging.LogRecord, *, json_mode: bool) -> str:
+def _format(
+    record: logging.LogRecord, *, json_mode: bool, text_fmt: str = "%(message)s"
+) -> str:
     from sandloom.core.observability.logging import JsonFormatter, RedactingFormatter
 
-    fmt = JsonFormatter() if json_mode else RedactingFormatter("%(message)s")
+    fmt = JsonFormatter() if json_mode else RedactingFormatter(text_fmt)
     return fmt.format(record)
 
 
@@ -260,10 +262,17 @@ def test_log_extras_redacted_by_substring(json_mode: bool) -> None:
     record.refresh_token = "rt-SECRET"  # type: ignore[attr-defined]
     record.db_password = "pw-SECRET"  # type: ignore[attr-defined]
     record.user_id = "u-1"  # type: ignore[attr-defined]
-    out = _format(record, json_mode=json_mode)
-    if json_mode:
-        assert "rt-SECRET" not in out and "pw-SECRET" not in out
-        assert "u-1" in out
+    out = _format(
+        record,
+        json_mode=json_mode,
+        text_fmt="%(message)s %(refresh_token)s %(db_password)s %(user_id)s",
+    )
+    assert "rt-SECRET" not in out and "pw-SECRET" not in out
+    assert "***" in out
+    assert "u-1" in out
+    assert record.refresh_token == "***"  # type: ignore[attr-defined]
+    assert record.db_password == "***"  # type: ignore[attr-defined]
+    assert record.user_id == "u-1"  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("json_mode", [True, False])

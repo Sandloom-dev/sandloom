@@ -291,7 +291,8 @@ async def test_unsolicited_bytes_on_an_idle_pooled_connection(
         assert await proxy.echo("first") == "r-first"
         first = p.requests[0]
         p.writers[0].write(first.good)  # a second copy, unsolicited
-        await asyncio.sleep(0.05)
+        await p.writers[0].drain()
+        await asyncio.sleep(0.01)
         before = _rejected("nonce_mismatch")
         assert await proxy.echo("second") == "r-second"
         assert await proxy.echo("third") == "r-third"
@@ -475,6 +476,7 @@ async def test_cancellation_mid_read_never_leaks_the_late_answer(
 ) -> None:
     partial_sent = asyncio.Event()
     cancelled = asyncio.Event()
+    late_sent = asyncio.Event()
 
     async def late(peer: BindingPeer, req: Req) -> bool:
         if req.n == 1:
@@ -485,8 +487,9 @@ async def test_cancellation_mid_read_never_leaks_the_late_answer(
             # the rest only after the caller was cancelled (event-ordered, not
             # timed: a loaded runner cannot let the answer win the race)
             await asyncio.wait_for(cancelled.wait(), 10)
-            await asyncio.sleep(0.05)
             req.writer.write(body[3:])
+            await req.writer.drain()
+            late_sent.set()
             return True
         req.writer.write(req.good)
         return True
@@ -500,7 +503,7 @@ async def test_cancellation_mid_read_never_leaks_the_late_answer(
         with pytest.raises(asyncio.CancelledError):
             await task
         cancelled.set()
-        await asyncio.sleep(0.3)
+        await asyncio.wait_for(late_sent.wait(), 10)
         assert await proxy.echo("next") == "r-next"
         assert await proxy.echo("after") == "r-after"
 

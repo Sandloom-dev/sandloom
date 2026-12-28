@@ -63,7 +63,7 @@ async def test_many_waiters_share_one_recovery_probe():
         peak = max(active, peak)
         attempts += 1
         try:
-            await asyncio.sleep(0.001)
+            await asyncio.sleep(0)
             raise ConnectionRefusedError("database restarting")
         finally:
             active -= 1
@@ -125,12 +125,15 @@ async def test_programming_and_authentication_errors_keep_their_type():
 
 async def test_healthy_connection_creation_remains_concurrent():
     active = peak = 0
+    all_in = asyncio.Event()
 
     async def attempt():
         nonlocal active, peak
         active += 1
         peak = max(active, peak)
-        await asyncio.sleep(0.01)
+        if active == 4:
+            all_in.set()
+        await asyncio.wait_for(all_in.wait(), timeout=2.0)
         active -= 1
         return "connection"
 

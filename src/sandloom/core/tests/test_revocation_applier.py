@@ -369,7 +369,7 @@ async def _until(predicate: Any, timeout: float = 10.0) -> None:
     while not predicate():
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached")
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.002)
 
 
 def _group(name: str) -> str:
@@ -405,7 +405,8 @@ async def test_three_replicas_and_two_deployments_on_one_bus(
         for envelope in events:
             await transport.publish(CHANNEL, {**envelope, "channel": CHANNEL})
         await _until(lambda: len(applied) == 2 * len(events))
-        await asyncio.sleep(0.1)  # nothing more arrives
+        # Let several poll intervals pass (poll_interval=0.005) to catch duplicates.
+        await asyncio.sleep(0.025)
     finally:
         for bus in buses:
             await bus.close()

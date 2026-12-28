@@ -21,7 +21,7 @@ import sandloom.core.tenant  # noqa: F401 - installs the kernel's tenant guard
 from sandloom.core.sql_alchemy import planner_safety
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def engine() -> Any:
     # Never connects: policy_reason reads listeners and options only.
     return create_async_engine("postgresql+asyncpg://u:p@localhost:1/none")

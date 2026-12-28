@@ -68,30 +68,69 @@ def without_skip_locked(monkeypatch: pytest.MonkeyPatch) -> None:
     without_skip_locked_renderer(monkeypatch)
 
 
-@pytest_asyncio.fixture
-async def engine() -> AsyncGenerator[AsyncEngine, None]:
+@pytest_asyncio.fixture(scope="module")
+async def _engine_schema() -> AsyncGenerator[AsyncEngine, None]:
     url = os.getenv("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not configured for tests")
     eng = create_async_engine(url, echo=False)
-    async with eng.begin() as conn:
-        await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
-        await conn.run_sync(OutboxMessage.metadata.create_all)
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(
+                lambda c: OutboxMessage.__table__.drop(c, checkfirst=True)
+            )
+            await conn.run_sync(OutboxMessage.metadata.create_all)
+        yield eng
+    finally:
+        await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def engine(_engine_schema: AsyncEngine) -> AsyncGenerator[AsyncEngine, None]:
+    async with _engine_schema.begin() as conn:
         await conn.execute(text("DELETE FROM outbox_messages"))
         await conn.execute(
             delete(SagaInstance.__table__).where(
                 SagaInstance.__table__.c.saga_type == SAGA_TYPE
             )
         )
-    yield eng
-    async with eng.begin() as conn:
-        await conn.execute(text("DELETE FROM outbox_messages"))
-        await conn.execute(
-            delete(SagaInstance.__table__).where(
-                SagaInstance.__table__.c.saga_type == SAGA_TYPE
+    try:
+        yield _engine_schema
+    finally:
+        async with _engine_schema.begin() as conn:
+            await conn.execute(text("DELETE FROM outbox_messages"))
+            await conn.execute(
+                delete(SagaInstance.__table__).where(
+                    SagaInstance.__table__.c.saga_type == SAGA_TYPE
+                )
             )
-        )
-    await eng.dispose()
+
+
+async def _wait_for_lock_wait(
+    sessions: async_sessionmaker[AsyncSession],
+    pid: int,
+    task: asyncio.Task[Any],
+    timeout: float = 5.0,
+) -> None:
+    """Wait until backend ``pid`` is blocked on a PostgreSQL lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not task.done():
+        async with sessions() as probe:
+            row = (
+                await probe.execute(
+                    text(
+                        "SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"
+                    ),
+                    {"pid": pid},
+                )
+            ).scalar_one_or_none()
+        if row == "Lock":
+            return
+        if loop.time() >= deadline:
+            raise AssertionError(f"backend {pid} did not block on a lock in time")
+        await asyncio.sleep(0.002)
+    raise AssertionError("racing task completed instead of waiting on the row lock")
 
 
 @pytest_asyncio.fixture
@@ -196,13 +235,17 @@ async def test_two_claimers_never_take_the_same_row(
             )
 
     async with sessions() as first, sessions() as second:
+        second_pid = (
+            await second.execute(text("SELECT pg_backend_pid()"))
+        ).scalar_one()
+        await second.commit()
         async with first.begin():
             won = await SQLAlchemyOutboxStore._claim_by_lease(
                 first, msg_id, now, until, uuid.uuid4()
             )
             # The second claimer waits on the first's row, then re-checks.
             racing = asyncio.create_task(claim(second))
-            await asyncio.sleep(0.2)
+            await _wait_for_lock_wait(sessions, second_pid, racing)
             assert not racing.done()
         lost = await racing
     assert won is not None and won[3] == str(msg_id)
@@ -334,12 +377,16 @@ async def test_two_sweeps_claim_an_instance_once(
             )
 
     async with sessions() as first, sessions() as second:
+        second_pid = (
+            await second.execute(text("SELECT pg_backend_pid()"))
+        ).scalar_one()
+        await second.commit()
         async with first.begin():
             won = await _saga_store.claim_due(
                 first, now=now, swept_before=swept_before, limit=10
             )
             racing = asyncio.create_task(sweep(second))
-            await asyncio.sleep(0.2)
+            await _wait_for_lock_wait(sessions, second_pid, racing)
             assert not racing.done()  # waits on the stamped row
         lost = await racing
     ours = [d for d in won if d.id == instance_id]
@@ -376,12 +423,16 @@ async def test_a_transition_waits_for_the_instance_lock(
             )
 
     async with sessions() as first, sessions() as second:
+        second_pid = (
+            await second.execute(text("SELECT pg_backend_pid()"))
+        ).scalar_one()
+        await second.commit()
         async with first.begin():
             held = await _saga_store.lock_instance(
                 first, instance_id, tenant=_saga_store.ANY_TENANT
             )
             waiting = asyncio.create_task(lock(second))
-            await asyncio.sleep(0.2)
+            await _wait_for_lock_wait(sessions, second_pid, waiting)
             assert not waiting.done()
         got = await waiting
     assert held is not None and got is not None and got.id == instance_id

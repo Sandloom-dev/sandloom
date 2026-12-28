@@ -79,8 +79,15 @@ def test_rust_engine_is_used_when_installed() -> None:
 
 def test_non_json_payload_values_fall_back_to_python() -> None:
     validator = pv.compile_payload_validator(SCHEMAS[0])
-    # A UUID object is not a JSON string: invalid for both engines.
-    assert validator.error({"id": uuid.uuid4(), "amount": 1}) is not None
+    raw_id = uuid.uuid4()
+    # A UUID object is not a JSON string: invalid for both engines; the Rust
+    # engine delegates non-JSON values to the pure-Python fallback.
+    message = validator.error({"id": raw_id, "amount": 1})
+    assert isinstance(message, str)
+    assert f"{raw_id!r} is not of type 'string'" in message
+    assert "(at /id)" in message
+    if isinstance(validator, pv._RustValidator):
+        assert isinstance(validator._fallback, pv._PythonValidator)
 
 
 def test_invalid_schema_is_reported_like_jsonschema() -> None:

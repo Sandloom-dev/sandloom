@@ -133,7 +133,7 @@ class _Secret(BaseModel):
     secret: str
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def adapter():
     # No connection is opened by compilation.
     return SQLAlchemyExecutionAdapter(
