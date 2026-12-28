@@ -171,12 +171,23 @@ async def _claims_engine() -> AsyncGenerator[AsyncEngine, None]:
     if not database_url:
         pytest.fail("DATABASE_URL not configured for tests")
     engine: AsyncEngine = create_async_engine(database_url)
-    async with engine.begin() as conn:
-        await conn.run_sync(
-            lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
+            )
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+async def _clear_evclaims(factory: async_sessionmaker[AsyncSession]) -> None:
+    async with factory() as session, session.begin():
+        await session.execute(
+            ConsumerInboxEntry.__table__.delete().where(
+                ConsumerInboxEntry.consumer.like("evclaims%")
+            )
         )
-    yield engine
-    await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -186,13 +197,11 @@ async def sessionmaker(
     factory = async_sessionmaker(
         bind=_claims_engine, class_=AsyncSession, expire_on_commit=False
     )
-    yield factory
-    async with factory() as session, session.begin():
-        await session.execute(
-            ConsumerInboxEntry.__table__.delete().where(
-                ConsumerInboxEntry.consumer.like("evclaims%")
-            )
-        )
+    await _clear_evclaims(factory)
+    try:
+        yield factory
+    finally:
+        await _clear_evclaims(factory)
 
 
 async def _inbox_rows(

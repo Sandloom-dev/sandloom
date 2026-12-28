@@ -144,8 +144,8 @@ async def test_outbox_age_query_is_answerable_from_the_relay_index(
     outbox_engine: AsyncEngine,
 ) -> None:
     """No new full scan: the partial relay index answers ``min(emitted_at)``."""
-    async with outbox_engine.connect() as conn:
-        await conn.execute(text("SET enable_seqscan = off"))
+    async with outbox_engine.begin() as conn:
+        await conn.execute(text("SET LOCAL enable_seqscan = off"))
         plan = "\n".join(
             row[0]
             for row in await conn.execute(
