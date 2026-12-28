@@ -5,6 +5,7 @@ import uuid
 from sqlalchemy import (
     BigInteger,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -159,6 +160,14 @@ class PspPaymentState(Base):
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
     updated_at: Mapped[UpdatedAt]
+
+
+# Serves PlatformBillingService.payment_states() pagination without sorting.
+Index(
+    "ix_billing_psp_payment_states_updated_intent",
+    PspPaymentState.updated_at.desc(),
+    PspPaymentState.psp_payment_intent_id,
+)
 
 
 def reversal_due(grant: CreditGrant, state: PspPaymentState | None) -> int:
