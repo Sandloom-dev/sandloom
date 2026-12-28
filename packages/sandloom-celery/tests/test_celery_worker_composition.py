@@ -12,5 +12,5 @@ def test_real_composition_root_resolves_driver_built_host() -> None:
     provider, host = worker.resolve_worker_host(core, "default")
     assert host is not None and hasattr(host, "run_worker")
     table = worker.KernelWorkerBoot(core, provider, "default").boot()
-    if "sandloom_identity" in core.loaded_modules:
-        assert "sandloom_identity.tasks.audit_user_activity" in table.tasks
+    assert "sandloom_identity" in core.loaded_modules
+    assert "sandloom_identity.tasks.audit_user_activity" in table.tasks

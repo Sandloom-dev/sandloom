@@ -7,7 +7,8 @@ reservation's renewal and expiry, which the server times."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
@@ -26,10 +27,16 @@ DEAD_KEY = "idem:test:renewal-dead"
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_env() -> None:
-    env_test = Path(__file__).resolve().parents[3] / ".env.test"
-    if env_test.exists():
-        reload_test_env(env_test)
+def _load_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        env_test = Path(__file__).resolve().parents[3] / ".env.test"
+        if env_test.exists():
+            reload_test_env(env_test)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 @pytest.fixture

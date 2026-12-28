@@ -24,9 +24,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -52,10 +53,16 @@ from sandloom.core.tests._schemas import PermissiveSchemaRegistry
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
-    env_test = Path(__file__).resolve().parents[3] / ".env.test"
-    if env_test.exists():
-        reload_test_env(env_test)
+def _load_test_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        env_test = Path(__file__).resolve().parents[3] / ".env.test"
+        if env_test.exists():
+            reload_test_env(env_test)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 @pytest.fixture(autouse=True)
@@ -478,7 +485,13 @@ async def test_inventory_lists_live_consumers_and_flags_starved_versions(
             logging.WARNING, logger="sandloom.core.eventing.event_bus"
         ):
             await producer_svc.bus.publish_event("demo.order.paid.v2", {"n": 1})
-            await asyncio.sleep(0.3)
+            await _wait_for(
+                lambda: (
+                    "no live consumer group is registered" in caplog.text
+                    and "demo.order.paid.v1" in caplog.text
+                    and "starve" in caplog.text
+                )
+            )
         text = caplog.text
         assert "no live consumer group is registered" in text
         assert "demo.order.paid.v1" in text and "starve" in text
@@ -512,7 +525,8 @@ async def test_dual_publish_does_not_warn_about_starvation(
                 {"demo.order.shipped.v1": {"n": 1}, "demo.order.shipped.v2": {"n": 1}},
                 bus=producer_svc.bus,
             )
-            await asyncio.sleep(0.3)
+            # Wait for the scheduled audience-check task(s) to finish instead of sleeping.
+            await producer_svc.bus._drain_bg_tasks(timeout=5.0)
         assert "starve" not in caplog.text
         assert "no live consumer" not in caplog.text
     finally:

@@ -12,8 +12,9 @@ bus building the same envelopes as ``publish_event``) stays in
 
 from __future__ import annotations
 
+import os
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -31,10 +32,16 @@ CHANNEL = "core.test_event.v1"
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
-    env_test = Path(__file__).resolve().parents[3] / ".env.test"
-    if env_test.exists():
-        reload_test_env(env_test)
+def _load_test_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        env_test = Path(__file__).resolve().parents[3] / ".env.test"
+        if env_test.exists():
+            reload_test_env(env_test)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 def _env(event_id: str, n: int = 0, channel: str = CHANNEL) -> EventEnvelope:

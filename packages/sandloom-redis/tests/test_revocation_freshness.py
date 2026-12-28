@@ -44,21 +44,31 @@ ENV_TEST = BACKEND / ".env.test"
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
-    if ENV_TEST.exists():
-        reload_test_env(ENV_TEST)
+def _load_test_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        if ENV_TEST.exists():
+            reload_test_env(ENV_TEST)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@pytest.fixture(scope="module")
+def _composition_app() -> Any:
+    from sandloom.core.composition import load_composition_app
+
+    return load_composition_app()
 
 
 @pytest.fixture(autouse=True)
-def _platform_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+def _platform_runtime(monkeypatch: pytest.MonkeyPatch, _composition_app: Any) -> None:
     """The composed platform is the active runtime: its bus knows the core
     event schemas ``block_user`` publishes (core.auth.*)."""
     from sandloom.core import runtime
-    from sandloom.core.composition import load_composition_app
 
-    app = load_composition_app()
-
-    monkeypatch.setattr(runtime, "_process_core", app.state.core)
+    monkeypatch.setattr(runtime, "_process_core", _composition_app.state.core)
 
 
 def _claims(sub: str) -> dict[str, Any]:
@@ -178,28 +188,47 @@ def test_the_freshness_knobs_are_gone() -> None:
 # ---------------------------------------------------------------------------
 # emergency block
 # ---------------------------------------------------------------------------
+@pytest_asyncio.fixture(scope="module")
+async def _audit_engine_cache() -> AsyncIterator[list[Any]]:
+    """Lazy module-scoped engine cache: no DB I/O happens before function-scoped
+    ``redis_cache`` checks Redis (preserving skip semantics when Redis is down)."""
+    holder: list[Any] = []
+    try:
+        yield holder
+    finally:
+        if holder:
+            await holder[0].dispose()
+
+
 @pytest_asyncio.fixture
-async def audit_db() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+async def audit_db(
+    _audit_engine_cache: list[Any],
+) -> async_sessionmaker[AsyncSession]:
     from sandloom.core.sql_alchemy.models.audit import AuditLogEntry
     from sandloom.core.sql_alchemy.models.outbox import OutboxMessage
 
     url = os.getenv("DATABASE_URL")
     if not url:
         redis_unavailable("DATABASE_URL not configured")
-    engine = create_async_engine(url)
-    # block_user / unblock_user audit AND publish (outbox) in the same UoW:
-    # create every table they write, never rely on another test having done it
-    # (a fresh per-worker database under pytest-xdist has none of them).
-    tables = [cast(Table, m.__table__) for m in (AuditLogEntry, OutboxMessage)]
+    if not _audit_engine_cache:
+        engine = create_async_engine(url)
+        # block_user / unblock_user audit AND publish (outbox) in the same UoW:
+        # create every table they write, never rely on another test having done it
+        # (a fresh per-worker database under pytest-xdist has none of them).
+        tables = [cast(Table, m.__table__) for m in (AuditLogEntry, OutboxMessage)]
 
-    def _create(sync_conn: Any) -> None:
-        for table in tables:
-            table.create(sync_conn, checkfirst=True)
+        def _create(sync_conn: Any) -> None:
+            for table in tables:
+                table.create(sync_conn, checkfirst=True)
 
-    async with engine.begin() as conn:
-        await conn.run_sync(_create)
-    yield async_sessionmaker(bind=engine, expire_on_commit=False)
-    await engine.dispose()
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(_create)
+        except BaseException:
+            await engine.dispose()
+            raise
+        _audit_engine_cache.append(engine)
+    return async_sessionmaker(bind=_audit_engine_cache[0], expire_on_commit=False)
 
 
 async def _audit_rows(

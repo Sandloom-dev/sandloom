@@ -322,15 +322,14 @@ async def test_failed_entry_is_not_redelivered_before_its_backoff(redis_stream) 
     redelivered_at = time.monotonic()
     assert redelivered_at - failed_at >= backoff_s * 0.9
 
-    # Budget (2 deliveries) used: after its backoff it is dead-lettered.
-    if time.monotonic() - redelivered_at < backoff_s * 0.5:
-        assert await t.consume(stream, group="g", consumer="c1") == []
-        assert await client.xlen(f"{stream}.dlq") == 0
+    # Budget (2 deliveries) used: after its backoff it is dead-lettered (never before).
     deadline = time.monotonic() + backoff_s * 10
     while await client.xlen(f"{stream}.dlq") == 0 and time.monotonic() < deadline:
         assert await t.consume(stream, group="g", consumer="c1") == []
         await asyncio.sleep(0.05)
+    dlq_at = time.monotonic()
     assert await client.xlen(f"{stream}.dlq") == 1
+    assert dlq_at - redelivered_at >= backoff_s * 0.9
 
 
 @pytest.mark.asyncio

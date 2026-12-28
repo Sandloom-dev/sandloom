@@ -17,7 +17,7 @@ the relay's verdict are one path:
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,7 @@ import pytest
 import pytest_asyncio
 from redis import exceptions as rx
 from sandloom_redis.eventbus.streams_transport import RedisStreamsTransport
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -56,10 +56,16 @@ MAX_ATTEMPTS = 3
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
-    env_test = Path(__file__).resolve().parents[3] / ".env.test"
-    if env_test.exists():
-        reload_test_env(env_test)
+def _load_test_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        env_test = Path(__file__).resolve().parents[3] / ".env.test"
+        if env_test.exists():
+            reload_test_env(env_test)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +75,7 @@ def _reset_circuit() -> Any:
     relay.broker_circuit().reset()
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(scope="module")
 async def engine() -> AsyncGenerator[AsyncEngine, None]:
     url = os.getenv("DATABASE_URL")
     if not url:
@@ -84,6 +90,15 @@ async def engine() -> AsyncGenerator[AsyncEngine, None]:
     async with eng.begin() as conn:
         await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
     await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def clean_outbox(engine: AsyncEngine) -> AsyncGenerator[None, None]:
+    async with engine.begin() as conn:
+        await conn.execute(delete(OutboxMessage))
+    yield
+    async with engine.begin() as conn:
+        await conn.execute(delete(OutboxMessage))
 
 
 def _bus(transport: RedisStreamsTransport) -> StreamsEventBus:
@@ -136,7 +151,9 @@ async def _relay_once(
 
 
 @pytest.fixture
-def sessions(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+def sessions(
+    engine: AsyncEngine, clean_outbox: None
+) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 
 
