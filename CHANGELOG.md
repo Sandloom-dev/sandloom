@@ -13,6 +13,25 @@ website renders this same changelog.
 
 ## [Unreleased]
 
+## [0.7.0a20] — 2026-12-28
+
+### Security
+
+- **Harden HTTP, ingress, and auth boundaries** (PR #414). Idempotency request fingerprinting and reservation fail closed; client IP parsing and rate limiting handle IPv4-mapped IPv6 addresses and `X-Forwarded-For` safely; JWT recovery/verification edge cases are tightened.
+- **Harden tenancy, SQL write admission, and projection tokens** (PR #414). Tenant `_verify_column_load` fails closed, `write_admission` closes the balanced-parenthesis `INTO` bypass, read-only policy/RLS/reconnect edge cases are tightened, and projection tokens verify HMAC before decoding JSON.
+- **Harden billing, identity, and supply chain** (PR #414). Billing platform audit calls pass `required=True` and Stripe webhook locking is fixed; identity adds 2FA lockout enforcement on backup-code regeneration and disable, `fail_closed=True` on the `regenerate_backup_codes` rate limiter, removes a duplicate `RefreshToken` query on logout, and avoids reporting `has_backup_codes=True` when 2FA is disabled. Release workflow action references are pinned by full commit SHA, and monolith/microservices Compose definitions add Redis healthchecks.
+- **Temporary `pip-audit` ignore for `CVE-2026-137940`** (PR #413). `pillow` `13.0.0` remains the latest release on PyPI with no upstream fix available yet; the temporary `--ignore-vuln CVE-2026-137940` in `.github/workflows/ci.yml` is retained for this release.
+
+### Fixed
+
+- **Harden drivers, lifecycle, and driver configuration** (PR #414). Fix lifecycle pool release, S3 object read size enforcement, Redis event bus loop affinity and client teardown, database lease SQLSTATE handling, bootstrap tier checks, and driver configuration parity.
+- **Fix streams lease loss, saga rolling deploys, and RPC caching** (PR #414). Handle streams dispatch lease loss and poison messages cleanly, preserve saga compatibility across rolling deploys with improved registry/ops/sweep handling, fix pubsub backpressure/logging, and harden RPC proxy caching and readiness.
+- **Fix loader, archcheck, generated writes, and admin client** (PR #414). Fix loader saga requirement merging and module capability derivation, tighten archcheck runner/rules, refuse inconsistent composition writes during `sandloom generate`, tighten critical lifecycle handling, and guard the admin console API client against corrupt tokens.
+
+### Changed
+
+- **Decompose seven largest `sandloom.core` modules into focused submodules** (PR #413). Split `archcheck/analyzers.py`, `cli/add.py`, `cli/consumer_copies.py`, `cli/dev/commands.py`, `infra/registry.py`, `sql_alchemy/portable.py`, and `tenant.py` into cohesive submodules while preserving their public facades and behavior.
+
 ## [0.7.0a19] — 2026-12-15
 
 ### Security
