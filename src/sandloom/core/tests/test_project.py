@@ -12,6 +12,7 @@ import ast
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -65,6 +66,50 @@ def _read(root: Path, rel: str) -> str:
     return (root / rel).read_text()
 
 
+_TEMPLATE_CACHE: dict[tuple[str, str, tuple[str, ...]], Path] = {}
+_TEMPLATE_ROOT: Path | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _init_template_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Generate common read-only ``probe`` app templates once per module and
+    serve isolated copies via :func:`_copy_project`."""
+    global _TEMPLATE_ROOT
+    _TEMPLATE_ROOT = tmp_path_factory.mktemp("project-templates")
+    _TEMPLATE_CACHE.clear()
+    try:
+        yield
+    finally:
+        _TEMPLATE_CACHE.clear()
+        _TEMPLATE_ROOT = None
+
+
+def _copy_project(
+    name: str,
+    tmp_path: Path,
+    *,
+    sample_module: str = "example",
+    with_batteries: list[str] | None = None,
+) -> Path:
+    assert _TEMPLATE_ROOT is not None
+    key = (name, sample_module, tuple(with_batteries or ()))
+    src = _TEMPLATE_CACHE.get(key)
+    if src is None:
+        bucket = _TEMPLATE_ROOT / f"tpl-{len(_TEMPLATE_CACHE)}"
+        bucket.mkdir()
+        generate_project(
+            name,
+            bucket,
+            sample_module=sample_module,
+            with_batteries=with_batteries,
+        )
+        src = bucket / name
+        _TEMPLATE_CACHE[key] = src
+    dst = tmp_path / name
+    shutil.copytree(src, dst)
+    return dst
+
+
 def test_generate_minimal_project(tmp_path: Path) -> None:
     created = generate_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
@@ -98,7 +143,7 @@ def test_minimal_app_loads_only_its_module(
     """No module list to edit: the composition root derives it (G-MODULE-19)."""
     from sandloom.sdk.app import app_modules
 
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     assert "SANDLOOM_MODULES=" not in _read(root, ".env.test")
     assert "BUNDLED: list[str] = []" in _read(root, "probe/asgi.py")
@@ -160,8 +205,10 @@ def test_the_app_writes_its_claim_authorities(tmp_path: Path, app: str) -> None:
         in asgi
     )
     assert "claim_authorities=CLAIM_AUTHORITIES" in asgi
+    ruff = shutil.which("ruff")
+    cmd = [ruff] if ruff else [sys.executable, "-m", "ruff"]
     formatted = subprocess.run(
-        [sys.executable, "-m", "ruff", "format", "--diff", "-"],
+        [*cmd, "format", "--diff", "-"],
         input=asgi,
         capture_output=True,
         text=True,
@@ -172,7 +219,7 @@ def test_the_app_writes_its_claim_authorities(tmp_path: Path, app: str) -> None:
 
 def test_an_app_without_batteries_assigns_no_claim(tmp_path: Path) -> None:
     """No issuer, no authority: the map is empty, and still passed."""
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     asgi = _read(tmp_path / "probe", "probe/asgi.py")
     assert "CLAIM_AUTHORITIES: dict[str, str | Authority] = {}" in asgi
     assert "claim_authorities=CLAIM_AUTHORITIES" in asgi
@@ -212,7 +259,7 @@ def test_apps_depend_on_sandloom_and_each_chosen_module_package(
 
     # A minimal app depends on the kernel alone (+ its Redis/Celery drivers:
     # the generated compose runs redis and the Celery worker).
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     probe = tomllib.loads(_read(tmp_path / "probe", "pyproject.toml"))
     assert probe["project"]["dependencies"] == [
         "sandloom[postgres,redis,celery]>=0.7.0a20,<0.8",
@@ -237,7 +284,7 @@ def test_generated_app_installs_the_fast_extra(tmp_path: Path) -> None:
     # Dockerfile exports, so tests and production run the same engines.
     import tomllib
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     data = tomllib.loads(_read(root, "pyproject.toml"))
     extras = data["project"]["optional-dependencies"]
@@ -259,7 +306,7 @@ def test_generated_app_installs_the_fast_extra(tmp_path: Path) -> None:
 
 
 def test_asgi_reuses_framework_factory(tmp_path: Path) -> None:
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     asgi = _read(tmp_path / "probe", "probe/asgi.py")
     imports = {
         alias.name
@@ -274,7 +321,7 @@ def test_asgi_reuses_framework_factory(tmp_path: Path) -> None:
 
 
 def test_generated_module_is_namespace_portable(tmp_path: Path) -> None:
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     mod_root = tmp_path / "probe" / "probe" / "modules" / "gadgets"
     for path in mod_root.rglob("*.py"):
         # The module's Alembic chain (migrations/) is a standalone runner: it
@@ -345,7 +392,7 @@ def _interpolate(value: object, env: dict[str, str]) -> str:
 def test_generated_deploy_files_exist_and_build_from_project_root(
     tmp_path: Path,
 ) -> None:
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     for rel in ("Dockerfile", ".dockerignore", ".env", "deploy/docker-compose.yml"):
         assert (root / rel).exists(), rel
@@ -376,7 +423,7 @@ def test_generated_compose_env_validates_against_settings(
 
     from sandloom.core.config.settings import Settings
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     compose = _compose(tmp_path / "probe")
     shell = {
         "JWT_SECRET": secrets.token_hex(32),
@@ -416,7 +463,7 @@ def test_env_files_secret_handling(
 
     from sandloom.core.config.settings import Settings
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     example = _read(root, ".env.example")
     local = _read(root, ".env")
@@ -451,7 +498,7 @@ def test_generated_env_and_compose_give_each_redis_instance_its_own_url(
     """One explicit url per Redis instance of ``DEFAULT_INFRA`` (no CACHE_URL /
     BROKER_URL), and no persistent instance on the cache's host, port and
     database (the startup warning)."""
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     spec = importlib.util.spec_from_file_location(
         "probe_selection", root / "probe" / "__init__.py"
@@ -486,7 +533,7 @@ def test_generated_env_and_compose_give_each_redis_instance_its_own_url(
 def test_generated_manifest_is_enforced_by_sandloom_check(tmp_path: Path) -> None:
     from sandloom.core.archcheck import load_rules, run_checks
 
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     rules = load_rules(root / "architecture_rules.yml")
     assert rules.modules_package == "probe.modules"
@@ -518,7 +565,7 @@ def test_generated_manifest_is_enforced_by_sandloom_check(tmp_path: Path) -> Non
 def test_sandloom_check_cli_exit_codes(tmp_path: Path) -> None:
     from sandloom.core.cli.check import main as check_main
 
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     rules = tmp_path / "probe" / "architecture_rules.yml"
     assert check_main(["--rules", str(rules)]) == 0
     assert check_main(["--rules", str(tmp_path / "missing.yml")]) == 2
@@ -546,7 +593,7 @@ def test_the_former_manifest_key_is_refused(tmp_path: Path) -> None:
 def test_generated_ci_and_precommit_run_sandloom_check(tmp_path: Path) -> None:
     import yaml
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     ci = yaml.safe_load(_read(root, ".github/workflows/ci.yml"))
     steps = [s.get("run", "") for s in ci["jobs"]["checks"]["steps"]]
@@ -572,7 +619,7 @@ def test_generated_ci_runs_tests_on_postgresql_by_default(
 
     import yaml
 
-    generate_project("probe", tmp_path, with_batteries=with_batteries)
+    _copy_project("probe", tmp_path, with_batteries=with_batteries)
     root = tmp_path / "probe"
 
     ci_text = _read(root, ".github/workflows/ci.yml")
@@ -632,7 +679,7 @@ def test_dev_tool_pins_match_framework() -> None:
 # D3/D6: worker + beat services; no project-level Alembic chain
 # --------------------------------------------------------------------------- #
 def test_compose_has_framework_worker_and_beat(tmp_path: Path) -> None:
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     services = _compose(tmp_path / "probe")["services"]
     for svc in ("worker", "beat"):
         cmd = services[svc]["command"]
@@ -648,7 +695,7 @@ def test_identity_apps_require_twofa_key(tmp_path: Path) -> None:
     env = _compose(tmp_path / "shop")["services"]["worker"]["environment"]
     with pytest.raises(AssertionError, match="TWOFA_ENCRYPTION_KEY"):
         _interpolate(env["TWOFA_ENCRYPTION_KEY"], {})
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     plain = _compose(tmp_path / "probe")["services"]["app"]["environment"]
     assert "TWOFA_ENCRYPTION_KEY" not in plain
 
@@ -810,13 +857,13 @@ def test_billing_apps_must_choose_a_psp(tmp_path: Path) -> None:
     assert ":?" in env["BILLING_PROVIDER"]
     with pytest.raises(AssertionError, match="BILLING_PROVIDER"):
         _interpolate(env["BILLING_PROVIDER"], {})
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     plain = _compose(tmp_path / "probe")["services"]["app"]["environment"]
     assert "BILLING_PROVIDER" not in plain
 
 
 def test_no_project_level_alembic_chain(tmp_path: Path) -> None:
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     assert not (root / "alembic").exists()
     assert not (root / "alembic.ini").exists()
@@ -1020,7 +1067,7 @@ def test_generated_project_limits_function_complexity(tmp_path: Path) -> None:
 
 def test_generated_app_activates_the_test_plugin(tmp_path: Path) -> None:
     """Apps get the harness from `-p sandloom.sdk.testing.plugin`, not conftests."""
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     assert '"-p", "sandloom.sdk.testing.plugin"' in _read(root, "pyproject.toml")
     assert not list(root.rglob("conftest.py"))
@@ -1030,7 +1077,7 @@ def test_generated_app_fails_on_deprecation_warnings(tmp_path: Path) -> None:
     """A generated app's suite turns DeprecationWarning into an error, so a
     deprecated framework call (e.g. a session passed to a contract method) is
     caught before the next release turns it into a TypeError."""
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     pyproject = _read(tmp_path / "probe", "pyproject.toml")
     assert 'filterwarnings = ["error::DeprecationWarning"]' in pyproject
 
@@ -1308,7 +1355,7 @@ def test_generated_project_ships_the_agent_contract(tmp_path: Path) -> None:
     import sandloom.sdk
     import sandloom.sdk.testing
 
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     agents = (root / "AGENTS.md").read_text()
     for command in ("sandloom add module", "sandloom migrate new", "sandloom test"):
@@ -1333,7 +1380,7 @@ def test_generated_project_ships_the_app_skills(tmp_path: Path) -> None:
     (ledger C-GEN-13)."""
     from sandloom.core.cli.skills import APP_SKILLS, DEFAULT_AGENTS, skill_dirs
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     agents = (root / "AGENTS.md").read_text()
     assert "sandloom graph <name> --hops 1" in agents
@@ -1353,7 +1400,7 @@ def test_generated_project_ships_the_app_skills(tmp_path: Path) -> None:
 def test_sandloom_add_skills_refreshes_an_existing_app(tmp_path: Path) -> None:
     from sandloom.core.cli.add import main as add_main
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     skill = root / ".agents/skills/sandloom-new-module/SKILL.md"
     original = skill.read_text()
@@ -1396,7 +1443,7 @@ def test_sandloom_add_skills_updates_what_it_wrote_and_keeps_edits(
     from sandloom.core.cli.add import main as add_main
     from sandloom.core.cli.skills import RECORD
 
-    generate_project("probe", tmp_path)
+    _copy_project("probe", tmp_path)
     root = tmp_path / "probe"
     outdated = root / ".claude/skills/sandloom-new-module/SKILL.md"
     current = outdated.read_text()
@@ -1465,7 +1512,7 @@ def test_an_unmarked_advanced_import_fails_the_app_gate(tmp_path: Path) -> None:
     from sandloom.core.archcheck.manifest import load_rules
     from sandloom.core.testing.static_checks import beginner_tier_problems
 
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     rules = load_rules(root / "architecture_rules.yml")
     services = root / "probe" / "modules" / "gadgets" / "services.py"
@@ -1503,9 +1550,36 @@ class GadgetsTag(Base):
 '''
 
 
-def _app_command(root: Path, database_url: str, *argv: str) -> tuple[int, str]:
-    """``python -m <argv>`` in the generated app, on ``database_url`` (no
-    database or Redis is reached: the static steps only read the URL)."""
+_BATCH_RUNNER = """\
+import contextlib, importlib, io, json, sys
+commands = json.loads(sys.argv[1])
+results = []
+for mod_name, *args in commands:
+    mod = importlib.import_module(mod_name)
+    buf = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ret = mod.main(args)
+        if isinstance(ret, int):
+            code = ret
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            code = exc.code
+        elif exc.code is not None:
+            buf.write(str(exc.code))
+            code = 1
+    results.append([code, buf.getvalue()])
+print("__BATCH__" + json.dumps(results))
+"""
+
+
+def _app_commands(
+    root: Path, database_url: str, commands: list[tuple[str, ...]]
+) -> list[tuple[int, str]]:
+    """Run multiple ``<module>.main(args)`` calls in one child Python process
+    on ``database_url`` (no database or Redis is reached: the static steps
+    only read the URL)."""
     import os
     import subprocess
 
@@ -1530,14 +1604,16 @@ def _app_command(root: Path, database_url: str, *argv: str) -> tuple[int, str]:
         ),
     }
     proc = subprocess.run(
-        [sys.executable, "-m", *argv],
+        [sys.executable, "-c", _BATCH_RUNNER, json.dumps(commands)],
         cwd=root,
         env=env,
         capture_output=True,
         text=True,
         timeout=120,
     )
-    return proc.returncode, proc.stdout + proc.stderr
+    assert "__BATCH__" in proc.stdout, proc.stdout + proc.stderr
+    payload = proc.stdout.rsplit("__BATCH__", 1)[1]
+    return [(int(code), str(out)) for code, out in json.loads(payload)]
 
 
 def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
@@ -1547,35 +1623,47 @@ def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
     refuses, SANDLOOM-B028): its ``sandloom test`` chain steps skip, saying
     the chain is owed on PostgreSQL before production. The same app on
     PostgreSQL fails SANDLOOM-T002 for the model without a revision."""
-    generate_project("probe", tmp_path, sample_module="gadgets")
+    _copy_project("probe", tmp_path, sample_module="gadgets")
     root = tmp_path / "probe"
     models = root / "probe" / "modules" / "gadgets" / "models"
     (models / "tag.py").write_text(_UNMIGRATED_MODEL)
     sqlite = f"sqlite+aiosqlite:///{tmp_path}/probe_test.db"
     postgresql = "postgresql+asyncpg://u:p@127.0.0.1:9/probe_test"
     static = ("sandloom.core.testing.static_checks", "--root", str(root))
+    migrate = "sandloom.core.cli.migrate"
 
-    code, out = _app_command(root, sqlite, *static)
+    (code, out), (drift_code, drift_out) = _app_commands(
+        root, sqlite, [static, (migrate, "drift")]
+    )
     assert code == 0, out
     assert "migration chains (SANDLOOM-T002): coverage and ownership skipped" in out
     assert "SANDLOOM-B029" in out and "before production" in out, out
     assert "schema & deploy: OK (migration chains skipped)" in out, out
     assert "gadgets_tags" not in out, out
 
-    code, out = _app_command(root, sqlite, "sandloom.core.cli.migrate", "drift")
-    assert code == 0, out
-    assert "migration drift: skipped" in out and "SANDLOOM-B029" in out, out
+    assert drift_code == 0, drift_out
+    assert "migration drift: skipped" in drift_out and "SANDLOOM-B029" in drift_out, (
+        drift_out
+    )
 
-    code, out = _app_command(root, postgresql, *static)
+    pg_results = _app_commands(
+        root,
+        postgresql,
+        [
+            static,
+            (migrate, "upgrade-all", "--apply"),
+            (migrate, "upgrade-all"),
+            (migrate, "upgrade-core", "--apply"),
+        ],
+    )
+    code, out = pg_results[0]
     assert code == 1, out
     assert "table gadgets_tags is not created by its owning chain" in out, out
     assert "SANDLOOM-T002" in out and "skipped" not in out, out
 
     # The deploy gate: the chains are applied only once they create every
     # model's table; the refusal comes before any database is reached.
-    migrate = "sandloom.core.cli.migrate"
-    for command in (["upgrade-all", "--apply"], ["upgrade-all"]):
-        code, out = _app_command(root, postgresql, migrate, *command)
+    for code, out in pg_results[1:3]:
         assert code == 1, out
         assert "the migration chains do not create what the models declare" in out
         assert "[SANDLOOM-T002]; nothing was applied" in out, out
@@ -1584,8 +1672,10 @@ def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
         assert "cannot reach" not in out, out
     # the core chain covers its own tables: upgrade-core goes on (to the
     # unreachable database)
-    code, out = _app_command(root, postgresql, migrate, "upgrade-core", "--apply")
+    code, out = pg_results[3]
     assert "SANDLOOM-T002" not in out and "cannot reach" in out, out
     (models / "tag.py").unlink()
-    code, out = _app_command(root, postgresql, migrate, "upgrade-all", "--apply")
+    ((code, out),) = _app_commands(
+        root, postgresql, [(migrate, "upgrade-all", "--apply")]
+    )
     assert "SANDLOOM-T002" not in out and "cannot reach" in out, out
