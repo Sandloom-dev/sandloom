@@ -427,7 +427,7 @@ jobs:
           # The service's own credentials (the job-level dummy URL names a role
           # the server does not have): the workers create their databases here.
           DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
-        run: uv run pytest tests/architecture/ -q --no-cov -p no:cacheprovider -n 4 --dist load --durations=25
+        run: uv run pytest tests/architecture/ -q --no-cov -p no:cacheprovider -n 4 --dist worksteal --durations=25
 
       - name: Import-boundary manifest
         run: uv run python tools/checks/check_architecture.py
@@ -494,18 +494,19 @@ jobs:
 
   backend-tests:
     # PRs use Python 3.12 without slow multi-process suites or coverage, in
-    # two parts of one seed (the run id): each part takes half the files
+    # three parts of one seed (the run id): each part takes a third of the files
     # (`--sandloom-shard`), together the whole fast suite, as xdist workers
     # already split it. Full validation retains all four versions, coverage
-    # and the slow suites, each Python one job with a fresh seed.
+    # (sharded and combined by backend-coverage) and the slow suites, with
+    # py3.11, py3.12 and py3.14 split into two parts of one seed.
     needs: changes
     if: ${{ needs.changes.outputs.backend == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix: >-
-        ${{ fromJSON(inputs.full_validation && '{"include":[{"python":"3.11","coverage":false,"slow":true,"ledger":"py3.11"},{"python":"3.13","coverage":false,"slow":false,"ledger":"py3.13"},{"python":"3.14","coverage":false,"slow":false,"ledger":"py3.14"},{"python":"3.12","coverage":true,"slow":true,"ledger":"py3.12"}]}' || '{"include":[{"python":"3.12","coverage":false,"slow":false,"part":"1/2","ledger":"part1"},{"python":"3.12","coverage":false,"slow":false,"part":"2/2","ledger":"part2"}]}') }}
+        ${{ fromJSON(inputs.full_validation && '{"include":[{"python":"3.11","coverage":false,"slow":true,"part":"1/2","ledger":"py3.11-part1"},{"python":"3.11","coverage":false,"slow":true,"part":"2/2","ledger":"py3.11-part2"},{"python":"3.13","coverage":false,"slow":false,"ledger":"py3.13"},{"python":"3.14","coverage":false,"slow":false,"part":"1/2","ledger":"py3.14-part1"},{"python":"3.14","coverage":false,"slow":false,"part":"2/2","ledger":"py3.14-part2"},{"python":"3.12","coverage":true,"slow":true,"part":"1/2","ledger":"py3.12-part1"},{"python":"3.12","coverage":true,"slow":true,"part":"2/2","ledger":"py3.12-part2"}]}' || '{"include":[{"python":"3.12","coverage":false,"slow":false,"part":"1/3","ledger":"part1"},{"python":"3.12","coverage":false,"slow":false,"part":"2/3","ledger":"part2"},{"python":"3.12","coverage":false,"slow":false,"part":"3/3","ledger":"part3"}]}') }}
     name: backend-tests (py${{ matrix.python }}${{ matrix.coverage && ', coverage' || '' }}${{ !matrix.slow && ', not slow' || '' }}${{ matrix.part && ', part ' || '' }}${{ matrix.part }})
     defaults:
       run:
@@ -552,9 +553,9 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-          # One writer per Python key (of the PR's two parts, the first); all
-          # other jobs only restore this cache.
-          save-cache: ${{ matrix.part != '2/2' }}
+          # One writer per Python key (the unsharded row or the first part);
+          # all other jobs only restore this cache.
+          save-cache: ${{ !matrix.part || matrix.part == '1/2' || matrix.part == '1/3' }}
 
       - name: Install dependencies
         run: uv sync --frozen
@@ -589,10 +590,11 @@ jobs:
           --sandloom-skip-ledger=skip-ledger/postgresql-${{ matrix.ledger }}.json
           --sandloom-shuffle=${{ matrix.part && github.run_id || 'random' }}
           ${{ matrix.part && '--sandloom-shard=' || '' }}${{ matrix.part }}
-          ${{ matrix.coverage && '--cov --cov-report=term-missing --cov-report=html' || '' }}
+          ${{ matrix.coverage && '--cov --cov-report=' || '' }}
           ${{ !matrix.slow && '-m "not slow"' || '' }}
         env:
           COVERAGE_CORE: ${{ matrix.coverage && 'sysmon' || '' }}
+          COVERAGE_FILE: coverage-${{ matrix.ledger }}.db
           DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
           # The Redis instances come from .env.test's INFRA (cache db 15, the
           # rest db 14), as locally: no flat CACHE_URL / BROKER_URL here.
@@ -620,9 +622,52 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Upload coverage report
+      - name: Upload coverage data
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && matrix.coverage }}
+        # Informational only: an artifact-storage outage must not fail the job.
+        continue-on-error: true
+        with:
+          name: backend-coverage-data-${{ matrix.ledger }}
+          path: coverage-${{ matrix.ledger }}.db
+          if-no-files-found: error
+          retention-days: 3
+
+  backend-coverage:
+    # Combine the sharded Python 3.12 coverage data files into one report.
+    needs: [changes, backend-tests]
+    if: ${{ inputs.full_validation }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          save-cache: false
+      - name: Install dependencies
+        run: uv sync --frozen
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: backend-coverage-data-*
+          path: coverage-data
+          merge-multiple: true
+      - name: Combine coverage shards
+        run: |
+          uv run coverage combine --keep coverage-data/coverage-*.db
+          uv run coverage report
+          uv run coverage html
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
         # Informational only: an artifact-storage outage must not fail the job.
         continue-on-error: true
         with:
@@ -638,19 +683,19 @@ jobs:
     # a registry, a binding or a row behind; one process running everything
     # in a fresh order finds it. The seed is printed in the header and the
     # summary: replay with `uv run pytest -p no:xdist --sandloom-shuffle=<seed>
-    # --sandloom-shard=<k>/2`. docs/modules/testing.md#test-isolation.
-    # Two shards of one seed (the run id): each a serial process over half
-    # the files, dealt anew by every seed, together the whole selection.
+    # --sandloom-shard=<k>/4`. docs/modules/testing.md#test-isolation.
+    # Four shards of one seed (the run id): each a serial process over a quarter
+    # of the files, dealt anew by every seed, together the whole selection.
     # This input is known immediately; no classifier output is consumed.
     # Start the critical serial gate alongside classification, not behind it.
     if: ${{ inputs.full_validation }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
-    name: backend-tests-isolation (shard ${{ matrix.shard }}/2)
+        shard: [1, 2, 3, 4]
+    name: backend-tests-isolation (shard ${{ matrix.shard }}/4)
     defaults:
       run:
         working-directory: .
@@ -697,7 +742,7 @@ jobs:
         # process; the unfiltered full matrix above already exercises them.
         run: >-
           uv run pytest -q -p no:xdist -p no:cacheprovider
-          --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/2
+          --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/4
           -m "not subprocess_probe" --durations=25
         env:
           DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
@@ -718,9 +763,14 @@ jobs:
     # The same suites without Redis and the SQLite boot without asyncpg run in
     # `kernel-without-redis`, in parallel with this job.
     needs: changes
-    if: ${{ needs.changes.outputs.kernel == 'true' }}
+    if: ${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'kernel-without-batteries') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: kernel-without-batteries (shard ${{ matrix.shard }}/2)
     defaults:
       run:
         working-directory: .
@@ -741,7 +791,7 @@ jobs:
     env:
       DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
       JWT_SECRET: ci-kernel-lane-not-a-real-secret
-      SANDLOOM_TEST_OWNER: ci-kernel-without-batteries
+      SANDLOOM_TEST_OWNER: ci-kernel-without-batteries-${{ matrix.shard }}
       # The replaceability topologies are real uvicorn processes: missing
       # PostgreSQL/Redis fails the job instead of skipping.
       SANDLOOM_E2E_REQUIRED: "1"
@@ -803,7 +853,8 @@ jobs:
         # tests/architecture stays: it runs with the batteries hidden.
         run: >-
           .venv-kernel/bin/python -m pytest -q -n auto --dist loadfile
-          --durations=25 --sandloom-shuffle=random -p tools.ci.no_batteries
+          --durations=25 --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/2
+          -p tools.ci.no_batteries
           --deselect src/sandloom/core/tests/test_nesting_policy.py::test_nested_units_match_the_oracle_at_length
           --deselect src/sandloom/core/tests/test_architecture.py::test_architecture_checker_runs_without_violations
           --deselect tests/architecture/test_docs_generated.py
@@ -823,9 +874,9 @@ jobs:
     # files of the Redis-pending ratchet run on the kernel's memory drivers;
     # a last step removes asyncpg and boots the kernel on SQLite.
     needs: changes
-    if: ${{ needs.changes.outputs.kernel == 'true' }}
+    if: ${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'kernel-without-redis') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: .
@@ -933,10 +984,14 @@ jobs:
           uv pip uninstall --python .venv-kernel/bin/python \
             redis hiredis sandloom-redis sandloom-celery celery kombu
           .venv-kernel/bin/python -c "import importlib.util as u; assert not [m for m in ('redis', 'sandloom_redis', 'sandloom_celery', 'celery', 'kombu') if u.find_spec(m)]"
-          .venv-kernel/bin/python -m pytest --collect-only -qq --no-cov -p no:xdist \
+          if ! .venv-kernel/bin/python -m pytest --collect-only -qq --no-cov -p no:xdist \
             -p tools.ci.no_batteries -p tools.ci.no_redis \
             src/sandloom/core/tests tests/sdk tests/architecture \
-            tests/integration/replaceability
+            tests/integration/replaceability > "$RUNNER_TEMP/no-redis-collect.log" 2>&1; then
+            tail -n 100 "$RUNNER_TEMP/no-redis-collect.log"
+            exit 1
+          fi
+          tail -n 5 "$RUNNER_TEMP/no-redis-collect.log"
           pending=$(.venv-kernel/bin/python -c "from tools.ci.no_redis import load_pending; print(*sorted({t.split('::', 1)[0] for t in load_pending()[1]}))")
           .venv-kernel/bin/python -m pytest -q -n auto --dist loadfile --no-cov \
             --durations=25 --sandloom-shuffle=random \
@@ -972,7 +1027,7 @@ jobs:
     # other job runs these tests. Its skip ledger (lane `redis`) feeds the
     # skip-ledger job.
     needs: changes
-    if: ${{ needs.changes.outputs.kernel == 'true' }}
+    if: ${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'redis-drivers') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -1077,7 +1132,7 @@ jobs:
     # against the source tree instead of the wheel. Its skip ledger (lane
     # `celery`) feeds the skip-ledger job.
     needs: changes
-    if: ${{ needs.changes.outputs.kernel == 'true' }}
+    if: ${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'celery-drivers') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -1918,6 +1973,7 @@ jobs:
       - backend-static
       - supply-chain
       - backend-tests
+      - backend-coverage
       - backend-tests-isolation
       - kernel-without-batteries
       - kernel-without-redis

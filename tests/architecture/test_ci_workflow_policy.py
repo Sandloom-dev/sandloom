@@ -114,8 +114,8 @@ def test_uv_cache_has_one_writer_per_python_and_explicit_readers(runner):
     assert writers == [("ci.yml", "backend-tests")]
 
 
-#: Of a Python's matrix rows split into parts, only the first saves the cache.
-PART_WRITES = "${{ matrix.part != '2/2' }}"
+#: Of a Python's matrix rows split into parts, only the unsharded row or first saves the cache.
+PART_WRITES = "${{ !matrix.part || matrix.part == '1/2' || matrix.part == '1/3' }}"
 
 
 def test_serial_gate_only_omits_probes_still_covered_by_the_full_matrix(runner):
@@ -166,19 +166,25 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
             "python": "3.12",
             "coverage": False,
             "slow": False,
-            "part": "1/2",
+            "part": "1/3",
             "ledger": "part1",
         },
         {
             "python": "3.12",
             "coverage": False,
             "slow": False,
-            "part": "2/2",
+            "part": "2/3",
             "ledger": "part2",
         },
+        {
+            "python": "3.12",
+            "coverage": False,
+            "slow": False,
+            "part": "3/3",
+            "ledger": "part3",
+        },
     ]
-    # The parts share one seed, so together they are the whole fast suite;
-    # a full-validation row is one job with a fresh seed and no part.
+    # The parts share one seed, so together they are the whole suite.
     command = next(
         s["run"] for s in job["steps"] if "--sandloom-shuffle" in s.get("run", "")
     )
@@ -191,7 +197,13 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
     full = runner._expand_matrix(job, full_validation=True)
     assert {row["python"] for row in full} == {"3.11", "3.12", "3.13", "3.14"}
     assert {row["python"] for row in full if row["slow"]} == {"3.11", "3.12"}
-    assert [row["python"] for row in full if row["coverage"]] == ["3.12"]
+    assert [row["python"] for row in full if row["coverage"]] == ["3.12", "3.12"]
+    for python, expected_parts in (
+        ("3.11", ["1/2", "2/2"]),
+        ("3.12", ["1/2", "2/2"]),
+        ("3.14", ["1/2", "2/2"]),
+    ):
+        assert [r["part"] for r in full if r["python"] == python] == expected_parts
     # Each row's skip ledger has its own file and artifact (skip-ledger job).
     for rows in (full, runner._expand_matrix(job, full_validation=False)):
         assert len({row["ledger"] for row in rows}) == len(rows)
@@ -470,7 +482,15 @@ def test_the_kernel_lane_is_two_parallel_jobs_that_drop_nothing():
     without_redis = jobs["kernel-without-redis"]
     # Parallel: both wait for the classifier only, neither for the other.
     assert with_redis["needs"] == without_redis["needs"] == "changes"
-    assert with_redis["if"] == without_redis["if"]
+    assert (
+        with_redis["if"]
+        == "${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'kernel-without-batteries') }}"
+    )
+    assert (
+        without_redis["if"]
+        == "${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'kernel-without-redis') }}"
+    )
+    assert with_redis["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2]}}
     assert "kernel-without-redis" in jobs["ci-required"]["needs"]
     oracle = (
         "src/sandloom/core/tests/test_nesting_policy.py"
@@ -488,7 +508,11 @@ def test_the_kernel_lane_is_two_parallel_jobs_that_drop_nothing():
     # (no marker filter) names it.
     assert oracle in second
     assert "not slow" not in second
-    assert "-n auto --dist loadfile --durations=25 --sandloom-shuffle=random" in first
+    assert (
+        "-n auto --dist loadfile --durations=25"
+        " --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/2"
+        in first
+    )
     assert "-p tools.ci.no_batteries" in first
     assert "no_redis" not in first
     assert "uninstall" not in first
@@ -867,7 +891,7 @@ def test_architecture_tests_of_backend_static_run_on_four_workers_with_a_server(
     for the tests, which keep their own checks)."""
     job = workflow("ci.yml")["jobs"]["backend-static"]
     step = next(s for s in job["steps"] if "tests/architecture" in s.get("run", ""))
-    assert "-n 4 --dist load " in step["run"]
+    assert "-n 4 --dist worksteal " in step["run"]
     service = job["services"]["postgres"]
     assert service["ports"] == ["5433:5432"]
     # The workers connect with the step's DATABASE_URL, not the job's dummy one
@@ -1061,6 +1085,19 @@ print(json.dumps({{key: os.environ.get(key) for key in keys}}))
         (set(), True, False, frozenset()),
         # A release that reuses a green PR run of the same tree.
         (set(), True, False, frozenset({"backend-static", "examples", "docker-build"})),
+        (
+            set(),
+            True,
+            False,
+            frozenset(
+                {
+                    "kernel-without-batteries",
+                    "kernel-without-redis",
+                    "redis-drivers",
+                    "celery-drivers",
+                }
+            ),
+        ),
     ],
 )
 def test_gate_agrees_with_actual_github_job_conditions(runner, areas, full, pr, reused):

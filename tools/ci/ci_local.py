@@ -476,6 +476,10 @@ IGNORED_JOBS.update(
         "the run directory's *-artifact-skip-ledger/*.json (docs/contributing/local-ci.md)",
         (
             "ci.yml",
+            "backend-coverage",
+        ): "downloads the sharded py3.12 coverage artifacts and combines them",
+        (
+            "ci.yml",
             "ci-required",
         ): "hosted result aggregator; its fail-closed behavior is unit-tested",
     }
@@ -492,14 +496,15 @@ CHECKED_WORKFLOWS = ("ci.yml", "docs.yml", "architecture-check.yml")
 FINGERPRINTS: dict[str, str] = {
     "ci.yml:workflow-policy": "bd6288e4afd2fbf4",
     "ci.yml:changes": "1777994394060a98",
-    "ci.yml:backend-static": "503718f5a657569d",
+    "ci.yml:backend-static": "bacf83bda70d1ea9",
     "ci.yml:supply-chain": "f97313a67b7eacd0",
-    "ci.yml:backend-tests": "180a89247d8c71ee",
-    "ci.yml:backend-tests-isolation": "611e931a41f4b5cd",
-    "ci.yml:kernel-without-batteries": "62fb0a724158b96f",
-    "ci.yml:kernel-without-redis": "1b47947e933b0984",
-    "ci.yml:redis-drivers": "0c69e19ecb7be5fb",
-    "ci.yml:celery-drivers": "1fa03a69eb78e256",
+    "ci.yml:backend-tests": "fa98e89528926a1b",
+    "ci.yml:backend-coverage": "08dd2621cb73c68b",
+    "ci.yml:backend-tests-isolation": "491af5bf4c05b3e2",
+    "ci.yml:kernel-without-batteries": "85d4140da8e04bb2",
+    "ci.yml:kernel-without-redis": "bcec61d5c60f70fc",
+    "ci.yml:redis-drivers": "1d20e3dce682e678",
+    "ci.yml:celery-drivers": "b4e24e477895c645",
     "ci.yml:second-db-test-lane": "d88592063ec847e0",
     "ci.yml:skip-ledger": "26c3a5f95f413506",
     "ci.yml:benchmarks-security": "27f1de980280a470",
@@ -516,7 +521,7 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:architecture": "7fa82238721b3d55",
     "ci.yml:admin-ui": "2381440aadc9830d",
     "ci.yml:dependency-review": "2b19360e2aa6b603",
-    "ci.yml:ci-required": "2f64e441c11407a6",
+    "ci.yml:ci-required": "47b6b88525e6f23d",
     "docs.yml:build": "bb676cddff2387ef",
     "architecture-check.yml:check": "db0bbdfb0a5e7463",
 }
@@ -921,11 +926,14 @@ def local_jobs(root: Path) -> list[LocalJob]:
         for combo in combos:
             # A path value (examples' `path: examples/linkly`) names nothing
             # new beside its `app` and is no file-name part: left out, as is
-            # backend-tests' `ledger` (its skip-ledger file name).
+            # backend-tests' `ledger` (its skip-ledger file name). A shard
+            # `part` like "1/2" becomes "1of2" so sharded rows stay distinct.
             suffix = "-".join(
-                str(v)
+                str(v).replace("/", "of") if k == "part" else str(v)
                 for k, v in combo.items()
-                if not isinstance(v, bool) and "/" not in str(v) and k != "ledger"
+                if not isinstance(v, bool)
+                and (k == "part" or "/" not in str(v))
+                and k != "ledger"
             )
             name = f"{spec.local}-{suffix}" if suffix else spec.local
             jobs.append(LocalJob(name, spec, body, combo))
