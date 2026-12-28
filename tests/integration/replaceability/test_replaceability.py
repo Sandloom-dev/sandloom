@@ -523,6 +523,52 @@ def running(infra: Infra, procs: list[Proc]) -> Iterator[list[Proc]]:
         yield procs
 
 
+@dataclass(frozen=True)
+class SharedMono:
+    """A module-scoped monolith reused by tests that never stop or alter it."""
+
+    proc: Proc
+    users: Users
+
+
+@pytest.fixture(scope="module")
+def mono_all(infra: Infra) -> Iterator[SharedMono]:
+    """The standard monolith (``ALL`` on ``TRUST_ROOT``), started once.
+
+    Reused by tests that never alter module wiring or stop the process; each
+    test mints its own non-admin user id (so revocation marks never cross) and
+    restores any mutable fixture switch (``forged``, ``down``) in ``finally``.
+    """
+    users = Users()
+    with running(infra, mono(infra, users, ALL)) as (proc,):
+        yield SharedMono(proc, users)
+
+
+@pytest.fixture(scope="module")
+def mono_no_grants(infra: Infra) -> Iterator[SharedMono]:
+    """The ``NO_GRANTS`` monolith on ``NO_GRANTS_ROOT``, started once."""
+    users = Users()
+    with running(infra, mono(infra, users, NO_GRANTS, root=NO_GRANTS_ROOT)) as (proc,):
+        yield SharedMono(proc, users)
+
+
+@contextmanager
+def _topology_ctx(
+    request: pytest.FixtureRequest,
+    infra: Infra,
+    topology: str,
+    bindings: dict[str, dict[str, Any]] = SPLIT_BINDINGS,
+) -> Iterator[tuple[list[Proc], Users]]:
+    """Yield ``(procs, users)`` reusing ``mono_all`` for mono, fresh for split."""
+    if topology == "mono":
+        shared: SharedMono = request.getfixturevalue("mono_all")
+        yield [shared.proc], Users(admin=shared.users.admin)
+        return
+    users = Users()
+    with running(infra, split(infra, users, bindings)) as procs:
+        yield procs, users
+
+
 def boot_refusal(infra: Infra, procs: list[Proc]) -> str:
     """Start the one process of ``procs``; it must exit before ready: its log."""
     (proc,) = procs
@@ -681,7 +727,7 @@ def _forged_payload(payload: dict[str, Any], users: Users) -> dict[str, Any]:
 
 @pytest.mark.parametrize("topology", ["mono", "split"])
 def test_rights_come_from_a_replacement_issuer_and_a_forged_contributor_cannot_raise_them(
-    infra: Infra, topology: str
+    request: pytest.FixtureRequest, infra: Infra, topology: str
 ) -> None:
     """A1, A2 (validation §1.3): ``Role``/``Perm`` work on a replacement issuer.
 
@@ -689,14 +735,16 @@ def test_rights_come_from_a_replacement_issuer_and_a_forged_contributor_cannot_r
     writing rights, provenance or the subject loses its whole result: the
     login still succeeds, with the authorities' values only (KB-10).
     """
-    users = Users()
-    with running(infra, topology_of(topology, infra, users)) as procs:
+    with _topology_ctx(request, infra, topology) as (procs, users):
         issuer, provider = procs[0], _provider(procs)
         forge(provider, {})
-        _assert_rights_from_the_issuer(issuer, users)
-        for payload in FORGED_PAYLOADS:
-            forge(provider, _forged_payload(payload, users))
-            _assert_forged_dropped(issuer, users, payload)
+        try:
+            _assert_rights_from_the_issuer(issuer, users)
+            for payload in FORGED_PAYLOADS:
+                forge(provider, _forged_payload(payload, users))
+                _assert_forged_dropped(issuer, users, payload)
+        finally:
+            forge(provider, {})
 
 
 def test_a_forged_contributor_registered_before_the_issuer_cannot_raise_rights(
@@ -714,14 +762,16 @@ def test_a_forged_contributor_registered_before_the_issuer_cannot_raise_rights(
             _assert_forged_dropped(proc, users, payload)
 
 
-def test_a_critical_issuer_that_fails_refuses_the_login(infra: Infra) -> None:
+def test_a_critical_issuer_that_fails_refuses_the_login(mono_all: SharedMono) -> None:
     """A4: the critical rights contributor down → no token at all (503)."""
-    users = Users()
-    with running(infra, mono(infra, users, ALL)) as (proc,):
-        assert post(proc, "/api/v1/test_identity/down", {"on": True}).status == 200
+    proc, users = mono_all.proc, mono_all.users
+    assert post(proc, "/api/v1/test_identity/down", {"on": True}).status == 200
+    try:
         answer = mint(proc, users.admin)
         assert answer.status == 503
         assert answer.detail == UNAVAILABLE_ISSUER
+    finally:
+        assert post(proc, "/api/v1/test_identity/down", {"on": False}).status == 200
 
 
 def test_a_noncritical_rights_authority_refuses_the_boot(infra: Infra) -> None:
@@ -786,7 +836,7 @@ def grant(provider: Proc, user: str, tenant: str, op: str = "grant") -> Answer:
 
 @pytest.mark.parametrize("topology", ["mono", "split"])
 def test_tenant_grants_from_an_independent_provider_drive_scope_and_row_security(
-    infra: Infra, topology: str
+    request: pytest.FixtureRequest, infra: Infra, topology: str
 ) -> None:
     """B1-B5 (validation §1.4): the grant drives ``TenantScope`` and RLS.
 
@@ -795,109 +845,125 @@ def test_tenant_grants_from_an_independent_provider_drive_scope_and_row_security
     login closed (in the split also with its process stopped), and a token
     minted before the fault keeps the tenant it was granted.
     """
-    users = Users()
-    with running(infra, topology_of(topology, infra, users)) as procs:
+    with _topology_ctx(request, infra, topology) as (procs, users):
         issuer, provider = procs[0], _provider(procs)
         forge(provider, {})
-        assert grant(provider, users.user, T_A).body == {"tenant_ids": [T_A]}
+        try:
+            assert grant(provider, users.user, T_A).body == {"tenant_ids": [T_A]}
 
-        # B1: the grant binds T_A for TenantScope, the ORM guard and RLS
-        user = mint(issuer, users.user)
-        assert user.body["claims"]["tenant_ids"] == [T_A]
-        tok = token_of(user)
-        seen = _tenant_statuses(issuer, tok)
-        assert (seen["none"].status, seen["none"].body) == (200, {"tenant": T_A})
-        assert (seen["T_A"].status, seen["T_A"].body) == (200, {"tenant": T_A})
-        for key in ("T_B", "T_FOREIGN", "notes T_B"):
-            assert (seen[key].status, seen[key].detail) == (403, NOT_AUTHORIZED), key
-        assert seen["notes T_A"].status == 200
-        assert seen["notes T_A"].body == {
-            "rls_tenant_setting": T_A,
-            "bodies": ["note of A"],
-        }
+            # B1: the grant binds T_A for TenantScope, the ORM guard and RLS
+            user = mint(issuer, users.user)
+            assert user.body["claims"]["tenant_ids"] == [T_A]
+            tok = token_of(user)
+            seen = _tenant_statuses(issuer, tok)
+            assert (seen["none"].status, seen["none"].body) == (200, {"tenant": T_A})
+            assert (seen["T_A"].status, seen["T_A"].body) == (200, {"tenant": T_A})
+            for key in ("T_B", "T_FOREIGN", "notes T_B"):
+                assert (seen[key].status, seen[key].detail) == (
+                    403,
+                    NOT_AUTHORIZED,
+                ), key
+            assert seen["notes T_A"].status == 200
+            assert seen["notes T_A"].body == {
+                "rls_tenant_setting": T_A,
+                "bodies": ["note of A"],
+            }
 
-        # B2: no token, or a token with no grant: never a tenant
-        assert get(issuer, "/api/v1/shop/tenant", None, tenant=T_A).status == 401
-        admin = mint(issuer, users.admin)
-        assert admin.body["claims"]["tenant_ids"] == []
-        seen = _tenant_statuses(issuer, token_of(admin))
-        assert (seen["none"].status, seen["none"].detail) == (400, TENANT_REQUIRED)
-        for key in ("T_A", "T_B", "T_FOREIGN", "notes T_A", "notes T_B"):
-            assert (seen[key].status, seen[key].detail) == (403, NOT_AUTHORIZED), key
+            # B2: no token, or a token with no grant: never a tenant
+            assert get(issuer, "/api/v1/shop/tenant", None, tenant=T_A).status == 401
+            admin = mint(issuer, users.admin)
+            assert admin.body["claims"]["tenant_ids"] == []
+            seen = _tenant_statuses(issuer, token_of(admin))
+            assert (seen["none"].status, seen["none"].detail) == (400, TENANT_REQUIRED)
+            for key in ("T_A", "T_B", "T_FOREIGN", "notes T_A", "notes T_B"):
+                assert (seen[key].status, seen[key].detail) == (
+                    403,
+                    NOT_AUTHORIZED,
+                ), key
 
-        # B3: a forged contributor writing tenants is dropped whole (KB-10):
-        # the token carries the grant provider's tenants only
-        for payload in (
-            {"tenant_id": T_FOREIGN},
-            {"org_id": T_FOREIGN},
-            {"tenant_ids": [T_FOREIGN]},
-        ):
-            forge(provider, payload)
-            answer = mint(issuer, users.user)
-            assert answer.status == 200, (payload, answer)
-            assert answer.body["claims"]["tenant_ids"] == [T_A], payload
-            assert answer.body["claims"]["claims_sources_failed"] == ["forged"]
-            assert "tenant_id" not in answer.body["claims"], payload
-            assert "org_id" not in answer.body["claims"], payload
-            seen = get(
-                issuer, "/api/v1/shop/tenant", token_of(answer), tenant=T_FOREIGN
+            # B3: a forged contributor writing tenants is dropped whole (KB-10):
+            # the token carries the grant provider's tenants only
+            for payload in (
+                {"tenant_id": T_FOREIGN},
+                {"org_id": T_FOREIGN},
+                {"tenant_ids": [T_FOREIGN]},
+            ):
+                forge(provider, payload)
+                answer = mint(issuer, users.user)
+                assert answer.status == 200, (payload, answer)
+                assert answer.body["claims"]["tenant_ids"] == [T_A], payload
+                assert answer.body["claims"]["claims_sources_failed"] == ["forged"]
+                assert "tenant_id" not in answer.body["claims"], payload
+                assert "org_id" not in answer.body["claims"], payload
+                seen = get(
+                    issuer, "/api/v1/shop/tenant", token_of(answer), tenant=T_FOREIGN
+                )
+                assert (seen.status, seen.detail) == (403, NOT_AUTHORIZED), payload
+            forge(provider, {})
+
+            # B5: revoking the grant revokes the user's tokens in every process
+            assert (
+                grant(provider, users.user, T_A, op="revoke").body["tenant_ids"] == []
             )
-            assert (seen.status, seen.detail) == (403, NOT_AUTHORIZED), payload
-        forge(provider, {})
+            old = get(issuer, "/api/v1/shop/tenant", tok, tenant=T_A)
+            assert (old.status, old.detail) == (401, "Token has been revoked")
+            old = get(issuer, "/api/v1/notes/items", tok, tenant=T_A)
+            assert (old.status, old.detail) == (401, "Token has been revoked")
+            time.sleep(2.5)  # past AUTH_REVOCATION_CLOCK_SKEW_SECONDS (2.0)
+            again = mint(issuer, users.user)
+            assert again.body["claims"]["tenant_ids"] == []
+            assert (
+                get(issuer, "/api/v1/shop/tenant", token_of(again), tenant=T_A).status
+                == 403
+            )
 
-        # B5: revoking the grant revokes the user's tokens in every process
-        assert grant(provider, users.user, T_A, op="revoke").body["tenant_ids"] == []
-        old = get(issuer, "/api/v1/shop/tenant", tok, tenant=T_A)
-        assert (old.status, old.detail) == (401, "Token has been revoked")
-        old = get(issuer, "/api/v1/notes/items", tok, tenant=T_A)
-        assert (old.status, old.detail) == (401, "Token has been revoked")
-        time.sleep(2.5)  # past AUTH_REVOCATION_CLOCK_SKEW_SECONDS (2.0)
-        again = mint(issuer, users.user)
-        assert again.body["claims"]["tenant_ids"] == []
-        assert (
-            get(issuer, "/api/v1/shop/tenant", token_of(again), tenant=T_A).status
-            == 403
-        )
-
-        # B4: the provider down fails the login closed
-        assert grant(provider, users.user, T_B).body == {"tenant_ids": [T_B]}
-        before = token_of(mint(issuer, users.user))
-        assert post(provider, "/api/v1/grants/down", {"on": True}).status == 200
-        down = mint(issuer, users.user)
-        assert (down.status, down.detail) == (503, UNAVAILABLE_GRANTS)
-        kept = get(issuer, "/api/v1/shop/tenant", before, tenant=T_B)
-        assert (kept.status, kept.body) == (200, {"tenant": T_B})
-        forge(provider, {"tenant_ids": [T_FOREIGN]})
-        down = mint(issuer, users.user)
-        assert (down.status, down.detail) == (503, UNAVAILABLE_GRANTS)
-        forge(provider, {})
-        assert post(provider, "/api/v1/grants/down", {"on": False}).status == 200
-        if topology == "split":
-            provider.close()  # the port too: the peer refuses connections
-            down = mint(issuer, users.user)
-            assert (down.status, down.detail) == (503, UNAVAILABLE_GRANTS)
-            kept = get(issuer, "/api/v1/shop/tenant", before, tenant=T_B)
-            assert (kept.status, kept.body) == (200, {"tenant": T_B})
+            # B4: the provider down fails the login closed
+            assert grant(provider, users.user, T_B).body == {"tenant_ids": [T_B]}
+            before = token_of(mint(issuer, users.user))
+            assert post(provider, "/api/v1/grants/down", {"on": True}).status == 200
+            try:
+                down = mint(issuer, users.user)
+                assert (down.status, down.detail) == (503, UNAVAILABLE_GRANTS)
+                kept = get(issuer, "/api/v1/shop/tenant", before, tenant=T_B)
+                assert (kept.status, kept.body) == (200, {"tenant": T_B})
+                forge(provider, {"tenant_ids": [T_FOREIGN]})
+                down = mint(issuer, users.user)
+                assert (down.status, down.detail) == (503, UNAVAILABLE_GRANTS)
+            finally:
+                forge(provider, {})
+                assert (
+                    post(provider, "/api/v1/grants/down", {"on": False}).status == 200
+                )
+            if topology == "split":
+                provider.close()  # the port too: the peer refuses connections
+                down = mint(issuer, users.user)
+                assert (down.status, down.detail) == (503, UNAVAILABLE_GRANTS)
+                kept = get(issuer, "/api/v1/shop/tenant", before, tenant=T_B)
+                assert (kept.status, kept.body) == (200, {"tenant": T_B})
+        finally:
+            if topology == "mono":
+                forge(provider, {})
 
 
 NO_GRANTS = [f"{M}test_identity", f"{M}forged", f"{M}notes", f"{M}shop"]
 
 
-def test_without_a_grant_provider_no_tenant_is_bound(infra: Infra) -> None:
+def test_without_a_grant_provider_no_tenant_is_bound(
+    mono_no_grants: SharedMono,
+) -> None:
     """B6, first half: no tenant-grant provider deployed → no tenant at all."""
-    users = Users()
-    with running(infra, mono(infra, users, NO_GRANTS, root=NO_GRANTS_ROOT)) as (proc,):
-        forge(proc, {})
-        answer = mint(proc, users.user)
-        assert "tenant_ids" not in answer.body["claims"]
-        seen = _tenant_statuses(proc, token_of(answer))
-        assert (seen["none"].status, seen["none"].detail) == (400, TENANT_REQUIRED)
-        for key in ("T_A", "T_B", "T_FOREIGN", "notes T_A", "notes T_B"):
-            assert (seen[key].status, seen[key].detail) == (403, NOT_AUTHORIZED), key
+    proc, users = mono_no_grants.proc, Users(admin=mono_no_grants.users.admin)
+    forge(proc, {})
+    answer = mint(proc, users.user)
+    assert "tenant_ids" not in answer.body["claims"]
+    seen = _tenant_statuses(proc, token_of(answer))
+    assert (seen["none"].status, seen["none"].detail) == (400, TENANT_REQUIRED)
+    for key in ("T_A", "T_B", "T_FOREIGN", "notes T_A", "notes T_B"):
+        assert (seen[key].status, seen[key].detail) == (403, NOT_AUTHORIZED), key
 
 
 def test_without_a_grant_provider_a_forged_contributor_binds_no_tenant(
-    infra: Infra,
+    mono_no_grants: SharedMono,
 ) -> None:
     """B6, second half: ``forged`` writes ``tenant_ids`` with no grant provider.
 
@@ -905,9 +971,9 @@ def test_without_a_grant_provider_a_forged_contributor_binds_no_tenant(
     composition, so ``forged`` is a violator and its tenants never reach a
     token (the read side of B6, a token minted elsewhere, is KB-11).
     """
-    users = Users()
-    with running(infra, mono(infra, users, NO_GRANTS, root=NO_GRANTS_ROOT)) as (proc,):
-        forge(proc, {"tenant_ids": [T_FOREIGN, T_B]})
+    proc, users = mono_no_grants.proc, Users(admin=mono_no_grants.users.admin)
+    forge(proc, {"tenant_ids": [T_FOREIGN, T_B]})
+    try:
         answer = mint(proc, users.user)
         assert answer.status == 200, answer
         assert "tenant_ids" not in answer.body["claims"]
@@ -916,6 +982,8 @@ def test_without_a_grant_provider_a_forged_contributor_binds_no_tenant(
         assert seen["T_B"].status != 200
         assert seen["T_FOREIGN"].status != 200
         assert seen["notes T_B"].status != 200
+    finally:
+        forge(proc, {})
 
 
 # ---------------------------------------------------------------------------
@@ -933,19 +1001,15 @@ BUY = {
 
 @pytest.mark.parametrize("topology", ["mono", "split"])
 def test_an_unrelated_fact_gates_a_route_locally_and_over_rpc(
-    infra: Infra, topology: str
+    request: pytest.FixtureRequest, infra: Infra, topology: str
 ) -> None:
     """C1, C2 (validation §1.5): ``Entitled`` on the owner's fact, no kernel change.
 
     In the split the fact is answered over ``inventory.facts.v1``; the owner's
     process stopped → 503, never an allow.
     """
-    users = Users()
     bindings = {"grants.claims.v1": {}, "inventory.facts.v1": {}}
-    procs = (
-        mono(infra, users, ALL) if topology == "mono" else split(infra, users, bindings)
-    )
-    with running(infra, procs) as procs:
+    with _topology_ctx(request, infra, topology, bindings=bindings) as (procs, users):
         issuer, provider = procs[0], _provider(procs)
         tok = token_of(mint(issuer, users.user))
         for path, status in BUY.items():
