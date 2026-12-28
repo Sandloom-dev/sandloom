@@ -21,27 +21,18 @@ def _layout(root: Path) -> add.Layout:
     )
 
 
-def test_disposable_database_guard() -> None:
+def test_disposable_database_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """The harness refuses to reset anything but an obvious TEST database."""
-    import os
-
     from sandloom.core.testing.database import assert_disposable_test_database
 
-    saved = os.environ.pop("ENVIRONMENT", None)
-    intended = os.environ.pop("SANDLOOM_TEST_DATABASE_URL", None)
-    try:
-        with pytest.raises(RuntimeError, match="Refusing"):
-            assert_disposable_test_database("postgresql+asyncpg://u:p@db/production")
-        assert_disposable_test_database("postgresql+asyncpg://u:p@db/app_test")
-        os.environ["ENVIRONMENT"] = "test"
-        with pytest.raises(RuntimeError, match="Refusing"):
-            assert_disposable_test_database("postgresql+asyncpg://u:p@db/anything")
-    finally:
-        os.environ.pop("ENVIRONMENT", None)
-        if saved is not None:
-            os.environ["ENVIRONMENT"] = saved
-        if intended is not None:
-            os.environ["SANDLOOM_TEST_DATABASE_URL"] = intended
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("SANDLOOM_TEST_DATABASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="Refusing"):
+        assert_disposable_test_database("postgresql+asyncpg://u:p@db/production")
+    assert_disposable_test_database("postgresql+asyncpg://u:p@db/app_test")
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    with pytest.raises(RuntimeError, match="Refusing"):
+        assert_disposable_test_database("postgresql+asyncpg://u:p@db/anything")
 
 
 def test_reset_refuses_a_database_other_than_the_explicitly_named_one(
@@ -255,6 +246,7 @@ print("ok")
 """
 
 
+@pytest.mark.subprocess_probe
 def test_add_module_register_is_declarative(tmp_path: Path) -> None:
     """register is built by define_module and returns a ModuleDescriptor.
 

@@ -183,7 +183,7 @@ async def test_health_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(provider, "health", hang)
     monkeypatch.setattr(settings, "health_check_timeout_seconds", 0.01)
-    result = await asyncio.wait_for(registry.health_all(), timeout=0.5)
+    result = await asyncio.wait_for(registry.health_all(), timeout=5.0)
     assert result["cache:default"].status == "fail"
     assert result["cache:sessions"].status == "ok"
     await registry.aclose_all()

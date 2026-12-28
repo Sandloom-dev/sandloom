@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 import sys
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -200,9 +202,23 @@ def test_the_warning_names_the_column_and_both_fixes() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _forget(prefix: str) -> None:
-    for name in [m for m in sys.modules if m == prefix or m.startswith(prefix + ".")]:
-        del sys.modules[name]
+@contextmanager
+def _isolated_modules(prefix: str) -> Iterator[None]:
+    """Snapshot matching ``sys.modules`` entries, restoring prior ones and
+    dropping newly imported ones on exit."""
+
+    def _matches(name: str) -> bool:
+        return name == prefix or name.startswith(prefix + ".")
+
+    saved = {name: sys.modules[name] for name in list(sys.modules) if _matches(name)}
+    try:
+        yield
+    finally:
+        for name in [m for m in sys.modules if _matches(m)]:
+            if name in saved:
+                sys.modules[name] = saved[name]
+            else:
+                sys.modules.pop(name, None)
 
 
 class _ReachedConfig(Exception):
@@ -235,12 +251,10 @@ def test_the_runner_walks_every_module_below_the_models_package(
     (models / "item.py").write_text("")
     (models / "nested" / "deep.py").write_text("")
     monkeypatch.syspath_prepend(str(tmp_path))
-    try:
+    with _isolated_modules("walkedpkg"):
         _import_the_models_of(monkeypatch, "walkedpkg.models")
         assert "walkedpkg.models.item" in sys.modules
         assert "walkedpkg.models.nested.deep" in sys.modules
-    finally:
-        _forget("walkedpkg")
 
 
 def test_the_runner_skips_tests_and_migrations_below_the_models_package(
@@ -263,7 +277,7 @@ def test_the_runner_skips_tests_and_migrations_below_the_models_package(
     ):
         skipped.write_text("raise RuntimeError('imported by the runner')\n")
     monkeypatch.syspath_prepend(str(tmp_path))
-    try:
+    with _isolated_modules("skippkg"):
         _import_the_models_of(monkeypatch, "skippkg.models")
         assert "skippkg.models.item" in sys.modules
         assert "skippkg.models.nested.deep" in sys.modules
@@ -275,8 +289,6 @@ def test_the_runner_skips_tests_and_migrations_below_the_models_package(
             "skippkg.models.nested.tests.test_deep",
         ):
             assert skipped not in sys.modules
-    finally:
-        _forget("skippkg")
 
 
 def test_the_runner_takes_a_plain_models_module(
@@ -284,11 +296,9 @@ def test_the_runner_takes_a_plain_models_module(
 ) -> None:
     (tmp_path / "plainmodels.py").write_text("")
     monkeypatch.syspath_prepend(str(tmp_path))
-    try:
+    with _isolated_modules("plainmodels"):
         _import_the_models_of(monkeypatch, "plainmodels")
         assert "plainmodels" in sys.modules
-    finally:
-        _forget("plainmodels")
 
 
 def test_a_missing_models_module_still_raises(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from sandloom.core.loader.plugin_loader import ModuleLoadError
 from sandloom.core.testing import ModuleBootError, boot_module_alone
 
 # --- positive detection: the gate catches boot-time coupling --------------
@@ -77,7 +78,6 @@ async def test_startup_coupling_fails_the_boot(probes) -> None:
 
 
 async def test_registration_coupling_fails_the_boot(probes) -> None:
-    with pytest.raises(Exception) as excinfo:  # any refusal
+    with pytest.raises(ModuleLoadError) as excinfo:
         await boot_module_alone("bootprobe_eager")
-    assert not isinstance(excinfo.value, ModuleBootError)
     assert "bootprobe_eager" in str(excinfo.value), excinfo.value

@@ -260,24 +260,21 @@ class TestLoggerConfiguration:
 
     def test_logger_exists_and_configured(self) -> None:
         """Test that logger is properly configured."""
-        assert logger is not None
-        assert logger.name == "sandloom.core.errors"
         assert isinstance(logger, logging.Logger)
+        assert logger.name == "sandloom.core.errors"
 
-    def test_logger_can_log_messages(self) -> None:
-        """Test that logger can log messages at different levels."""
-        with (
-            patch.object(logger, "error") as mock_error,
-            patch.object(logger, "warning") as mock_warning,
-            patch.object(logger, "info") as mock_info,
-        ):
+    def test_logger_can_log_messages(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Test that logger emits records at each level."""
+        with caplog.at_level(logging.INFO, logger=logger.name):
             logger.error("Test error message")
             logger.warning("Test warning message")
             logger.info("Test info message")
 
-            mock_error.assert_called_once_with("Test error message")
-            mock_warning.assert_called_once_with("Test warning message")
-            mock_info.assert_called_once_with("Test info message")
+        assert [(r.name, r.levelname, r.getMessage()) for r in caplog.records] == [
+            (logger.name, "ERROR", "Test error message"),
+            (logger.name, "WARNING", "Test warning message"),
+            (logger.name, "INFO", "Test info message"),
+        ]
 
 
 class TestIntegration:

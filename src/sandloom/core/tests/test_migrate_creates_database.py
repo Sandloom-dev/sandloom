@@ -106,10 +106,14 @@ def test_a_concurrent_caller_never_sees_an_uninitialized_database(
 
     monkeypatch.setattr(migrations.logger, "info", info)
     seen: dict[str, tuple[bool, set[str]]] = {}
+    errors: list[tuple[str, BaseException]] = []
 
     def ensure(label: str) -> None:
-        created = ensure_database(target)
-        seen[label] = (created, _extensions(target))
+        try:
+            created = ensure_database(target)
+            seen[label] = (created, _extensions(target))
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - surfaced below
+            errors.append((label, exc))
 
     a = threading.Thread(target=ensure, args=("a",))
     b = threading.Thread(target=ensure, args=("b",))
@@ -117,18 +121,25 @@ def test_a_concurrent_caller_never_sees_an_uninitialized_database(
         a.start()
         assert paused.wait(10), "creator A never reached CREATE DATABASE"
         b.start()
-        for _ in range(200):
-            if "b" in seen or _waits_on_advisory(admin):
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if "b" in seen or errors or _waits_on_advisory(admin):
                 break
             time.sleep(0.02)
         resume.set()
         a.join(10)
         b.join(10)
+        assert not a.is_alive() and not b.is_alive()
+        assert not errors, errors
         assert seen["a"][0] is True and seen["b"][0] is False
         for created, extensions in seen.values():
             assert {"citext", "pg_trgm"} <= extensions, (created, extensions)
     finally:
         resume.set()
+        if a.ident is not None:
+            a.join(10)
+        if b.ident is not None:
+            b.join(10)
         with admin.connect() as conn:  # type: ignore[attr-defined]
             conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()  # type: ignore[attr-defined]

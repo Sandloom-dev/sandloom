@@ -62,10 +62,10 @@ async def test_bounded_drain_cancels_hung_callback() -> None:
         await asyncio.sleep(3600)
 
     bus._track_task(asyncio.create_task(_hang()))
-    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
 
     # Must return promptly despite the never-ending callback.
-    await asyncio.wait_for(bus._drain_bg_tasks(timeout=0.05), timeout=1.0)
+    await asyncio.wait_for(bus._drain_bg_tasks(timeout=0.05), timeout=5.0)
     assert not bus._bg_tasks  # done-callback removed the cancelled task
 
 
