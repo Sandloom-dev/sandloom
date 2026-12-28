@@ -358,3 +358,86 @@ def test_partial_publish_follows_its_cause() -> None:
     assert transient.published == ["1-0"] and transient.retryable is True
     assert PartialPublish("x", retryable=False).retryable is False
     assert partial_publish([], "x", ValueError("boom")).retryable is True
+
+
+@pytest.mark.asyncio
+async def test_default_publish_encoded_falls_back_to_publish_and_publish_many() -> None:
+    import meteorjson
+
+    class _PlainProvider(EventTransportProvider):
+        contract_version = 2
+        supported_features = frozenset({"durable"})
+
+        def __init__(self) -> None:
+            super().__init__(name="t", driver="t", options={})
+            self.published: list[tuple[str, Any]] = []
+            self.batches: list[list[tuple[str, Any]]] = []
+
+        async def publish(self, stream: str, envelope: Any) -> str:
+            self.published.append((stream, envelope))
+            return "1-0"
+
+        async def publish_many(self, items: Any) -> list[str]:
+            self.batches.append(list(items))
+            return [f"{i + 1}-0" for i in range(len(items))]
+
+        async def ensure_group(
+            self, stream: str, group: str, *, start_id: str = "0"
+        ) -> None: ...
+        async def consume(
+            self,
+            stream: str,
+            *,
+            group: str,
+            consumer: str,
+            count: int = 10,
+            block_ms: int | None = None,
+        ) -> list[Any]:
+            return []
+
+        async def ack(self, delivery: Any) -> None: ...
+        async def ack_many(self, deliveries: Any) -> None: ...
+        async def dead_letter(self, delivery: Any, *, reason: str) -> None: ...
+        def never_dead_letter(self, stream: str, group: str) -> None: ...
+        async def claim_group_owner(
+            self, stream: str, group: str, owner: Any
+        ) -> None: ...
+        async def group_owner(self, stream: str, group: str) -> Any:
+            return None
+
+        async def list_group_owners(self) -> list[Any]:
+            return []
+
+        async def transfer_group_owner(
+            self, stream: str, group: str, *, expected: Any, owner: Any
+        ) -> bool:
+            return False
+
+        async def release_group_owner(self, stream: str, group: str) -> bool:
+            return False
+
+        def retention(self) -> Any:
+            from sandloom.core.infra.ports.eventbus import Retention
+
+            return Retention(None, None)
+
+    env = {
+        "id": "e1",
+        "channel": "a.b.v1",
+        "schema_version": "v1",
+        "trace_id": None,
+        "emitted_at": "2026-01-01T00:00:00+00:00",
+        "payload": {"n": 1},
+    }
+    raw = meteorjson.dumps(env)
+    provider = _PlainProvider()
+    assert await provider.publish_encoded("a.b.v1", raw) == "1-0"
+    assert provider.published == [("a.b.v1", env)]
+    assert await provider.publish_many_encoded([]) == []
+    assert await provider.publish_many_encoded([("a.b.v1", raw)]) == ["1-0"]
+    assert provider.batches == [[("a.b.v1", env)]]
+
+    mem = MemoryTransport()
+    assert await mem.publish_encoded("a.b.v1", raw) == "1-0"
+    assert await mem.publish_many_encoded([]) == []
+    assert await mem.publish_many_encoded([("a.b.v1", raw)]) == ["2-0"]

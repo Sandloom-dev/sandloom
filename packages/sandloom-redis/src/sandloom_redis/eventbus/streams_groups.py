@@ -259,8 +259,11 @@ class _StreamsGroups(_StreamsTransportBase):
         return StreamInfo(length=length, last_id=last_id, last_entry_age_seconds=age)
 
     @_mapped
-    async def oldest_unacked_age_seconds(self, stream: str, group: str) -> float | None:
-        """``XINFO GROUPS`` plus at most one O(1)/O(log N) command.
+    async def oldest_unacked_age_seconds(
+        self, stream: str, group: str, group_info: GroupInfo | None = None
+    ) -> float | None:
+        """``XINFO GROUPS`` (skipped when ``group_info`` is given) plus at most
+        one O(1)/O(log N) command.
 
         Entry ids carry their append time (``<ms>-<seq>``), so the age of the
         oldest unacknowledged entry needs no payload read: the ``XPENDING``
@@ -268,20 +271,25 @@ class _StreamsGroups(_StreamsTransportBase):
         """
         client = await self._client()
         key = self.key(stream)
-        found = next(
-            (
-                g
-                for g in await self._xinfo_groups(client, stream)
-                if str(g.get("name")) == group
-            ),
-            None,
-        )
-        if found is None:
-            return None
-        pending = _as_int(found.get("pending"))
-        lag = _as_int(found.get("lag"))
-        last = found.get("last-delivered-id")
-        last_delivered_id = None if last is None else str(last)
+        if group_info is not None:
+            pending = group_info.pending
+            lag = group_info.lag
+            last_delivered_id = group_info.last_delivered_id
+        else:
+            found = next(
+                (
+                    g
+                    for g in await self._xinfo_groups(client, stream)
+                    if str(g.get("name")) == group
+                ),
+                None,
+            )
+            if found is None:
+                return None
+            pending = _as_int(found.get("pending"))
+            lag = _as_int(found.get("lag"))
+            last = found.get("last-delivered-id")
+            last_delivered_id = None if last is None else str(last)
         oldest: str | None = None
         if pending:
             summary = await client.xpending(key, group)

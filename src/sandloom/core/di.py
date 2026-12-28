@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import suppress
 from datetime import datetime
 from functools import cache as _dependency_cache
@@ -928,6 +928,7 @@ __all__ = [
     "bind_contract_session",
     "revoke_user_tokens",
     "revoke_user_tokens_on_commit",
+    "revoke_users_tokens_on_commit",
     "apply_pending_revocation",
     "ensure_token_not_revoked",
     "public",
@@ -1061,6 +1062,33 @@ async def revoke_user_tokens_on_commit(
 
     mark = await _revocation.revoke_user_tokens_on_commit(
         user_id,
+        reason=reason,
+        valid_after=valid_after,
+        database=database,
+        require_immediate=require_immediate,
+    )
+    return math.ceil(mark)
+
+
+async def revoke_users_tokens_on_commit(
+    user_ids: Iterable[Any],
+    *,
+    reason: str,
+    valid_after: int | None = None,
+    database: str | None = None,
+    require_immediate: bool = False,
+) -> int:
+    """Revoke ``user_ids``' access tokens AFTER the current UoW commits.
+
+    Batched form of :func:`revoke_user_tokens_on_commit` with the same
+    security guarantees (fail-closed ``require_immediate=True``, durable outbox
+    records, one post-commit batch write). Returns the fixed ``valid_after``
+    mark in whole seconds, rounded UP.
+    See :func:`sandloom.core.auth.revocation.revoke_users_tokens_on_commit`.
+    """
+
+    mark = await _revocation.revoke_users_tokens_on_commit(
+        user_ids,
         reason=reason,
         valid_after=valid_after,
         database=database,

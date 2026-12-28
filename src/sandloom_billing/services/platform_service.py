@@ -3,7 +3,7 @@
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sandloom.sdk import record_audit
@@ -21,6 +21,7 @@ from sandloom_billing.models.subscription import BillingSubscription
 from sandloom_billing.schemas.platform import (
     CreditAdjustment,
     CreditAdjustmentResult,
+    PlatformAttentionSummary,
     ProductUpdate,
 )
 from sandloom_billing.services.billing_service import BillingService
@@ -363,4 +364,47 @@ class PlatformBillingService:
                     .limit(limit)
                 )
             ).all()
+        )
+
+    ATTENTION_COUNT_CAP = 100
+
+    @classmethod
+    async def attention_summary(cls, db: AsyncSession) -> PlatformAttentionSummary:
+        """Bounded counts of failed webhooks and intents awaiting follow-up.
+
+        Each subquery stops after ``ATTENTION_COUNT_CAP + 1`` rows so an outage
+        never triggers a full-table count scan or transfers full row payloads.
+        """
+        cap = cls.ATTENTION_COUNT_CAP
+        failed_webhooks_subq = (
+            select(StripeEvent.id)
+            .where(StripeEvent.status == "failed")
+            .limit(cap + 1)
+            .subquery()
+        )
+        followup_intents_subq = (
+            select(OperationIntent.id)
+            .where(OperationIntent.followup_at.is_not(None))
+            .limit(cap + 1)
+            .subquery()
+        )
+        row = (
+            await db.execute(
+                select(
+                    select(func.count())
+                    .select_from(failed_webhooks_subq)
+                    .scalar_subquery(),
+                    select(func.count())
+                    .select_from(followup_intents_subq)
+                    .scalar_subquery(),
+                )
+            )
+        ).one()
+        failed_raw = int(row[0] or 0)
+        followup_raw = int(row[1] or 0)
+        return PlatformAttentionSummary(
+            failed_webhooks=min(failed_raw, cap),
+            failed_webhooks_has_more=failed_raw > cap,
+            followup_intents=min(followup_raw, cap),
+            followup_intents_has_more=followup_raw > cap,
         )

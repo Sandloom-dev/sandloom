@@ -499,6 +499,9 @@ class PostgresqlSql:
     def search_index_options(self) -> dict[str, Any]:
         return {"postgresql_using": "gin"}
 
+    def prefix_index_options(self, columns: Sequence[str]) -> dict[str, Any]:
+        return {"postgresql_ops": dict.fromkeys(columns, "varchar_pattern_ops")}
+
     def search_operand(self, column: str, case_insensitive: bool) -> str:
         # A text opclass cannot serve citext's own ILIKE operator, so a
         # case-insensitive column is indexed (and searched) as ``::text``.
@@ -810,6 +813,10 @@ class SqliteSql:
 
     def search_index_options(self) -> None:
         # No index serves LIKE '%term%' in SQLite; the search runs unindexed.
+        return None
+
+    def prefix_index_options(self, columns: Sequence[str]) -> None:
+        # SQLite uses BINARY collation by default for LIKE prefix scans.
         return None
 
     def search_operand(self, column: str, case_insensitive: bool) -> None:

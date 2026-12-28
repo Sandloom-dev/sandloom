@@ -11,10 +11,11 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, String, Uuid
+from sqlalchemy import JSON, Index, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sandloom.core.sql_alchemy.base import Base
+from sandloom.core.sql_alchemy.portable import prefix_index
 
 
 def _utc_naive_now() -> datetime:  # pragma: no cover - trivial
@@ -23,6 +24,10 @@ def _utc_naive_now() -> datetime:  # pragma: no cover - trivial
 
 class AuditLogEntry(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_occurred_at_id", "occurred_at", "id"),
+        prefix_index("ix_audit_log_action_pattern", "action"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)
     occurred_at: Mapped[datetime] = mapped_column(

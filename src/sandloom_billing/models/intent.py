@@ -47,6 +47,15 @@ LIVE_INTENT_STATUSES = (INTENT_PENDING, INTENT_ISSUED)
 #: generically.
 LIVE_REQUEST_WHERE = "status IN ('pending', 'issued')"
 
+#: The open-compensations index's predicate, as literal SQL: shared between
+#: ``ix_billing_intents_open_compensations`` and
+#: ``services.reconciler_health._compensations`` so PostgreSQL keeps matching
+#: the partial index under generic prepared-statement plans.
+OPEN_COMPENSATIONS_WHERE = (
+    "status IN ('pending', 'revoked') AND psp_expired_at IS NULL "
+    "AND (reconcile_error IS NOT NULL OR followup_at IS NOT NULL)"
+)
+
 OPERATION_CHECKOUT = "checkout"
 OPERATION_CUSTOMER_PORTAL = "customer_portal"
 
@@ -84,6 +93,14 @@ class OperationIntent(Base):
             "created_at",
             where="status = 'revoked' AND operation = 'checkout' "
             "AND psp_expired_at IS NULL AND reconcile_attempts > 0",
+        ),
+        # ReconcilerHealthCheck._compensations(): open failed compensations and
+        # operator follow-ups (including reconcile_attempts = 0 rows that
+        # ix_billing_intents_owed_expiry excludes).
+        partial_index(
+            "ix_billing_intents_open_compensations",
+            "followup_at",
+            where=OPEN_COMPENSATIONS_WHERE,
         ),
     )
 

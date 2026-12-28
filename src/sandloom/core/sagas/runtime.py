@@ -140,6 +140,10 @@ class SagaNotInstalled(RuntimeError):
     """No saga runtime on the active core (sagas are wired by ``create_app``)."""
 
 
+class _LeaseLost(Exception):
+    """Raised when a leased transition's CAS update finds another owner."""
+
+
 @dataclass(frozen=True, slots=True)
 class SagaHandle:
     """What ``start_saga`` / ``saga_status`` return."""
@@ -398,6 +402,8 @@ class SagaRuntime:
         reg = self.registry.get(row.saga_type, row.definition_version)
         with _tenant_scope(row.tenant_id):
             now = self.now()
+            if row.claimed_until is not None and row.claimed_until > now:
+                return NOOP_LOCKED
             if reg is None:
                 known = self.registry.versions_of(row.saga_type)
                 db_name = database or (known[0].database if known else None)
@@ -530,6 +536,8 @@ def _new_instance(
         "trace_id": _tracing.get_current_trace_id(),
         "started_by": f"request {started_by}" if started_by else None,
         "swept_at": None,
+        "claimed_until": None,
+        "claim_token": None,
         "created_at": now,
         "updated_at": now,
     }
@@ -540,6 +548,18 @@ def compensation_window(reg: RegisteredSaga, settings: Any) -> timedelta:
     if explicit is not None:
         return explicit
     return timedelta(seconds=int(settings.saga_compensation_deadline_seconds))
+
+
+def claim_lease_seconds(settings: Any) -> float:
+    """Duration of a saga instance lease held across one command step call.
+
+    Bounded above the RPC timeout (with its single transport retry) plus one
+    sweep interval, so a live worker is not preempted while a crashed worker's
+    saga is reclaimed automatically.
+    """
+    rpc = float(getattr(settings, "service_rpc_timeout_seconds", 1.0))
+    margin = float(getattr(settings, "saga_sweep_interval_seconds", 5.0))
+    return max(30.0, 2.0 * rpc + margin)
 
 
 def ttl_margin_seconds(settings: Any) -> float:
@@ -591,6 +611,9 @@ class _Transition:
         #: the marker of this step is the one the previous transition of this
         #: process just committed (taken over uncounted)
         self.own_marker = False
+        #: Version and lease token when running a command step unlocked.
+        self.expected_version = row.version
+        self.claim_token: uuid.UUID | None = None
 
     @property
     def definition(self) -> Saga[Any]:
@@ -658,11 +681,136 @@ class _Transition:
             resolve_current=await self._may_have_applied()
         )
 
+    def _uses_lease(self, step: SagaStep) -> bool:
+        """Whether this step claims a lease and releases the row lock + DB
+        connection before durable-marker and step I/O.
+
+        Local steps stay inside the transition transaction so their DB writes
+        commit/roll back atomically with the transition. Serial-writer
+        databases (SQLite) keep the single-transaction / ``marked`` protocol
+        (G-UOW-09, G-SAGA-07).
+        """
+        return (
+            isinstance(step, CommandStep)
+            and _nesting_host(self.runtime.core, self.reg.database) is None
+        )
+
+    async def _claim_lease(self) -> bool:
+        """Claim ``row`` for one unlocked command step in a short Unit of Work.
+
+        Releases ``FOR UPDATE`` and the caller's DB connection before claiming
+        the lease so the lease write commits through :class:`UnitOfWorkContract`
+        rather than a direct ``session.commit()`` and no row lock is held
+        across durable-marker or step I/O.
+        """
+        row = self.row
+        token = uuid.uuid4()
+        until = self.now + timedelta(seconds=claim_lease_seconds(self.settings))
+        # Release the caller's read/FOR UPDATE lock before opening the lease UoW.
+        await self.session.rollback()
+        async with db_session(self.reg.database) as lease_session:
+            claimed = await _store.claim_instance_lease(
+                lease_session,
+                row.id,
+                expected_version=self.expected_version,
+                claim_token=token,
+                claimed_until=until,
+                now=self.now,
+            )
+        if not claimed:
+            return False
+        row.claimed_until = until
+        row.claim_token = token
+        self.claim_token = token
+        return True
+
+    async def _reacquire_lease(self) -> bool:
+        """Re-lock the row after unlocked I/O and verify lease ownership."""
+        token = self.claim_token
+        if token is None:
+            return False
+        current = await _store.lock_instance(
+            self.session,
+            self.row.id,
+            tenant=self.row.tenant_id,
+            skip_locked=False,
+        )
+        if (
+            current is None
+            or current.claim_token != token
+            or current.version != self.expected_version
+            or current.status not in ACTIVE_STATUSES
+        ):
+            logger.warning(
+                "saga lease lost before transition commit",
+                extra={
+                    "saga_type": self.row.saga_type,
+                    "saga_id": self.row.saga_id,
+                    "version": self.expected_version,
+                },
+            )
+            return False
+        return True
+
+    async def _release_lease_best_effort(self) -> None:
+        """Clear this worker's lease on exception without masking the error.
+
+        A hard crash (SIGKILL/OOM) skips this path; the lease then expires at
+        ``claimed_until`` and another worker reclaims it.
+        """
+        token = self.claim_token
+        if token is None:
+            return
+        try:
+            async with db_session(self.reg.database) as release_session:
+                await _store.release_instance_lease(
+                    release_session, self.row.id, claim_token=token
+                )
+        except _store.LEASE_RELEASE_ERRORS:
+            logger.warning(
+                "failed to release saga lease after error; it will expire",
+                extra={
+                    "saga_type": self.row.saga_type,
+                    "saga_id": self.row.saga_id,
+                },
+                exc_info=True,
+            )
+
+    def _needs_ttl_park(self, step: SagaStep) -> bool:
+        row = self.row
+        return (
+            isinstance(step, CommandStep)
+            and row.attempt > 0
+            and row.last_outcome == Outcome.TRANSIENT
+            and record_may_have_expired(
+                row.step_first_attempt_at, self.now, self.settings
+            )
+        )
+
+    async def _execute_step(
+        self, step: SagaStep, direction: Direction
+    ) -> tuple[StepCall, StepOutcome, Any, float]:
+        row = self.row
+        if row.attempt == 0:
+            row.step_first_attempt_at = self.now
+            if direction == FORWARD and step.deadline is not None:
+                row.step_deadline_at = self.now + step.deadline
+        row.attempt += 1
+        call = self._step_call(step, direction)
+        started = time.perf_counter()
+        outcome, result = await self._invoke(step, direction, call)
+        elapsed = time.perf_counter() - started
+        if self.runtime.after_call is not None:
+            self.runtime.after_call(call)
+        return call, outcome, result, elapsed
+
     # -- running the step -------------------------------------------------
     async def _run_step(self) -> str:
         row = self.row
         step = self._current()
         direction = self._direction()
+        if self._uses_lease(step):
+            return await self._run_leased_step(step, direction)
         if row.attempt == 0 and direction == FORWARD and isinstance(step, CommandStep):
             fresh = await self._claim_start(step)
             if fresh and self._marker_commits_after_the_provider(step):
@@ -682,29 +830,55 @@ class _Transition:
                     database=self.reg.database,
                 )
                 return MARKED
-        if (
-            isinstance(step, CommandStep)
-            and row.attempt > 0
-            and row.last_outcome == Outcome.TRANSIENT
-            and record_may_have_expired(
-                row.step_first_attempt_at, self.now, self.settings
-            )
-        ):
+        if self._needs_ttl_park(step):
             return await self.park("outcome_unknown_after_ttl")
-        if row.attempt == 0:
-            row.step_first_attempt_at = self.now
-            if direction == FORWARD and step.deadline is not None:
-                row.step_deadline_at = self.now + step.deadline
-        row.attempt += 1
-        call = self._step_call(step, direction)
-        started = time.perf_counter()
-        outcome, result = await self._invoke(step, direction, call)
-        elapsed = time.perf_counter() - started
-        if self.runtime.after_call is not None:
-            self.runtime.after_call(call)
+        call, outcome, result, elapsed = await self._execute_step(step, direction)
         self._observe(call, outcome, elapsed)
         await self._record_step(call, outcome, elapsed)
         return await self._apply(step, direction, outcome, result)
+
+    async def _run_leased_step(self, step: SagaStep, direction: Direction) -> str:
+        """Execute a command step with lease-based locking:
+
+        1. claim ``(claimed_until, claim_token)`` and COMMIT to release
+           ``FOR UPDATE`` and the pooled DB connection;
+        2. run ``_claim_start`` (its own short tx) and ``_invoke`` unlocked;
+        3. re-lock and CAS-update by ``(id, expected_version, claim_token)``,
+           clearing the lease on transition.
+        """
+        if not await self._claim_lease():
+            return NOOP_LOCKED
+        try:
+            if (
+                self.row.attempt == 0
+                and direction == FORWARD
+                and isinstance(step, CommandStep)
+            ):
+                await self._claim_start(step)
+            if self._needs_ttl_park(step):
+                return await self._park_leased("outcome_unknown_after_ttl")
+            call, outcome, result, elapsed = await self._execute_step(step, direction)
+        except BaseException:
+            await self._release_lease_best_effort()
+            raise
+        if not await self._reacquire_lease():
+            return NOOP_STALE
+        self._observe(call, outcome, elapsed)
+        try:
+            await self._record_step(call, outcome, elapsed)
+            return await self._apply(step, direction, outcome, result)
+        except _LeaseLost:
+            await self.session.rollback()
+            return NOOP_STALE
+
+    async def _park_leased(self, reason: str) -> str:
+        if not await self._reacquire_lease():
+            return NOOP_STALE
+        try:
+            return await self.park(reason)
+        except _LeaseLost:
+            await self.session.rollback()
+            return NOOP_STALE
 
     def _marker_commits_after_the_provider(self, step: CommandStep) -> bool:
         """The started marker just written commits with this transition (its
@@ -737,15 +911,6 @@ class _Transition:
         command once the dedupe record may be gone (G-SAGA-12).
 
         ``True`` when this call wrote the marker (none existed)."""
-        # NOTE: on non-serial-writer DBs (PostgreSQL) this opens a second
-        # connection while ``self.session`` holds FOR UPDATE on saga_instances,
-        # because the started marker must commit independently before _invoke
-        # (merging it into self.session loses the marker on rollback, breaking
-        # G-SAGA-07 / G-SAGA-12). Releasing the connection/lock around
-        # _claim_start and _invoke requires a schema migration adding lease
-        # columns (e.g. ``claimed_until``, ``claim_token``) to saga_instances
-        # so advance can commit the claim, run I/O unlocked, and CAS-update
-        # by ``(id, version, claim_token)``.
         row = self.row
         async with db_session(self.reg.database) as marker:
             existing = await _store.mark_step_started(
@@ -1003,7 +1168,19 @@ class _Transition:
         row = self.row
         row.version += 1
         row.updated_at = self.now
-        await _store.update_instance(self.session, row)
+        row.claimed_until = None
+        row.claim_token = None
+        if self.claim_token is not None:
+            updated = await _store.update_instance_if_claimed(
+                self.session,
+                row,
+                expected_version=self.expected_version,
+                claim_token=self.claim_token,
+            )
+            if not updated:
+                raise _LeaseLost()
+        else:
+            await _store.update_instance(self.session, row)
         if nudge:
             await self.runtime.publish_nudge(
                 self.reg, row.id, row.version, row.tenant_id
@@ -1115,6 +1292,8 @@ async def _park_unknown(
     _mark_parked(row, "unknown_definition")
     row.version += 1
     row.updated_at = now
+    row.claimed_until = None
+    row.claim_token = None
     await _store.update_instance(session, row)
     _audit_parked(row, "unknown_definition", None, database)
     return PARKED
@@ -1149,6 +1328,7 @@ __all__ = [
     "SagaNotInstalled",
     "SagaRuntime",
     "StepCall",
+    "claim_lease_seconds",
     "compensation_window",
     "next_applied_index",
     "parse_nudge",

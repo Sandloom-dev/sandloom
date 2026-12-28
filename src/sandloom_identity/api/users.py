@@ -60,8 +60,22 @@ async def list_users(
             "skips that COUNT (cheaper paging)"
         ),
     ),
+    ids: list[UUID] | None = Query(
+        default=None,
+        max_length=UserService.MAX_BATCH_IDS,
+        description=(
+            f"Fetch specific users by ID in one query (up to "
+            f"{UserService.MAX_BATCH_IDS} IDs; duplicates collapsed, unknown "
+            "IDs omitted). When provided, skip/limit/q/is_active are ignored."
+        ),
+    ),
 ) -> list[UserOut]:
     """List users (admin only); the total, when asked for, is in ``X-Total-Count``."""
+    if ids is not None:
+        users = await UserService.get_by_ids(ids, db)
+        if include_total:
+            response.headers[TOTAL_COUNT_HEADER] = str(len(users))
+        return users
     if include_total:
         response.headers[TOTAL_COUNT_HEADER] = str(
             await UserService.count_users(db, search=q, is_active=is_active)

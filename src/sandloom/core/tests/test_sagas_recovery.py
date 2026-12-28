@@ -520,11 +520,23 @@ async def test_timeout_racing_a_completing_step_is_serialized_by_the_row_lock(
 
     step_task = asyncio.create_task(saga_harness.deliver(reg, row, 0))
     await asyncio.wait_for(started.wait(), 30.0)
-    saga_harness.clock.advance(ENROLL.deadline + timedelta(seconds=1))
-    # the timer fires while the step runs: the row is locked
+    # While the step runs, the FOR UPDATE row lock is already released (P0 #1),
+    # and the live lease blocks a concurrent delivery as NOOP_LOCKED.
+    import sandloom.core.sql_alchemy.saga_store as _store
+
+    async with db_session() as probe:
+        unlocked = await _store.lock_instance(
+            probe, handle.instance_id, tenant=_store.ANY_TENANT, skip_locked=True
+        )
+        assert unlocked is not None
+        assert unlocked.claim_token is not None
+        assert unlocked.claimed_until is not None
     assert await saga_harness.deliver(reg, row, 0) == saga_runtime.NOOP_LOCKED
     finish.set()
     assert await step_task == saga_runtime.ADVANCED
+    after = await saga_harness.instance(reg, handle.saga_id)
+    assert after.claim_token is None and after.claimed_until is None
+    saga_harness.clock.advance(ENROLL.deadline + timedelta(seconds=1))
 
     run = await saga_harness.drive(ENROLL, handle.saga_id)
     assert run.status == "compensated"

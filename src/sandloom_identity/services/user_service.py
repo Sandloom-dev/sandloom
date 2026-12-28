@@ -23,6 +23,32 @@ from sandloom_identity.sessions import revoke_sessions
 class UserService:
     """User management service."""
 
+    MAX_BATCH_IDS = 100
+
+    @classmethod
+    async def get_by_ids(cls, user_ids: list[UUID], db: AsyncSession) -> list[UserOut]:
+        """Get up to ``MAX_BATCH_IDS`` users by ID in one query.
+
+        Duplicates are collapsed while preserving input order; unknown IDs are
+        omitted (unlike :meth:`get_by_id`, which raises 404 for a single missing
+        ID).
+        """
+        if len(user_ids) > cls.MAX_BATCH_IDS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"At most {cls.MAX_BATCH_IDS} user IDs may be requested",
+            )
+        unique_ids = list(dict.fromkeys(user_ids))
+        if not unique_ids:
+            return []
+        result = await db.execute(select(User).where(User.id.in_(unique_ids)))
+        by_id = {user.id: user for user in result.scalars().all()}
+        return [
+            UserOut.model_validate(by_id[user_id])
+            for user_id in unique_ids
+            if user_id in by_id
+        ]
+
     @classmethod
     async def _on_deactivated(
         cls, user: User, db: AsyncSession, actor: EventActor | None, how: str

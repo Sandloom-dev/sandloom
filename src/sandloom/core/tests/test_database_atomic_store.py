@@ -922,3 +922,87 @@ async def test_a_purge_that_hits_a_backend_error_counts_it(
     finally:
         await provider.aclose()
     assert (REGISTRY.get_sample_value(name, labels) or 0.0) == before + 1
+
+
+async def test_get_many_and_set_subject_states_batch_behavior(sqlite_url: str) -> None:
+    provider = _provider(sqlite_url)
+    await provider.aopen()
+    try:
+        assert await provider.get_many([]) == []
+        assert await provider.set_subject_states([]) == []
+
+        # Seed: one higher after, one lower after, one corrupt, one blocked.
+        await provider.set("k_high", "v1:after:20.000000")
+        await provider.set("k_low", "v1:after:2.000000")
+        await provider.set("k_corrupt", "not-a-state")
+        await provider.set("k_blocked", "v1:blocked:1.000000")
+
+        held = await provider.set_subject_states(
+            [
+                ("k_new", "v1:after:10.000000"),
+                ("k_high", "v1:after:10.000000"),
+                ("k_low", "v1:after:10.000000"),
+                ("k_corrupt", "v1:after:10.000000"),
+                ("k_blocked", "v1:after:99.000000"),
+            ],
+            ttl_seconds=60,
+        )
+        assert held == [
+            "v1:after:10.000000",
+            "v1:after:20.000000",
+            "v1:after:10.000000",
+            "v1:after:10.000000",
+            "v1:blocked:1.000000",
+        ]
+        assert await provider.get_many(
+            ["k_new", "k_missing", "k_high", "k_new", "k_blocked"]
+        ) == [
+            "v1:after:10.000000",
+            None,
+            "v1:after:20.000000",
+            "v1:after:10.000000",
+            "v1:blocked:1.000000",
+        ]
+        # Duplicate keys in one call preserve exact sequential return values.
+        dup_held = await provider.set_subject_states(
+            [
+                ("k_dup", "v1:after:5.000000"),
+                ("k_dup", "v1:after:9.000000"),
+                ("k_dup", "v1:after:3.000000"),
+            ],
+            ttl_seconds=60,
+        )
+        assert dup_held == [
+            "v1:after:5.000000",
+            "v1:after:9.000000",
+            "v1:after:9.000000",
+        ]
+    finally:
+        await provider.aclose()
+
+
+def test_postgres_batch_subject_state_sql_compiles() -> None:
+    from sqlalchemy.dialects import postgresql
+
+    from sandloom.core.drivers.database_atomic_store import _TABLE, _Dialect
+
+    dialect = _Dialect("postgresql")
+    exp = dialect.expiry(60)
+    stmt = dialect.insert().values(
+        [
+            {"key": "a", "value": "v1:after:1", "expires_at": exp},
+            {"key": "b", "value": "v1:after:2", "expires_at": exp},
+        ]
+    )
+    upsert = stmt.on_conflict_do_update(
+        index_elements=[_TABLE.c.key],
+        set_={
+            "value": stmt.excluded.value,
+            "expires_at": stmt.excluded.expires_at,
+        },
+        where=_TABLE.c.expires_at <= dialect.now(),
+    ).returning(_TABLE.c.key)
+    sql = str(upsert.compile(dialect=postgresql.dialect()))
+    assert "INSERT INTO infra_atomic_store" in sql
+    assert "ON CONFLICT (key) DO UPDATE" in sql
+    assert "RETURNING infra_atomic_store.key" in sql
