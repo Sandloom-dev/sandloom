@@ -357,8 +357,19 @@ class SagaRuntime:
     ) -> str:
         """Parse a nudge, bind its tenant, run :meth:`advance`."""
         instance_id, expected, tenant = parse_nudge(envelope)
+        channel = envelope.get("channel")
+        database = (
+            next(
+                (r.database for r in self.registry if r.channel == channel),
+                None,
+            )
+            if isinstance(channel, str)
+            else None
+        )
         with _tenant_scope(tenant):
-            return await self.advance(session, instance_id, expected, tenant=tenant)
+            return await self.advance(
+                session, instance_id, expected, tenant=tenant, database=database
+            )
 
     async def advance(
         self,
@@ -368,6 +379,7 @@ class SagaRuntime:
         *,
         tenant: _store.TenantFilter,
         own_marker: bool = False,
+        database: str | None = None,
     ) -> str:
         """Run at most one transition of ``instance_id`` (see the module doc).
 
@@ -385,9 +397,27 @@ class SagaRuntime:
             return NOOP_STALE
         reg = self.registry.get(row.saga_type, row.definition_version)
         with _tenant_scope(row.tenant_id):
+            now = self.now()
             if reg is None:
-                return await _park_unknown(session, row, self.now())
-            transition = _Transition(self, session, reg, row, self.now())
+                known = self.registry.versions_of(row.saga_type)
+                db_name = database or (known[0].database if known else None)
+                max_version = max((r.version for r in known), default=None)
+                if (
+                    max_version is not None
+                    and row.definition_version > max_version
+                    and now < row.deadline_at
+                ):
+                    logger.warning(
+                        "deferring saga %s/%s: definition v%s is newer than max "
+                        "registered v%s; will retry until deadline",
+                        row.saga_type,
+                        row.saga_id,
+                        row.definition_version,
+                        max_version,
+                    )
+                    return NOOP_EARLY
+                return await _park_unknown(session, row, now, database=db_name)
+            transition = _Transition(self, session, reg, row, now)
             transition.own_marker = own_marker
             return await transition.run()
 
@@ -1065,13 +1095,19 @@ def _audit_parked(
     )
 
 
-async def _park_unknown(session: AsyncSession, row: InstanceRow, now: datetime) -> str:
+async def _park_unknown(
+    session: AsyncSession,
+    row: InstanceRow,
+    now: datetime,
+    *,
+    database: str | None = None,
+) -> str:
     """No ``(type, version)`` registered here: park, never crash the consumer."""
     _mark_parked(row, "unknown_definition")
     row.version += 1
     row.updated_at = now
     await _store.update_instance(session, row)
-    _audit_parked(row, "unknown_definition", None, None)
+    _audit_parked(row, "unknown_definition", None, database)
     return PARKED
 
 

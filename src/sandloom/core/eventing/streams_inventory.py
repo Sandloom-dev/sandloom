@@ -160,7 +160,9 @@ class _StreamsInventory(BaseEventBus):
             return
         if age is not None:
             _GAUGE_GROUP_OLDEST_AGE.labels(stream=channel, group=group).set(age)
-            self._group_stats[(channel, group)]["oldest_unacked_age_seconds"] = age
+            stats = self._group_stats.get((channel, group))
+            if stats is not None:
+                stats["oldest_unacked_age_seconds"] = age
 
     async def _heartbeat(self, channel: str, group: str) -> None:
         """Refresh the group lag/pending gauges and the inventory entry.

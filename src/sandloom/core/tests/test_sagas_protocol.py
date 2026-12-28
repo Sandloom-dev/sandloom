@@ -393,3 +393,68 @@ async def test_malformed_nudge_is_poison(saga_harness) -> None:
         {"payload": {"instance_id": str(uuid.UUID(int=3)), "expected_version": 2}}
     )
     assert (instance_id.int, version, tenant) == (3, 2, None)
+
+
+async def test_future_saga_version_defers_until_deadline_then_parks_with_database(
+    saga_harness, monkeypatch
+) -> None:
+    """During a rolling deploy, an older replica receiving a nudge for a newer
+    version of a known saga defers without parking until deadline_at; once past
+    deadline_at it parks and audits against the saga's own database."""
+    _ledger(saga_harness)
+    v1_reg = saga_harness.register(ENROLL)
+    handle = await saga_harness.start(ENROLL, saga_id="future-1", input=enroll_input())
+
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from sandloom.core.sql_alchemy.models.saga import SagaInstance
+
+    async with db_session() as session:
+        await session.execute(
+            update(SagaInstance)
+            .where(SagaInstance.id == handle.instance_id)
+            .values(definition_version=v1_reg.version + 1)
+        )
+
+    audited_dbs: list[str | None] = []
+    orig_audit_parked = saga_runtime._audit_parked
+
+    def spy_audit_parked(row, reason, step, database):
+        audited_dbs.append(database)
+        orig_audit_parked(row, reason, step, database)
+
+    monkeypatch.setattr(saga_runtime, "_audit_parked", spy_audit_parked)
+
+    # Before deadline: defer without mutating/parking.
+    async with db_session() as session:
+        res = await saga_harness.runtime.advance(
+            session, handle.instance_id, 0, tenant=None
+        )
+    assert res == saga_runtime.NOOP_EARLY
+    row = await saga_harness.instance(v1_reg, handle.saga_id)
+    assert row.status == "running"
+    assert row.version == 0
+    assert audited_dbs == []
+
+    # After deadline: park and audit using the saga's database.
+    saga_harness.clock.advance(ENROLL.deadline + timedelta(seconds=1))
+    async with db_session() as session:
+        res = await saga_harness.runtime.advance(
+            session, handle.instance_id, 0, tenant=None
+        )
+    assert res == saga_runtime.PARKED
+    row = await saga_harness.instance(v1_reg, handle.saga_id)
+    assert row.status == "parked" and row.park_reason == "unknown_definition"
+    assert audited_dbs == [v1_reg.database]
+
+
+async def test_sweeper_handles_none_beat_lease_store_without_unbound_reason(
+    saga_harness, monkeypatch
+) -> None:
+    from sandloom.core.sagas import sweep as saga_sweep
+
+    monkeypatch.setattr(saga_sweep, "beat_lease_store", lambda _core: None)
+    sweeper = saga_sweep.SagaSweeper(saga_harness.runtime)
+    assert sweeper._lease("default") is None

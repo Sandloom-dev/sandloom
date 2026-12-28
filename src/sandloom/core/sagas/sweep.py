@@ -136,6 +136,7 @@ class SagaSweeper:
         if database in self._leases:
             return self._leases[database]
         lease: FencedLease | None = None
+        reason = "unavailable"
         try:
             store = beat_lease_store(self.core)
         except (InfraRegistryError, LookupError, RuntimeError) as exc:  # run unleased

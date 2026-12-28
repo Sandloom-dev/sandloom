@@ -989,3 +989,27 @@ async def test_required_failure_blocks_startup_but_all_consumers_are_attempted()
         "demo.second.created.v1",
     ]
     assert runtime.snapshot().ready is False
+
+
+def test_database_identity_uses_public_instance_config() -> None:
+    from types import SimpleNamespace
+
+    from sandloom.core.consumers.runtime import database_identity
+
+    calls: list[tuple[str, str]] = []
+
+    class _FakeInfra:
+        def instance_config(self, capability: str, name: str) -> Any:
+            calls.append((capability, name))
+            return SimpleNamespace(
+                options={"url": "postgresql+asyncpg://u:p@db.internal:5432/orders"}
+            )
+
+        @property
+        def _config(self) -> Any:
+            raise AssertionError("must not access private core.infra._config")
+
+    fake_core = SimpleNamespace(infra=_FakeInfra())
+    ident = database_identity(fake_core, "orders")
+    assert calls == [("database", "orders")]
+    assert ident.startswith("url:")

@@ -64,3 +64,50 @@ def test_patching_where_the_name_is_looked_up_still_works(
         rpc, "install_service_rpc_routes", rpc.install_service_rpc_routes
     )
     assert rpc.server is server
+
+
+@pytest.mark.asyncio
+async def test_remote_contract_cache_avoids_rolling_deploy_thrashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alternating hashes from N/N+1 replicas behind a load balancer must hit
+    the per-hash LRU cache without re-fetching describe on every request."""
+    cache = proxy._RemoteContractCache()
+    monkeypatch.setattr(proxy, "_remote_contracts", cache)
+    monkeypatch.setattr(proxy, "_describe_failed", proxy.OrderedDict())
+
+    url = "http://provider.local"
+    svc = "billing.v1"
+    fetches: list[str] = []
+
+    p = proxy.RemoteServiceProxy(
+        service_name=svc,
+        binding={"base_url": url, "service_id": "provider"},
+        default_timeout_seconds=1.0,
+    )
+
+    async def fake_fetch(key, contract_hash):
+        fetches.append(contract_hash)
+        described = proxy._RemoteContract(hash=contract_hash, returns={}, methods={})
+        proxy._cache_remote_contract(key[0], key[1], described)
+        return described
+
+    monkeypatch.setattr(p, "_fetch_remote_contract", fake_fetch)
+
+    for h in ("hash-v1", "hash-v2", "hash-v1", "hash-v2", "hash-v1"):
+        got = await p._remote_contract(h)
+        assert got is not None and got.hash == h
+
+    assert fetches == ["hash-v1", "hash-v2"]
+
+    # Per-service LRU bound (4 hashes max) evicts the least recently used hash (hash-v2).
+    for h in ("hash-v3", "hash-v4", "hash-v5"):
+        await p._remote_contract(h)
+    assert len(cache.versions) == proxy._MAX_CONTRACT_VERSIONS_PER_SERVICE
+    assert (url, svc, "hash-v2") not in cache.versions
+    assert (url, svc, "hash-v1") in cache.versions
+    assert (url, svc, "hash-v5") in cache.versions
+
+    # clear() empties both the latest map and per-hash LRU.
+    cache.clear()
+    assert not cache and not cache.versions

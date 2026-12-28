@@ -133,3 +133,36 @@ async def test_a_lost_subscription_logs_the_type_only(
     lost = [r for r in caplog.records if "lost the subscription" in r.getMessage()]
     assert lost, "the lost subscription was not logged"
     _assert_type_only(caplog, "ConnectionError")
+
+
+@pytest.mark.asyncio
+async def test_fan_out_bounds_spawned_tasks_to_semaphore() -> None:
+    """Burst fan-out must block on _callback_semaphore before spawning tasks
+    so _bg_tasks stays bounded and slots are released even on cancellation."""
+    bus = BroadcastEventBus(InMemorySchemaRegistry())
+    bus._callback_semaphore = asyncio.Semaphore(2)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    running = 0
+
+    async def slow_cb(_envelope: EventEnvelope) -> None:
+        nonlocal running
+        running += 1
+        if running == 2:
+            started.set()
+        await gate.wait()
+
+    bus._subs["core.burst.v1"] = [slow_cb, slow_cb, slow_cb, slow_cb, slow_cb]
+    fan_task = asyncio.create_task(
+        bus._fan_out("core.burst.v1", "core.burst.v1", _envelope())
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.sleep(0.02)
+
+    assert len(bus._bg_tasks) == 2
+    assert not fan_task.done()
+
+    gate.set()
+    await asyncio.wait_for(fan_task, timeout=1)
+    await bus.close()
+    assert bus._callback_semaphore._value == 2
