@@ -137,7 +137,14 @@ def _clone_venv(template: Path, dest: Path) -> Path:
         if target.exists() or target.is_symlink():
             continue
         try:
-            os.symlink(entry, target)
+            if entry.is_dir() and entry.name.endswith(".dist-info"):
+                # uv ignores symlinked .dist-info directories when indexing
+                # already-installed packages, which forces re-resolution against
+                # PyPI (failing before a release version is published) and
+                # reinstalls base transitive deps into every subset venv.
+                shutil.copytree(entry, target, copy_function=_link_or_copy)
+            else:
+                os.symlink(entry, target)
         except OSError:
             if entry.is_dir():
                 shutil.copytree(

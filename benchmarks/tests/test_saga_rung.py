@@ -36,4 +36,6 @@ async def test_saga_statement_budget(db_engine: Any) -> None:
     assert rungs["L1"]["statements"] == 5.0
     # +1 since the durable "started" marker of a command step's first
     # forward call (resolve-before-compensate after a crash, G-SAGA-06).
-    assert rungs["C1"]["statements"] == 8.0
+    # +2 since lease-based command execution on non-serial-writer DBs
+    # (claim_instance_lease UPDATE + _reacquire_lease SELECT FOR UPDATE, PR #423).
+    assert rungs["C1"]["statements"] == 10.0
