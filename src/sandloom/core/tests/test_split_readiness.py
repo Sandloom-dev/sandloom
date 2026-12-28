@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-import time
 from pathlib import Path
 from typing import Any
 
@@ -161,20 +160,24 @@ async def test_required_peer_down_fails_ready_but_never_health(
     assert set(failures) == {"tenancy.membership.v1"}  # optional one not probed
 
 
-class _SlowClient:
-    """Stands in for the pooled RPC client: every probe takes ``delay`` and is
-    answered by ``provider`` (keyed like a real provider's response)."""
+class _BarrierClient:
+    """Stands in for the pooled RPC client: waits until ``expected`` probes
+    are in flight at once (proving concurrency without sleeping), answered by
+    ``provider`` (keyed like a real provider's response)."""
 
-    def __init__(self, delay: float, provider: Any) -> None:
-        self.delay = delay
+    def __init__(self, expected: int, provider: Any) -> None:
+        self.expected = expected
         self.provider = provider
         self.calls: list[tuple[str, dict[str, str], float]] = []
+        self.all_arrived = asyncio.Event()
 
     async def get(self, url: str, *, headers: dict[str, str], timeout: float) -> Any:
         from sandloom.core.contract_testing import rpc_response_headers
 
         self.calls.append((url, dict(headers), timeout))
-        await asyncio.sleep(self.delay)
+        if len(self.calls) >= self.expected:
+            self.all_arrived.set()
+        await asyncio.wait_for(self.all_arrived.wait(), timeout=5.0)
         return httpx.Response(
             200,
             headers=rpc_response_headers(self.provider, headers, 200, b""),
@@ -189,7 +192,7 @@ async def test_required_probes_run_concurrently_capped_and_authenticated(
     from sandloom.core.rpc import readiness as rpc_readiness
 
     billing = settings.model_copy(update=rpc_settings("billing", peers=["svc"]))
-    fake = _SlowClient(delay=0.3, provider=billing)
+    fake = _BarrierClient(expected=4, provider=billing)
     monkeypatch.setattr(rpc_readiness, "_rpc_client", lambda: fake)
     core = CoreFacade(app=FastAPI())
     for name, value in rpc_settings("svc", peers=["billing"]).items():
@@ -209,15 +212,13 @@ async def test_required_probes_run_concurrently_capped_and_authenticated(
     monkeypatch.setattr(core, "settings", settings, raising=False)
     _expect(monkeypatch, tmp_path, *settings.service_bindings)
 
-    started = time.perf_counter()
     result = await check_remote_service_bindings(core)
-    elapsed = time.perf_counter() - started
 
     assert result.status == "ok"
     # The optional binding is probed for its contract only (it has an
     # expectation); its reachability never counts.
     assert len(fake.calls) == 4
-    assert elapsed < 0.6, f"probes ran sequentially ({elapsed:.2f}s)"
+    assert fake.all_arrived.is_set(), "probes did not run concurrently"
     by_url = {url.rsplit("/", 1)[1]: (hdrs, t) for url, hdrs, t in fake.calls}
     for hdrs, _ in by_url.values():
         assert ";aud=billing;" in hdrs["X-SANDLOOM-RPC-Auth"]  # MACed like a call

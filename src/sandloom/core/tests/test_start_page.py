@@ -95,7 +95,10 @@ def test_the_composed_app_serves_the_start_page_as_a_public_read() -> None:
 
     (route,) = [r for r in app.routes if getattr(r, "path", None) == "/"]
     policy = resolve_route_policy(route, "GET")
-    assert policy.auth == "public" and policy.public is not None
+    assert policy.auth == "public"
+    assert policy.public is not None
+    assert policy.public.reason == "development start page (never in production)"
+    assert policy.public.issues_tokens is False
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,7 @@ from sqlalchemy import (
     inspect,
     literal,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -172,52 +173,41 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
-async def env(
-    request: pytest.FixtureRequest, tmp_path: Path
-) -> AsyncGenerator[_Env, None]:
+async def _clear_rows(engine: AsyncEngine) -> None:
+    """Empty every table of ``_Base.metadata`` without dropping the schema."""
+    tables = list(reversed(_Base.metadata.sorted_tables))
+    with unscoped():
+        async with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                names = ", ".join(
+                    conn.dialect.identifier_preparer.quote(t.name) for t in tables
+                )
+                await conn.execute(
+                    text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE")
+                )
+            else:
+                for table_obj in tables:
+                    await conn.execute(delete(table_obj))
+
+
+@pytest_asyncio.fixture(scope="module", params=["sqlite", "postgresql"])
+async def _env_schema(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> AsyncGenerator[AsyncEngine, None]:
     if request.param == "sqlite":
-        url = f"sqlite+aiosqlite:///{tmp_path / 'guard.db'}"
+        url = f"sqlite+aiosqlite:///{tmp_path_factory.mktemp('tgrp') / 'guard.db'}"
     else:
         url = os.getenv("DATABASE_URL", "")
         if not url:
             pytest.fail("DATABASE_URL not set: the guard test needs a PostgreSQL URL")
     engine = create_async_engine(url)
-    try:  # the engine is released whether setup, the test or the drop fails
+    try:  # the engine is released whether setup, tests or teardown fail
         install_write_admission(engine)  # the cursor rule every kernel engine carries
         with unscoped():  # schema DDL names every table: system work (ADR-0018)
             async with engine.begin() as conn:
                 await conn.run_sync(_Base.metadata.drop_all)
                 await conn.run_sync(_Base.metadata.create_all)
-        state = _Env(
-            engine=engine,
-            maker=async_sessionmaker(engine, expire_on_commit=False),
-            tenant_a=uuid.uuid4(),
-            tenant_b=uuid.uuid4(),
-            other_id=uuid.uuid4(),
-            mirror_id=uuid.uuid4(),
-            leaf_id=uuid.uuid4(),
-            sink_id=uuid.uuid4(),
-            orm_sink_id=uuid.uuid4(),
-        )
-        async with state.maker() as session:
-            with unscoped():
-                session.add_all(
-                    [
-                        _Item(id=A_ITEM_ID, tenant_id=state.tenant_a, name="a-row"),
-                        _Item(id=B_ITEM_ID, tenant_id=state.tenant_b, name="b-row"),
-                        _Other(id=state.other_id, name="other"),
-                        _Other(id=state.mirror_id, name="b-row"),
-                        _Sink(id=state.sink_id, value="x", stamped="seed"),
-                        _OrmSink(id=state.orm_sink_id, value="x", stamped="seed"),
-                    ]
-                )
-                await session.flush()
-                session.add(
-                    _Leaf(id=state.leaf_id, other_id=state.mirror_id, name="b-row")
-                )
-                await session.commit()
-        yield state
+        yield engine
     finally:
         try:
             with unscoped():
@@ -225,6 +215,39 @@ async def env(
                     await conn.run_sync(_Base.metadata.drop_all)
         finally:
             await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def env(_env_schema: AsyncEngine) -> AsyncGenerator[_Env, None]:
+    _env_schema.sync_engine.clear_compiled_cache()
+    await _clear_rows(_env_schema)
+    state = _Env(
+        engine=_env_schema,
+        maker=async_sessionmaker(_env_schema, expire_on_commit=False),
+        tenant_a=uuid.uuid4(),
+        tenant_b=uuid.uuid4(),
+        other_id=uuid.uuid4(),
+        mirror_id=uuid.uuid4(),
+        leaf_id=uuid.uuid4(),
+        sink_id=uuid.uuid4(),
+        orm_sink_id=uuid.uuid4(),
+    )
+    async with state.maker() as session:
+        with unscoped():
+            session.add_all(
+                [
+                    _Item(id=A_ITEM_ID, tenant_id=state.tenant_a, name="a-row"),
+                    _Item(id=B_ITEM_ID, tenant_id=state.tenant_b, name="b-row"),
+                    _Other(id=state.other_id, name="other"),
+                    _Other(id=state.mirror_id, name="b-row"),
+                    _Sink(id=state.sink_id, value="x", stamped="seed"),
+                    _OrmSink(id=state.orm_sink_id, value="x", stamped="seed"),
+                ]
+            )
+            await session.flush()
+            session.add(_Leaf(id=state.leaf_id, other_id=state.mirror_id, name="b-row"))
+            await session.commit()
+    yield state
 
 
 def _b_name() -> Any:
