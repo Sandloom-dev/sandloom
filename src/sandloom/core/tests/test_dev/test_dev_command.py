@@ -37,6 +37,9 @@ from sandloom.core.cli.dev import (
     ports,
     process,
 )
+from sandloom.core.cli.dev import context as dev_context
+from sandloom.core.cli.dev import run as dev_run
+from sandloom.core.cli.dev import up as dev_up
 from sandloom.core.cli.dev.state import (
     CheckoutRow,
     State,
@@ -337,8 +340,8 @@ def test_up_reregisters_the_ports_after_an_adopted_move(
     save_state(ctx.state_dir, moved)
     save_registry(ctx.home, dict.fromkeys(moved.ports.values(), gone))
     monkeypatch.setattr(commands._docker, "check_docker", lambda env: None)
-    monkeypatch.setattr(commands, "ports_needed", lambda ctx, state, **kw: [])
-    monkeypatch.setattr(commands, "_finish_up", lambda ctx, state, options: 0)
+    monkeypatch.setattr(dev_up, "ports_needed", lambda ctx, state, **kw: [])
+    monkeypatch.setattr(dev_up, "_finish_up", lambda ctx, state, options: 0)
     assert commands.up(ctx, commands.UpOptions(adopt=True, pull=False)) == 0
     registry = load_registry(ctx.home)
     assert {registry[p] for p in moved.ports.values()} == {str(ctx.identity.repository)}
@@ -455,13 +458,13 @@ def test_a_second_up_waits_for_the_first(
     ctx = _ctx(repo, environ)
     calls: list[str] = []
     monkeypatch.setattr(commands._docker, "check_docker", lambda env: None)
-    monkeypatch.setattr(commands, "ports_needed", lambda ctx, state, **kw: [])
+    monkeypatch.setattr(dev_up, "ports_needed", lambda ctx, state, **kw: [])
 
     def finish(ctx: Any, state: State, options: Any) -> int:
         calls.append("finish")
         return 0
 
-    monkeypatch.setattr(commands, "_finish_up", finish)
+    monkeypatch.setattr(dev_up, "_finish_up", finish)
     holding, release = threading.Event(), threading.Event()
 
     def first() -> None:
@@ -881,7 +884,7 @@ def test_the_block_names_each_redis_instance_of_the_composition(
     repo: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda c, text, checkout=None: commands.CompositionSelection(
             _SELECTION, _URL_OPTIONS
@@ -927,7 +930,7 @@ def _test_local(
         + "'\n"
     )
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda c, text, checkout=None: commands.CompositionSelection(
             infra, _URL_OPTIONS
@@ -1044,7 +1047,7 @@ def test_dev_up_says_when_a_shell_infra_has_no_override_written(
     else:
         environ["INFRA"] = shell_infra
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda c, text, checkout=None: commands.CompositionSelection(
             _SELECTION, _URL_OPTIONS
@@ -1493,8 +1496,8 @@ def test_a_port_docker_releases_a_moment_after_down_stays(
     state = _state(ctx)
     _compose_copy(ctx)
     monkeypatch.setattr(commands._docker.Compose, "states", lambda self: {})
-    monkeypatch.setattr(commands, "PORT_SETTLE_SECONDS", 3.0)
-    monkeypatch.setattr(commands, "PORT_SETTLE_STEP", 0.01)
+    monkeypatch.setattr(dev_context, "PORT_SETTLE_SECONDS", 3.0)
+    monkeypatch.setattr(dev_context, "PORT_SETTLE_STEP", 0.01)
     calls: list[int] = []
 
     def late(port: int) -> bool:
@@ -1513,11 +1516,11 @@ def test_a_port_dockers_proxy_holds_right_after_down_is_ours(
     state = _state(ctx)
     _compose_copy(ctx)
     monkeypatch.setattr(commands._docker.Compose, "states", lambda self: {})
-    monkeypatch.setattr(commands, "PORT_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(dev_context, "PORT_SETTLE_SECONDS", 0.0)
     held = state.ports["db"]
     monkeypatch.setattr(commands._ports, "port_free", lambda port: port != held)
     for proxy in ("com.docker.backend", "vpnkit-bridge", "docker-proxy", "ssh"):
-        monkeypatch.setattr(commands, "port_listener", lambda port, p=proxy: (p, 7))
+        monkeypatch.setattr(dev_context, "port_listener", lambda port, p=proxy: (p, 7))
         state.stopped_at = time.time() - 5  # `dev down` just ran
         assert commands.ports_needed(ctx, state) == [], proxy
         # Long after the services stopped, Docker holds it for someone else.
@@ -1533,10 +1536,10 @@ def test_a_foreign_holder_still_moves_the_port(
     state.stopped_at = time.time()
     _compose_copy(ctx)
     monkeypatch.setattr(commands._docker.Compose, "states", lambda self: {})
-    monkeypatch.setattr(commands, "PORT_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(dev_context, "PORT_SETTLE_SECONDS", 0.0)
     held = state.ports["db"]
     monkeypatch.setattr(commands._ports, "port_free", lambda port: port != held)
-    monkeypatch.setattr(commands, "port_listener", lambda port: ("postgres", 99))
+    monkeypatch.setattr(dev_context, "port_listener", lambda port: ("postgres", 99))
     assert commands.ports_needed(ctx, state) == ["db"]
 
 
@@ -1628,7 +1631,7 @@ def test_dev_run_without_port_serves_the_checkouts_port(
     _reachable(monkeypatch, up=True)
     served: list[list[str]] = []
     monkeypatch.setattr(
-        commands, "_serve", lambda c, argv, env, **kw: served.append(argv) or 0
+        dev_run, "_serve", lambda c, argv, env, **kw: served.append(argv) or 0
     )
     assert commands.run(ctx, port=None, reload=False) == 0
     assert served[0][served[0].index("--port") + 1] == str(sticky)
@@ -1648,7 +1651,7 @@ def test_dev_run_signals_the_app_to_set_a_stale_database_aside(
     _reachable(monkeypatch, up=True)
     envs: list[dict[str, str]] = []
     monkeypatch.setattr(
-        commands, "_serve", lambda c, argv, env, **kw: envs.append(env) or 0
+        dev_run, "_serve", lambda c, argv, env, **kw: envs.append(env) or 0
     )
     assert commands.run(ctx, port=None, reload=False) == 0
     assert envs[0]["DB_RECREATE_ON_MODEL_CHANGE"] == "true"
@@ -1694,7 +1697,7 @@ def _dev_run(
     commands.checkout_row(ctx, state)
     save_state(ctx.state_dir, state)
     _reachable(monkeypatch, up=True)
-    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: prefork_unavailable)
+    monkeypatch.setattr(dev_run, "_prefork_unavailable", lambda: prefork_unavailable)
     served: dict[str, Any] = {}
 
     def serve(c: object, argv: object, env: dict[str, str], **kw: Any) -> int:
@@ -1704,10 +1707,10 @@ def _dev_run(
             kw["announce"](list(kw["background"]))
         return 0
 
-    monkeypatch.setattr(commands, "_serve", serve)
+    monkeypatch.setattr(dev_run, "_serve", serve)
     # the composition's selection is read by a child process: none here
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda ctx, text, checkout=None, *, command="dev up": (
             commands.CompositionSelection({}, {})
@@ -1815,9 +1818,9 @@ def test_dev_run_stops_what_a_killed_run_left_before_it_chooses_the_port(
     """The app server of the killed run may still hold the port the new run
     would choose."""
     calls: list[str] = []
-    monkeypatch.setattr(commands, "stop_leftovers", lambda ctx: calls.append("stop"))
+    monkeypatch.setattr(dev_context, "stop_leftovers", lambda ctx: calls.append("stop"))
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "app_port",
         lambda port, *, sticky=None: calls.append("port") or 8765,
     )
@@ -1836,9 +1839,9 @@ def _worker_infra(
     """The ``INFRA`` the worker would get from :func:`commands.background_env`
     for ``environ`` (``None``: it adds nothing). ``default_infra``: the
     composition's ``DEFAULT_INFRA`` (read by a child process in real life)."""
-    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: prefork_unavailable)
+    monkeypatch.setattr(dev_run, "_prefork_unavailable", lambda: prefork_unavailable)
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda ctx, text, checkout=None, *, command="dev up": (
             commands.CompositionSelection(default_infra or {}, {})
@@ -2003,7 +2006,7 @@ def test_the_one_task_queue_instance_the_periodic_jobs_name_is_the_one_both_run(
 ) -> None:
     """A composition whose only task queue is `jobs` fails to start a worker that
     looks for `default`: worker and beat get the instance variable."""
-    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: False)
+    monkeypatch.setattr(dev_run, "_prefork_unavailable", lambda: False)
     _periodic_index(repo, "jobs", "jobs")
     ctx = _ctx(repo, {})
     expected = {commands.WORKER_INSTANCE_ENV: "jobs"}
@@ -2018,7 +2021,7 @@ def test_the_one_task_queue_instance_the_periodic_jobs_name_is_the_one_both_run(
 def test_several_task_queue_instances_are_warned_about_and_default_runs(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: False)
+    monkeypatch.setattr(dev_run, "_prefork_unavailable", lambda: False)
     _periodic_index(repo, "jobs", "mail")
     ctx = _ctx(repo, {})
     assert commands.background_env(ctx, {}) == {}
@@ -2033,9 +2036,9 @@ def test_several_task_queue_instances_are_warned_about_and_default_runs(
 def test_the_solo_pool_goes_to_the_instance_the_periodic_jobs_name(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: True)
+    monkeypatch.setattr(dev_run, "_prefork_unavailable", lambda: True)
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda ctx, text, checkout=None, *, command="dev up": (
             commands.CompositionSelection({}, {})
@@ -2055,7 +2058,7 @@ def test_a_failing_composition_read_under_dev_run_names_dev_run(
 ) -> None:
     """On macOS ``dev run`` reads ``DEFAULT_INFRA`` in a child: a failure tells
     the user to re-run ``dev run`` (and ``--debug dev run``), not ``dev up``."""
-    monkeypatch.setattr(commands, "_prefork_unavailable", lambda: True)
+    monkeypatch.setattr(dev_run, "_prefork_unavailable", lambda: True)
     environ["SANDLOOM_COMPOSITION_ROOT"] = "shopapp.asgi"
     _app_package(repo, 'raise RuntimeError("broken composition")\n')
     with pytest.raises(commands.DevError) as caught:
@@ -2220,7 +2223,7 @@ def test_dev_run_names_a_free_port_when_the_sticky_one_is_taken(
         commands.checkout_row(ctx, state)
         save_state(ctx.state_dir, state)
         _reachable(monkeypatch, up=True)
-        monkeypatch.setattr(commands, "_serve", lambda c, argv, env, **kw: 0)
+        monkeypatch.setattr(dev_run, "_serve", lambda c, argv, env, **kw: 0)
         with pytest.raises(commands.DevError, match="is in use") as refused:
             commands.run(ctx, port=None, reload=False)
     assert "uv run sandloom dev run --port" in str(refused.value)
@@ -2330,11 +2333,13 @@ def test_dev_run_starts_stopped_services_first(
         _reachable(monkeypatch, up=True)
         return 0
 
-    monkeypatch.setattr(commands, "up", up)
-    monkeypatch.setattr(commands, "app_port", lambda port, sticky=None: sticky or 8000)
+    monkeypatch.setattr(dev_up, "up", up)
+    monkeypatch.setattr(
+        dev_context, "app_port", lambda port, sticky=None: sticky or 8000
+    )
     served: list[list[str]] = []
     monkeypatch.setattr(
-        commands, "_serve", lambda c, argv, env, **kw: served.append(argv) or 0
+        dev_run, "_serve", lambda c, argv, env, **kw: served.append(argv) or 0
     )
     assert commands.run(ctx, port=None, reload=False) == 0
     assert len(started) == 1 and served
@@ -2352,9 +2357,9 @@ def test_dev_run_with_running_services_starts_nothing(
     commands.checkout_row(ctx, state)
     save_state(ctx.state_dir, state)
     _reachable(monkeypatch, up=True)
-    monkeypatch.setattr(commands, "up", lambda c, o: pytest.fail("started"))
-    monkeypatch.setattr(commands, "app_port", lambda port, sticky=None: 8123)
-    monkeypatch.setattr(commands, "_serve", lambda c, argv, env, **kw: 0)
+    monkeypatch.setattr(dev_up, "up", lambda c, o: pytest.fail("started"))
+    monkeypatch.setattr(dev_context, "app_port", lambda port, sticky=None: 8123)
+    monkeypatch.setattr(dev_run, "_serve", lambda c, argv, env, **kw: 0)
     assert commands.run(ctx, port=None, reload=False) == 0
     assert "starting" not in _text(ctx.out)
 
@@ -2370,9 +2375,9 @@ def test_dev_run_without_a_block_starts_the_services(
         (repo / ".env").write_text(envfile.render_block(_VALUES))
         return 0
 
-    monkeypatch.setattr(commands, "up", up)
-    monkeypatch.setattr(commands, "app_port", lambda port, sticky=None: 8123)
-    monkeypatch.setattr(commands, "_serve", lambda c, argv, env, **kw: 0)
+    monkeypatch.setattr(dev_up, "up", up)
+    monkeypatch.setattr(dev_context, "app_port", lambda port, sticky=None: 8123)
+    monkeypatch.setattr(dev_run, "_serve", lambda c, argv, env, **kw: 0)
     assert commands.run(ctx, port=None, reload=False) == 0
     assert "starting the dev services" in _text(ctx.out)
 
@@ -2390,11 +2395,11 @@ def test_dev_run_serves_a_database_named_in_env_without_dev_services(
         + "DATABASE_URL=sqlite+aiosqlite:///./data/app.db\n"
         + 'INFRA=\'{"cache":{"default":{"url":"redis://127.0.0.1:6379/0"}}}\'\n'
     )
-    monkeypatch.setattr(commands, "up", lambda c, o: pytest.fail("started"))
-    monkeypatch.setattr(commands, "app_port", lambda port, sticky=None: 8123)
+    monkeypatch.setattr(dev_up, "up", lambda c, o: pytest.fail("started"))
+    monkeypatch.setattr(dev_context, "app_port", lambda port, sticky=None: 8123)
     envs: list[dict[str, str]] = []
     monkeypatch.setattr(
-        commands, "_serve", lambda c, argv, env, **kw: envs.append(env) or 0
+        dev_run, "_serve", lambda c, argv, env, **kw: envs.append(env) or 0
     )
     assert commands.run(ctx, port=None, reload=False) == 0
     assert "starting" not in _text(ctx.out)
@@ -2460,9 +2465,9 @@ def test_dev_run_starts_the_services_for_a_postgresql_url_in_env(
         (repo / ".env").write_text(envfile.render_block(_VALUES))
         return 0
 
-    monkeypatch.setattr(commands, "up", up)
-    monkeypatch.setattr(commands, "app_port", lambda port, sticky=None: 8123)
-    monkeypatch.setattr(commands, "_serve", lambda c, argv, env, **kw: 0)
+    monkeypatch.setattr(dev_up, "up", up)
+    monkeypatch.setattr(dev_context, "app_port", lambda port, sticky=None: 8123)
+    monkeypatch.setattr(dev_run, "_serve", lambda c, argv, env, **kw: 0)
     assert commands.run(ctx, port=None, reload=False) == 0
     assert "starting the dev services" in _text(ctx.out)
 
@@ -2487,7 +2492,7 @@ def test_a_failing_start_is_one_line(
     def up(c: commands.Context, options: commands.UpOptions) -> int:
         raise commands.DevError("`docker compose up` failed: port is already allocated")
 
-    monkeypatch.setattr(commands, "up", up)
+    monkeypatch.setattr(dev_up, "up", up)
     with pytest.raises(commands.DevError, match="already allocated"):
         commands.run(ctx, port=None, reload=False)
 
@@ -2531,7 +2536,7 @@ def test_a_failed_up_names_the_cause_not_the_last_line(
     ctx = _ctx(repo, environ)
     failed = subprocess.CompletedProcess(["docker"], 1, "", IPTABLES_FAILURE)
     monkeypatch.setattr(docker.Compose, "up", lambda self, *a, **k: failed)
-    monkeypatch.setattr(commands, "_apply_compose_file", lambda *a, **k: False)
+    monkeypatch.setattr(dev_up, "_apply_compose_file", lambda *a, **k: False)
     state = State(repository=str(repo), project="my-app-20773e", machine="m")
     with pytest.raises(commands.DevError) as raised:
         commands._finish_up(ctx, state, commands.UpOptions())
