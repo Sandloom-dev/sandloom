@@ -27,7 +27,8 @@ from pydantic import BaseModel, ConfigDict
 from sdkfix_notes.events import NoteDeleted, NoteLiked, NoteSaved
 from sdkfix_notes.models import FixtureBase, NoteIndex
 from sdkfix_notes.projections import NOTE_INDEX
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import sandloom.core.http.route_runtime as route_runtime
 import sandloom.core.projections.tokens as tokens_module
@@ -294,17 +295,67 @@ async def test_a_store_purge_deletes_old_tombstones_only(
 # -- relational purge, watermark guard ------------------------------------------
 
 
-@pytest_asyncio.fixture
-async def index_db(db_uow: Any) -> AsyncIterator[Any]:
-    """The test's ``db``, bound as the unit: ``apply`` writes through ``db()``."""
+async def _clear_note_index(engine: Any) -> None:
+    """Empty ``NoteIndex`` without dropping the table."""
+    with unscoped():
+        async with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                name = conn.dialect.identifier_preparer.quote(NoteIndex.__table__.name)
+                await conn.execute(
+                    text(f"TRUNCATE TABLE {name} RESTART IDENTITY CASCADE")
+                )
+            else:
+                await conn.execute(delete(NoteIndex.__table__))
 
-    def create(sync: Any) -> None:
-        with unscoped():  # the DDL names a tenant table: system work (ADR-0018)
-            FixtureBase.metadata.create_all(
-                sync.connection(), tables=[NoteIndex.__table__]
+
+@pytest_asyncio.fixture(scope="module")
+async def _index_table_urls() -> AsyncIterator[dict[str, str]]:
+    """Build ``NoteIndex`` once per database URL for the module and drop it at exit."""
+    urls: dict[str, str] = {}
+    try:
+        yield urls
+    finally:
+        for url in urls.values():
+            eng = create_async_engine(url)
+            try:
+                with unscoped():
+                    async with eng.begin() as conn:
+                        await conn.run_sync(
+                            lambda sync: FixtureBase.metadata.drop_all(
+                                sync, tables=[NoteIndex.__table__]
+                            )
+                        )
+            finally:
+                await eng.dispose()
+
+
+async def _ensure_index_table(engine: Any, urls: dict[str, str]) -> None:
+    key = engine.url.render_as_string(hide_password=False)
+    if key in urls:
+        return
+    with unscoped():  # the DDL names a tenant table: system work (ADR-0018)
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync: FixtureBase.metadata.drop_all(
+                    sync, tables=[NoteIndex.__table__]
+                )
             )
+            await conn.run_sync(
+                lambda sync: FixtureBase.metadata.create_all(
+                    sync, tables=[NoteIndex.__table__]
+                )
+            )
+    urls[key] = key
 
-    await db_uow.run_sync(create)
+
+@pytest_asyncio.fixture
+async def _index_table(db_engine: Any, _index_table_urls: dict[str, str]) -> None:
+    await _ensure_index_table(db_engine, _index_table_urls)
+
+
+@pytest_asyncio.fixture
+async def index_db(_index_table: None, db_uow: Any) -> AsyncIterator[Any]:
+    """The test's ``db``, bound as the unit: ``apply`` writes through ``db()``."""
     yield db_uow
 
 
@@ -640,28 +691,16 @@ async def test_a_waiting_read_rereads_until_its_group_catches_up(
 
 
 @pytest_asyncio.fixture
-async def committed_index(db_engine: Any) -> AsyncIterator[Any]:
+async def committed_index(
+    db_engine: Any, _index_table_urls: dict[str, str]
+) -> AsyncIterator[Any]:
     """The relational index as a COMMITTED table: another session's commit
     is what a waiting read must see (a session factory on the engine)."""
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    with unscoped():  # the DDL names a tenant table: system work (ADR-0018)
-        async with db_engine.begin() as conn:
-            await conn.run_sync(
-                lambda sync: FixtureBase.metadata.create_all(
-                    sync, tables=[NoteIndex.__table__]
-                )
-            )
+    await _ensure_index_table(db_engine, _index_table_urls)
     try:
         yield async_sessionmaker(db_engine, expire_on_commit=False)
     finally:
-        with unscoped():
-            async with db_engine.begin() as conn:
-                await conn.run_sync(
-                    lambda sync: FixtureBase.metadata.drop_all(
-                        sync, tables=[NoteIndex.__table__]
-                    )
-                )
+        await _clear_note_index(db_engine)
 
 
 async def test_a_waiting_relational_read_reloads_the_rows_it_already_holds(

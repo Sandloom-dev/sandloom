@@ -18,9 +18,9 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import Text, delete, insert, select, update
+from sqlalchemy import Text, delete, insert, select, text, update
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from sandloom.core.config.settings import Settings
@@ -82,19 +82,51 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def widgets() -> AsyncGenerator[
-    tuple[async_sessionmaker, uuid.UUID, uuid.UUID], None
-]:
+async def _clear_rows(engine: AsyncEngine) -> None:
+    """Empty every table of ``_Base.metadata`` without dropping the schema."""
+    tables = list(reversed(_Base.metadata.sorted_tables))
+    with unscoped():
+        async with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                names = ", ".join(
+                    conn.dialect.identifier_preparer.quote(t.name) for t in tables
+                )
+                await conn.execute(
+                    text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE")
+                )
+            else:
+                for table_obj in tables:
+                    await conn.execute(delete(table_obj))
+
+
+@pytest_asyncio.fixture(scope="module")
+async def _widgets_schema() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL not set; skipping tenant-isolation DB tests")
     engine = create_async_engine(database_url, echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(_Base.metadata.drop_all)
-        await conn.run_sync(_Base.metadata.create_all)
+    try:
+        with unscoped():
+            async with engine.begin() as conn:
+                await conn.run_sync(_Base.metadata.drop_all)
+                await conn.run_sync(_Base.metadata.create_all)
+        yield engine
+    finally:
+        try:
+            with unscoped():
+                async with engine.begin() as conn:
+                    await conn.run_sync(_Base.metadata.drop_all)
+        finally:
+            await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def widgets(
+    _widgets_schema: AsyncEngine,
+) -> AsyncGenerator[tuple[async_sessionmaker, uuid.UUID, uuid.UUID], None]:
+    await _clear_rows(_widgets_schema)
     tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
-    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    sessionmaker = async_sessionmaker(_widgets_schema, expire_on_commit=False)
     with unscoped():
         async with sessionmaker() as session:
             session.add_all(
@@ -106,9 +138,6 @@ async def widgets() -> AsyncGenerator[
             )
             await session.commit()
     yield sessionmaker, tenant_a, tenant_b
-    async with engine.begin() as conn:
-        await conn.run_sync(_Base.metadata.drop_all)
-    await engine.dispose()
 
 
 @pytest.mark.asyncio

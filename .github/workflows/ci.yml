@@ -582,13 +582,16 @@ jobs:
 
       - name: Full test suite (modules + core)
         # --sandloom-shuffle: a fresh seeded order per run (printed in the header
-        # and the summary; replay with --sandloom-shuffle=<seed>). The skip
-        # ledger (the tests this lane ran and skipped) feeds the skip-ledger job.
+        # and the summary; replay with --sandloom-shuffle=<seed>).
+        # --sandloom-durations: real per-file durations for LPT bin-packing and
+        # xdist dispatch order. The skip ledger (the tests this lane ran and
+        # skipped) feeds the skip-ledger job.
         run: >-
           uv run pytest -q -n auto --dist loadfile --durations=25
           -p sandloom.core.testing.skip_ledger --sandloom-skip-ledger-lane=postgresql
           --sandloom-skip-ledger=skip-ledger/postgresql-${{ matrix.ledger }}.json
           --sandloom-shuffle=${{ matrix.part && github.run_id || 'random' }}
+          --sandloom-durations=tools/ci/durations-parallel.json
           ${{ matrix.part && '--sandloom-shard=' || '' }}${{ matrix.part }}
           ${{ matrix.coverage && '--cov --cov-report=' || '' }}
           ${{ !matrix.slow && '-m "not slow"' || '' }}
@@ -854,6 +857,7 @@ jobs:
         run: >-
           .venv-kernel/bin/python -m pytest -q -n auto --dist loadfile
           --durations=25 --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/2
+          --sandloom-durations=tools/ci/durations-parallel.json
           -p tools.ci.no_batteries
           --deselect src/sandloom/core/tests/test_nesting_policy.py::test_nested_units_match_the_oracle_at_length
           --deselect src/sandloom/core/tests/test_architecture.py::test_architecture_checker_runs_without_violations

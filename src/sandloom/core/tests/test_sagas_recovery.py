@@ -9,7 +9,8 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
+from sqlalchemy.exc import DBAPIError
 
 from sandloom.core.module_api import Saga, SagaContext, local_step, step
 from sandloom.core.sagas import runtime as saga_runtime
@@ -24,6 +25,7 @@ from sandloom.core.testing.infra import (
 )
 from sandloom.core.tests.saga_fixtures import (
     BILLING,
+    CHARGES,
     MAIL,
     DurableLedger,
     EnrollInput,
@@ -43,6 +45,46 @@ from sandloom.core.tests.saga_fixtures import (
 from sandloom.core.unit_of_work import db_session
 
 ENROLL = enroll_saga("enroll_recovery")
+
+_effect_tables_ready: set[str] = set()
+_elsewhere_tables_ready: set[str] = set()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _reset_ddl_caches() -> Any:
+    _effect_tables_ready.clear()
+    _elsewhere_tables_ready.clear()
+    try:
+        yield
+    finally:
+        _effect_tables_ready.clear()
+        _elsewhere_tables_ready.clear()
+
+
+async def _clear_tables(engine: Any, tables: list[Any]) -> None:
+    """Empty ``tables`` without dropping their schema."""
+    async with engine.begin() as conn:
+        if engine.dialect.name == "postgresql":
+            names = ", ".join(
+                conn.dialect.identifier_preparer.quote(t.name) for t in tables
+            )
+            await conn.execute(text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE"))
+        else:
+            for table_obj in reversed(tables):
+                await conn.execute(delete(table_obj))
+
+
+async def _reset_effect_tables(engine: Any) -> None:
+    """Create ``CHARGES`` once per database URL and clear rows afterwards."""
+    key = engine.url.render_as_string(hide_password=False)
+    if key in _effect_tables_ready:
+        try:
+            await _clear_tables(engine, [CHARGES])
+            return
+        except DBAPIError:
+            _effect_tables_ready.discard(key)
+    await create_effect_tables(engine)
+    _effect_tables_ready.add(key)
 
 
 def _ledger(saga_harness: Any) -> Ledger:
@@ -219,7 +261,7 @@ async def test_nondeterministic_args_after_a_crash_never_apply_the_step_twice(
     lost all three, the redrive's arguments are the only ones ever applied,
     and the step applies once. The branch follows the database's fact
     (``serial_writers``), never its name."""
-    await create_effect_tables(db_engine)
+    await _reset_effect_tables(db_engine)
     install_fakes(saga_harness, DurableLedger())
     saga_harness.crash_after("charge")  # applied, then re-called with OTHER args
 
@@ -251,7 +293,7 @@ async def test_nondeterministic_args_on_a_reissued_key_conflict_and_park(
     provider ran: the attempt and, on a serial writer, the record commit with
     it) is re-issued with the same key and other arguments: the command log
     refuses it and the instance parks."""
-    await create_effect_tables(db_engine)
+    await _reset_effect_tables(db_engine)
     install_fakes(saga_harness, DurableLedger())
     saga_harness.fail_step("charge", error="timeout")
 
@@ -533,7 +575,7 @@ async def test_a_crash_after_the_effect_is_never_reissued_after_the_ttl(
     exist there: the crash lost all of them, the step never applied, and the
     expired deadline compensates without re-issuing it (its compensation
     finds nothing to undo). The branch follows ``serial_writers``."""
-    await create_effect_tables(db_engine)
+    await _reset_effect_tables(db_engine)
     ledger = DurableLedger()
     install_fakes(saga_harness, ledger)
     monkeypatch.setattr(
@@ -578,30 +620,46 @@ async def test_a_crash_after_the_effect_is_never_reissued_after_the_ttl(
 ELSEWHERE = "sagaelsewhere"
 
 
+@pytest.fixture(scope="module")
+def _elsewhere_dir(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    return tmp_path_factory.mktemp("sagaelsewhere")
+
+
 @pytest.fixture
-async def elsewhere(saga_harness: Any, db_engine: Any, tmp_path: Any) -> Any:
+async def elsewhere(saga_harness: Any, db_engine: Any, _elsewhere_dir: Any) -> Any:
     """A second database instance whose units commit on their own, as a
     provider over RPC does. On a serial-writer database it is a second file
     (a unit on the same file would join the transition); on a database with
     concurrent writers, the test database through an instance of its own."""
     url = db_engine.url
     if has_serial_writers(db_engine):
-        url = url.set(database=str(tmp_path / "elsewhere.db"))
+        url = url.set(database=str(_elsewhere_dir / "elsewhere.db"))
+    url_key = url.render_as_string(hide_password=False)
     async with override_instance(
         saga_harness.core,
         "database",
         ELSEWHERE,
         driver="sqlalchemy",
-        url=url.render_as_string(hide_password=False),
+        url=url_key,
     ):
         engine = saga_harness.core.database(ELSEWHERE).engine
-        async with engine.begin() as conn:
-            await conn.run_sync(
-                lambda c: ContractCommandRecord.metadata.create_all(
-                    c, tables=[ContractCommandRecord.__table__]
+        cleared = False
+        if url_key in _elsewhere_tables_ready:
+            try:
+                await _clear_tables(engine, [CHARGES, ContractCommandRecord.__table__])
+                cleared = True
+            except DBAPIError:
+                _elsewhere_tables_ready.discard(url_key)
+        if not cleared:
+            async with engine.begin() as conn:
+                await conn.run_sync(
+                    lambda c: ContractCommandRecord.metadata.create_all(
+                        c, tables=[ContractCommandRecord.__table__]
+                    )
                 )
-            )
-        await create_effect_tables(engine)
+            await create_effect_tables(engine)
+            _elsewhere_tables_ready.add(url_key)
+            _effect_tables_ready.add(url_key)
         yield engine
 
 

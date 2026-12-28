@@ -112,20 +112,62 @@ def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
-def _branch(root: Path, name: str) -> None:
-    """A branch off ``main`` that adds module ``name`` and regenerates."""
-    _git(root, "checkout", "-q", "-b", name, "main")
-    _sandloom(root, "add", "module", name)
-    _sandloom(root, "generate")
-    _git(root, "add", "-A")
-    _git(root, "commit", "-q", "-m", name)
+@pytest.fixture(scope="module")
+def branch_trees(
+    base: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    """Generated ``alpha`` and ``beta`` working-tree snapshots built once via
+    the real ``sandloom add module`` + ``sandloom generate`` CLI."""
+    parent = tmp_path_factory.mktemp("merge-branches")
+    trees: dict[str, Path] = {}
+    for name in ("alpha", "beta"):
+        root = parent / name / _APP
+        shutil.copytree(base, root, ignore=shutil.ignore_patterns(".git"))
+        _sandloom(root, "add", "module", name)
+        _sandloom(root, "generate")
+        trees[name] = root
+    return trees
 
 
-def _two_branches(base: Path, tmp_path: Path, first: str, second: str) -> Path:
+def _replace_working_tree(root: Path, snapshot: Path, *, drop_attrs: bool) -> None:
+    for child in list(root.iterdir()):
+        if child.name == ".git":
+            continue
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    for child in snapshot.iterdir():
+        target = root / child.name
+        if child.is_dir():
+            shutil.copytree(child, target)
+        else:
+            shutil.copy2(child, target)
+    if drop_attrs:
+        (root / ".gitattributes").unlink(missing_ok=True)
+
+
+def _two_branches(
+    base: Path,
+    branch_trees: dict[str, Path],
+    tmp_path: Path,
+    first: str,
+    second: str,
+    *,
+    drop_attrs: bool = False,
+) -> Path:
     root = tmp_path / _APP
     shutil.copytree(base, root)
-    _branch(root, first)
-    _branch(root, second)
+    if drop_attrs:
+        (root / ".gitattributes").unlink()
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "no attributes")
+    base_ref = _git(root, "rev-parse", "HEAD").stdout.strip()
+    for name in (first, second):
+        _git(root, "checkout", "-q", "-b", name, base_ref)
+        _replace_working_tree(root, branch_trees[name], drop_attrs=drop_attrs)
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", name)
     _git(root, "checkout", "-q", first)
     return root
 
@@ -137,13 +179,13 @@ def _module_ids(root: Path) -> list[str]:
 
 @pytest.mark.subprocess_probe
 def test_two_branches_that_each_add_a_module_merge_and_need_no_generate(
-    base: Path, tmp_path: Path
+    base: Path, branch_trees: dict[str, Path], tmp_path: Path
 ) -> None:
     """``alpha`` and ``beta`` both sort before the app's ``example`` module: every
     section of the index gets both modules' lines in one gap."""
     attributes = (base / ".gitattributes").read_text("utf-8")
     assert ".sandloom/inspection.json merge=union text eol=lf" in attributes
-    root = _two_branches(base, tmp_path, "alpha", "beta")
+    root = _two_branches(base, branch_trees, tmp_path, "alpha", "beta")
     merge = _git(root, "merge", "--no-edit", "beta", check=False)
     assert merge.returncode == 0, merge.stdout + merge.stderr
     assert _module_ids(root) == ["module:alpha", "module:beta", "module:example"]
@@ -178,18 +220,11 @@ def test_a_crlf_copy_of_the_index_is_read_by_graph_and_generate(
 
 @pytest.mark.subprocess_probe
 def test_without_the_union_attribute_the_same_gap_still_conflicts(
-    base: Path, tmp_path: Path
+    base: Path, branch_trees: dict[str, Path], tmp_path: Path
 ) -> None:
     """The attribute is what keeps both modules where their lines meet: take it
     away and git reports the conflict the one-line index used to give."""
-    root = tmp_path / _APP
-    shutil.copytree(base, root)
-    (root / ".gitattributes").unlink()
-    _git(root, "add", "-A")
-    _git(root, "commit", "-q", "-m", "no attributes")
-    for name in ("alpha", "beta"):
-        _branch(root, name)
-    _git(root, "checkout", "-q", "alpha")
+    root = _two_branches(base, branch_trees, tmp_path, "alpha", "beta", drop_attrs=True)
     merge = _git(root, "merge", "--no-edit", "beta", check=False)
     assert merge.returncode != 0
     assert ".sandloom/inspection.json" in merge.stdout

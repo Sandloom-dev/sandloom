@@ -261,13 +261,30 @@ def test_deal_balances_by_duration_with_count_tie_break() -> None:
         "u4.py": 2,
     }
     parts = shuffle._deal(files, durations, 2, tie_counts=tie_counts)
-    assert parts[0] == {"heavy.py"}
-    assert parts[1] == {"mid.py", "u1.py", "u2.py", "u3.py", "u4.py"}
+    # Timed files split heavy/mid across shards; untimed files balance by count
+    # instead of dumping all zero-weight files onto the lowest-timed shard.
+    assert "heavy.py" in parts[0] and "mid.py" in parts[1]
+    assert len(parts[0]) == 3 and len(parts[1]) == 3
+    assert parts[0] | parts[1] == set(files)
+    assert not (parts[0] & parts[1])
 
     # Empty durations: tie-breaking by test count distributes evenly like fallback.
     zero = dict.fromkeys(files, 0.0)
     even = shuffle._deal(files, zero, 2, tie_counts=dict.fromkeys(files, 1))
     assert len(even[0]) == 3 and len(even[1]) == 3
+
+    # Untimed tail never dumps onto the lowest-timed shard even with many files.
+    tail = [f"t{i}.py" for i in range(60)]
+    all_files = ["heavy.py", "mid.py", "small.py", *tail]
+    weights = {
+        "heavy.py": 150.0,
+        "mid.py": 140.0,
+        "small.py": 130.0,
+        **dict.fromkeys(tail, 0.0),
+    }
+    counts = {"heavy.py": 10, "mid.py": 10, "small.py": 10, **dict.fromkeys(tail, 20)}
+    three = shuffle._deal(all_files, weights, 3, tie_counts=counts)
+    assert all(len(p) == 21 for p in three)
 
 
 @pytest.mark.subprocess_probe
