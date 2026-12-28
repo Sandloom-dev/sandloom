@@ -422,7 +422,7 @@ def test_the_memoised_database_features_follow_a_replaced_renderer(
 ) -> None:
     from sandloom.core.drivers.sql_dialects import SqliteSql
     from sandloom.core.drivers.sqlalchemy_database import SQLAlchemyDatabaseProvider
-    from sandloom.core.sql_alchemy import portable
+    from sandloom.core.sql_alchemy import portable, portable_dialect
 
     class Older(SqliteSql):
         def features(self) -> frozenset[str]:
@@ -432,6 +432,7 @@ def test_the_memoised_database_features_follow_a_replaced_renderer(
     assert "list_aggregates" in SQLAlchemyDatabaseProvider.features_for(options)
     older = Older()
     monkeypatch.setattr(portable, "sql_dialect", lambda _name: older)
+    monkeypatch.setattr(portable_dialect, "sql_dialect", lambda _name: older)
     assert "list_aggregates" not in SQLAlchemyDatabaseProvider.features_for(options)
     assert "list_aggregates" not in SQLAlchemyDatabaseProvider.features_for(options)
     monkeypatch.undo()

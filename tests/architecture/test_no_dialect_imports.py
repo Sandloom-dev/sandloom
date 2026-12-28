@@ -103,8 +103,15 @@ def test_writing_a_renderers_options_passes(tmp_path: Path) -> None:
 
 def test_the_kernel_side_of_the_portable_forms_names_no_database() -> None:
     """Only the renderers (drivers) know dialects; the forms ask them."""
-    portable = REPO / "src" / "sandloom" / "core" / "sql_alchemy" / "portable.py"
-    assert find_dialect_imports(portable) == []
+    sql_alchemy = REPO / "src" / "sandloom" / "core" / "sql_alchemy"
+    for name in (
+        "portable.py",
+        "portable_dialect.py",
+        "portable_types.py",
+        "portable_clauses.py",
+        "portable_features.py",
+    ):
+        assert find_dialect_imports(sql_alchemy / name) == [], name
 
 
 # -- SANDLOOM-C029: time columns read back in UTC on every database -----------

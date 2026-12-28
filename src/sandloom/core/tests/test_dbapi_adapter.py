@@ -501,14 +501,14 @@ def test_the_plain_path_classifies_a_lost_connection_by_the_renderer(
 def test_a_raising_renderer_does_not_mask_the_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sandloom.core.sql_alchemy import portable
+    from sandloom.core.sql_alchemy import portable, portable_dialect
 
     class Broken:
         def classify_error(self, exc: BaseException) -> str:
             raise RuntimeError("renderer bug")
 
     renderers = {"broken": Broken(), "postgresql": POSTGRESQL}
-    monkeypatch.setattr(portable, "_renderers", lambda: renderers)
+    monkeypatch.setattr(portable_dialect, "_renderers", lambda: renderers)
     assert portable.is_error_kind(_with(sqlstate="25P02"), "transaction_aborted")
     assert not portable.is_error_kind(RuntimeError("x"), "transaction_aborted")
 
