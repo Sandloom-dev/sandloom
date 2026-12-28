@@ -191,6 +191,8 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
     assert "--sandloom-shuffle=${{ matrix.part && github.run_id || 'random' }}" in (
         command
     )
+    assert "--sandloom-durations=tools/ci/durations-parallel.json" in command
+    assert (ROOT / "tools/ci/durations-parallel.json").is_file()
     assert "${{ matrix.part && '--sandloom-shard=' || '' }}${{ matrix.part }}" in (
         command
     )
@@ -511,7 +513,7 @@ def test_the_kernel_lane_is_two_parallel_jobs_that_drop_nothing():
     assert (
         "-n auto --dist loadfile --durations=25"
         " --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/2"
-        in first
+        " --sandloom-durations=tools/ci/durations-parallel.json" in first
     )
     assert "-p tools.ci.no_batteries" in first
     assert "no_redis" not in first
