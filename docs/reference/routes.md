@@ -65,6 +65,7 @@ Every route of the batteries platform: who may call it (`auth`) and its resolved
 | GET | `/api/v1/billing/plans` | public | effect=read, idempotency=none, public_reason=public plan catalog (pricing page), session=none |
 | GET | `/api/v1/billing/subscription` | authenticated | effect=read, idempotency=none, session=live, re-check if a unit writes |
 | POST | `/api/v1/billing/webhooks/stripe` | public | effect=write, idempotency=none, public_reason=PSP webhook; the Stripe signature is verified in the endpoint, session=none, write_store=default |
+| GET | `/api/v1/platform/billing/attention-summary` | authenticated | effect=read, idempotency=none, risk={'admin': ['sandloom.shared.guards.platform.require_platform_admin']}, session=live, re-check if a unit writes |
 | GET | `/api/v1/platform/billing/balances` | authenticated | effect=read, idempotency=none, risk={'admin': ['sandloom.shared.guards.platform.require_platform_admin']}, session=live, re-check if a unit writes |
 | GET | `/api/v1/platform/billing/balances/{record_id}` | authenticated | effect=read, idempotency=none, risk={'admin': ['sandloom.shared.guards.platform.require_platform_admin']}, session=live, re-check if a unit writes |
 | GET | `/api/v1/platform/billing/customers` | authenticated | effect=read, idempotency=none, risk={'admin': ['sandloom.shared.guards.platform.require_platform_admin']}, session=live, re-check if a unit writes |

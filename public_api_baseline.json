@@ -458,6 +458,7 @@
         "features_for",
         "from_config",
         "get",
+        "get_many",
         "health",
         "install_hint",
         "isolation_identity",
@@ -467,6 +468,7 @@
         "required_imports",
         "set",
         "set_subject_state",
+        "set_subject_states",
         "settings_fill",
         "supported_features",
         "test_isolation",
@@ -772,7 +774,9 @@
         "never_dead_letter",
         "oldest_unacked_age_seconds",
         "publish",
+        "publish_encoded",
         "publish_many",
+        "publish_many_encoded",
         "register_consumer",
         "release_group_owner",
         "renew_interval_seconds",
@@ -817,7 +821,9 @@
         "options_schema",
         "performance_hints",
         "publish",
+        "publish_encoded",
         "publish_many",
+        "publish_many_encoded",
         "register_consumer",
         "release_group_owner",
         "renew_interval_seconds",
@@ -4935,6 +4941,10 @@
     "revoke_user_tokens_on_commit": {
       "kind": "function",
       "signature": "(user_id:POSITIONAL_OR_KEYWORD|Any, reason:KEYWORD_ONLY|str, valid_after:KEYWORD_ONLY|int | None=None, database:KEYWORD_ONLY|str | None=None, require_immediate:KEYWORD_ONLY|bool=False) -> int"
+    },
+    "revoke_users_tokens_on_commit": {
+      "kind": "function",
+      "signature": "(user_ids:POSITIONAL_OR_KEYWORD|Iterable[Any], reason:KEYWORD_ONLY|str, valid_after:KEYWORD_ONLY|int | None=None, database:KEYWORD_ONLY|str | None=None, require_immediate:KEYWORD_ONLY|bool=False) -> int"
     },
     "run_password_hashing": {
       "kind": "function",

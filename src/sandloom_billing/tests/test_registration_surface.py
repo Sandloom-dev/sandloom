@@ -39,7 +39,8 @@ EXPECTED = [  # noqa: RUF005 - the expected surface reads as one list plus the s
         "/api/v1/platform/billing/intents, GET /api/v1/platform/billing/intents/{record_id}, "
         "POST /api/v1/platform/billing/customers/{record_id}/adjust-credits, PATCH "
         "/api/v1/platform/billing/products/{record_id}, GET "
-        "/api/v1/platform/billing/payment-states, GET /api/v1/platform/billing/provider]",
+        "/api/v1/platform/billing/payment-states, GET "
+        "/api/v1/platform/billing/attention-summary, GET /api/v1/platform/billing/provider]",
     ),
 ] + [
     # ADR-0003 split: ordinary reads (class P/R) and the always-strict

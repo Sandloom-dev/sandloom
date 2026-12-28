@@ -159,11 +159,20 @@ export class MockApi {
 
     this.queries.push(`${path}${url.search}`);
     if (path === '/api/v1/users') {
+      if (!this.admin) return this.json(route, { detail: 'Forbidden' }, 403);
+      const ids = url.searchParams.getAll('ids');
+      if (ids.length > 0) {
+        const wanted = new Set(ids);
+        return this.json(
+          route,
+          this.users.filter((u) => wanted.has(u.id)),
+        );
+      }
       const q = url.searchParams.get('q')?.toLowerCase();
       const rows = this.users.filter(
         (u) => !q || u.full_name.toLowerCase().includes(q) || u.email.includes(q),
       );
-      return this.json(route, this.admin ? rows : { detail: 'Forbidden' }, this.admin ? 200 : 403);
+      return this.json(route, rows);
     }
     const userMatch = /^\/api\/v1\/users\/([^/]+)(\/[a-z-]+)?$/.exec(path);
     if (userMatch) {
@@ -305,6 +314,13 @@ export class MockApi {
       ]);
     if (path === '/api/v1/platform/billing/provider')
       return this.json(route, { provider: 'fake', mode: 'demo', dashboard_url: null });
+    if (path === '/api/v1/platform/billing/attention-summary')
+      return this.json(route, {
+        failed_webhooks: 1,
+        failed_webhooks_has_more: false,
+        followup_intents: 0,
+        followup_intents_has_more: false,
+      });
     if (path === '/api/v1/platform/billing/webhooks')
       return this.json(
         route,

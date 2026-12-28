@@ -36,6 +36,7 @@ Public API 1.0 (spec §2.2, Appendix C).
 | [`rehash_password_if_needed`](#rehash_password_if_needed) | async function | New hash when `stored_hash` was made with other argon2 parameters than the configured ones (stronger or weaker), else `None`. |
 | [`revoke_user_tokens`](#revoke_user_tokens) | async function | Invalidate every access token issued to `user_id` up to now. |
 | [`revoke_user_tokens_on_commit`](#revoke_user_tokens_on_commit) | async function | Revoke `user_id`'s access tokens AFTER the current UoW commits. |
+| [`revoke_users_tokens_on_commit`](#revoke_users_tokens_on_commit) | async function | Revoke `user_ids`' access tokens AFTER the current UoW commits. |
 | [`run_password_hashing`](#run_password_hashing) | async function | Run an argon2 hash/verify `fn(*args)` on the BOUNDED password pool. |
 | [`secret_problem`](#secret_problem) | function | Why `value` is not a production-grade secret (`None` if fine). |
 | [`SERVICE_PRINCIPAL_ID`](#service_principal_id) | constant |  |
@@ -304,6 +305,27 @@ mark has microsecond precision: a token issued at or before it is revoked).
 the change (`RevocationUnavailableError`, 503) when it cannot — for
 changes whose revocation must hold the moment they commit.
 See `sandloom.core.auth.revocation.revoke_user_tokens_on_commit`.
+
+### `revoke_users_tokens_on_commit`
+
+```python
+async def revoke_users_tokens_on_commit(
+    user_ids: Iterable[Any],
+    *,
+    reason: str,
+    valid_after: int | None = None,
+    database: str | None = None,
+    require_immediate: bool = False,
+) -> int
+```
+
+Revoke `user_ids`' access tokens AFTER the current UoW commits.
+
+Batched form of `revoke_user_tokens_on_commit` with the same
+security guarantees (fail-closed `require_immediate=True`, durable outbox
+records, one post-commit batch write). Returns the fixed `valid_after`
+mark in whole seconds, rounded UP.
+See `sandloom.core.auth.revocation.revoke_users_tokens_on_commit`.
 
 ### `run_password_hashing`
 
