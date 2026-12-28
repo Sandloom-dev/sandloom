@@ -52,8 +52,10 @@ from pathlib import Path
 from typing import Any
 
 
-def _mod(name: str) -> Any:
-    return importlib.import_module(f"sandloom.core.cli.dev.{name}")
+def __getattr__(name: str) -> Any:
+    if name == "_commands":
+        return importlib.import_module("sandloom.core.cli.dev.commands")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -147,13 +149,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     token.add_argument(
         "--user",
-        type=_mod("token").uuid_argument,
+        type=importlib.import_module("sandloom.core.cli.dev.token").uuid_argument,
         default=None,
         help="the token's subject (default: a fixed dev user)",
     )
     token.add_argument(
         "--tenant",
-        type=_mod("token").uuid_argument,
+        type=importlib.import_module("sandloom.core.cli.dev.token").uuid_argument,
         default=None,
         help="grant this tenant (needs a module that assigns tenant grants, "
         "tenancy by default)",
@@ -185,7 +187,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _dispatch(ctx: Any, args: argparse.Namespace) -> int:
-    _commands = _mod("commands")
+    _commands = importlib.import_module("sandloom.core.cli.dev.commands")
     if args.action == "up":
         options = _commands.UpOptions(
             recreate=args.recreate,
@@ -218,7 +220,7 @@ def _dispatch(ctx: Any, args: argparse.Namespace) -> int:
     if args.action == "prune":
         return int(_commands.prune(ctx))
     if args.action == "token":
-        _token = _mod("token")
+        _token = importlib.import_module("sandloom.core.cli.dev.token")
         return int(
             _token.run(
                 ctx,
@@ -242,7 +244,8 @@ def _ci(action: str, env: Mapping[str, str]) -> int:
         )
         return 0
     if action == "token":
-        print(f"error: {_mod('token').CI_REFUSAL}", file=sys.stderr)
+        token_mod = importlib.import_module("sandloom.core.cli.dev.token")
+        print(f"error: {token_mod.CI_REFUSAL}", file=sys.stderr)
         return 1
     print(
         f"error: `sandloom dev {action}` is for a developer machine; in CI, "
@@ -257,14 +260,14 @@ def main(
     argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None
 ) -> int:
     args = _parser().parse_args(argv)
-    _errors = _mod("errors")
+    _errors = importlib.import_module("sandloom.core.cli.dev.errors")
     env = _errors.environment() if environ is None else environ
-    _commands = _mod("commands")
+    _commands = importlib.import_module("sandloom.core.cli.dev.commands")
     if _commands.in_ci(env) and args.action != "run":
         return _ci(args.action, env)
-    _identity = _mod("identity")
-    _docker = _mod("docker")
-    _envfile = _mod("envfile")
+    _identity = importlib.import_module("sandloom.core.cli.dev.identity")
+    _docker = importlib.import_module("sandloom.core.cli.dev.docker")
+    _envfile = importlib.import_module("sandloom.core.cli.dev.envfile")
     ctx = _commands.Context(
         identity=_identity.resolve(Path.cwd(), env),
         environ=env,

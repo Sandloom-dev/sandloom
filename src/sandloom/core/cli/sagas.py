@@ -48,12 +48,8 @@ if TYPE_CHECKING:
     from sandloom.core.sql_alchemy.saga_store import InstanceRow
 
 
-def _import(name: str) -> Any:
-    return importlib.import_module(name)
-
-
 def _ops() -> Any:
-    return _import("sandloom.core.sagas.ops")
+    return importlib.import_module("sandloom.core.sagas.ops")
 
 
 _DURATION = re.compile(r"^(\d+)([smhd])$")
@@ -117,7 +113,9 @@ def render_list(runtime: SagaRuntime, rows: list[InstanceRow], now: datetime) ->
 
 
 def _filter(args: argparse.Namespace, now: datetime) -> Any:
-    list_filter = _import("sandloom.core.sql_alchemy.saga_store").ListFilter
+    list_filter = importlib.import_module(
+        "sandloom.core.sql_alchemy.saga_store"
+    ).ListFilter
     older = parse_duration(args.older_than) if args.older_than else None
     return list_filter(
         saga_type=args.type,
@@ -184,7 +182,9 @@ def render_show(row: InstanceRow, steps: list[dict[str, Any]]) -> str:
     ]
     lines += [_step_line(s) for s in steps]
     if row.status == "parked":
-        remediation = _import("sandloom.core.sagas.outcomes").remediation
+        remediation = importlib.import_module(
+            "sandloom.core.sagas.outcomes"
+        ).remediation
         lines.append(f"  why parked: {row.park_reason}")
         lines.append(f"  next:       {remediation(row.park_reason)}")
         lines.append(
@@ -310,8 +310,10 @@ async def run_command(argv: list[str], runtime: SagaRuntime) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     build_parser().parse_args(args)  # usage errors before the app is built
-    load_composition_core = _import("sandloom.core.composition").load_composition_core
-    runtime_of = _import("sandloom.core.sagas").runtime_of
+    load_composition_core = importlib.import_module(
+        "sandloom.core.composition"
+    ).load_composition_core
+    runtime_of = importlib.import_module("sandloom.core.sagas").runtime_of
     return asyncio.run(run_command(args, runtime_of(load_composition_core())))
 
 

@@ -58,12 +58,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
-import importlib
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -76,20 +76,18 @@ if TYPE_CHECKING:
     from sandloom.core.cli.operator_owner import OperatorOwner
 
 
-def _import(name: str) -> Any:
-    return importlib.import_module(name)
-
-
 def _settings() -> Any:
-    return _import("sandloom.core.config.settings").settings
+    return import_module("sandloom.core.config.settings").settings
 
 
 def _route_module(route: Any) -> Any:
-    return _import("sandloom.core.route_markers").route_module(route)
+    return import_module("sandloom.core.route_markers").route_module(route)
 
 
 def _contract_call_error() -> type[Exception]:
-    err: type[Exception] = _import("sandloom.core.module_api._errors").ContractCallError
+    err: type[Exception] = import_module(
+        "sandloom.core.module_api._errors"
+    ).ContractCallError
     return err
 
 
@@ -113,7 +111,7 @@ class _Intent:
 
 
 def _build_core() -> Any:
-    return _import("sandloom.core.composition").load_composition_core()
+    return import_module("sandloom.core.composition").load_composition_core()
 
 
 def _stdout_is_tty() -> bool:
@@ -142,7 +140,7 @@ def _intent(args: argparse.Namespace, default_reason: str) -> _Intent:
 def _dev_run_base(root: Path) -> str | None:
     """Where this checkout's app answers: its live ``sandloom dev run``, else
     the port ``sandloom dev up`` chose for it (``dev run``'s default)."""
-    url: str | None = _import("sandloom.core.cli.dev.commands").app_url(
+    url: str | None = import_module("sandloom.core.cli.dev.commands").app_url(
         root, _dev_errors.environment()
     )
     return url
@@ -152,7 +150,9 @@ def _checkout_root() -> Path:
     """The app's checkout: the nearest directory above the working directory
     holding ``pyproject.toml`` (``sandloom dev run`` writes its run files
     there), else the working directory."""
-    root: Path = _import("sandloom.core.cli.dev.identity").project_root(Path.cwd())
+    root: Path = import_module("sandloom.core.cli.dev.identity").project_root(
+        Path.cwd()
+    )
     return root
 
 
@@ -285,9 +285,9 @@ class _Side:
     async def call(self, core: Any, method: str, *args: Any) -> Any:
         """One call of a confirmed method; the provider's 403 of a caller its
         ``RPC_ALLOWED_CALLS`` does not list is named as the missing grant."""
-        _operator_owner = _import("sandloom.core.cli.operator_owner")
+        _operator_owner = import_module("sandloom.core.cli.operator_owner")
         contract_err = _contract_call_error()
-        remote_err: type[Exception] = _import(
+        remote_err: type[Exception] = import_module(
             "sandloom.core.rpc.errors"
         ).RemoteServiceUnavailable
         try:
@@ -355,7 +355,7 @@ async def admin_owners(
     of work; they need one module that is both owners (two owners: refused
     first, before any describe), and are confirmed on it.
     """
-    _operator_owner = _import("sandloom.core.cli.operator_owner")
+    _operator_owner = import_module("sandloom.core.cli.operator_owner")
     issuer_owner = _operator_owner.operator_owner(core, "user_lookup", command=command)
     roles_owner = _operator_owner.operator_owner(
         core, "platform_admin", command=command
@@ -480,7 +480,7 @@ async def _read_password(
         if problem:
             raise SystemExit(f"error: {problem}")
         return password
-    app = _import("sandloom.core.cli.dev.identity").app_name(_checkout_root())
+    app = import_module("sandloom.core.cli.dev.identity").app_name(_checkout_root())
     prompt = f"Password for {email} (console administrator of {app}): "
     for _ in range(PROMPT_ATTEMPTS):
         password = ask(prompt)
@@ -807,7 +807,7 @@ async def invite_admin(core: Any, args: argparse.Namespace) -> int:
 def _exported(app: Any, name: str) -> str:
     """The text of the generated file the composition declares under ``name``,
     or of the only one it declares (the console's manifest)."""
-    files = _import("sandloom.core.cli.generation_input").declared(app)
+    files = import_module("sandloom.core.cli.generation_input").declared(app)
     chosen = [f for f in files if f.name == name] or (files if len(files) == 1 else [])
     if not chosen:
         declared = ", ".join(sorted(f.name for f in files)) or "none"
@@ -913,7 +913,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "export":
         return _export(args)
-    owner_mod = _import("sandloom.core.cli.operator_owner")
+    owner_mod = import_module("sandloom.core.cli.operator_owner")
     unavailable: type[Exception] = owner_mod.OperatorCapabilityUnavailable
     substitution: type[Exception] = owner_mod.OperatorOwnerSubstitution
     contract_err = _contract_call_error()

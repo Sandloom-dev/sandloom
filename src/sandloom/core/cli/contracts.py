@@ -36,19 +36,17 @@ from typing import Any
 from urllib.parse import quote
 
 
-def _import(name: str) -> Any:
-    return importlib.import_module(name)
-
-
 def _build_core() -> Any:
-    app = _import("sandloom.core.composition").load_composition_app(
+    app = importlib.import_module("sandloom.core.composition").load_composition_app(
         project_root=Path.cwd()
     )
     return app.state.core
 
 
 def _local_contracts(core: Any) -> dict[str, dict[str, Any]]:
-    module_snapshots = _import("sandloom.core.contract_compat").module_snapshots
+    module_snapshots = importlib.import_module(
+        "sandloom.core.contract_compat"
+    ).module_snapshots
     contracts: dict[str, dict[str, Any]] = {}
     for doc in module_snapshots(core).values():
         contracts.update(doc["contracts"])
@@ -56,9 +54,11 @@ def _local_contracts(core: Any) -> dict[str, dict[str, Any]]:
 
 
 def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
-    _contract_compat = _import("sandloom.core.contract_compat")
-    _module_name = _import("sandloom.core.descriptors.module_names").module_name
-    release_mark_error = _import(
+    _contract_compat = importlib.import_module("sandloom.core.contract_compat")
+    _module_name = importlib.import_module(
+        "sandloom.core.descriptors.module_names"
+    ).module_name
+    release_mark_error = importlib.import_module(
         "sandloom.core.descriptors.release_marks"
     ).ReleaseMarkError
     core = _build_core()
@@ -107,11 +107,11 @@ def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
 def _fetch_remote(
     url: str, names: list[str], timeout: float
 ) -> dict[str, dict[str, Any] | None]:
-    httpx = _import("httpx")
-    rpc_binding = _import("sandloom.core.rpc_binding")
-    settings = _import("sandloom.core.config.settings").settings
-    outbound = _import("sandloom.core.rpc.outbound")
-    wire = _import("sandloom.core.rpc.wire")
+    httpx = importlib.import_module("httpx")
+    rpc_binding = importlib.import_module("sandloom.core.rpc_binding")
+    settings = importlib.import_module("sandloom.core.config.settings").settings
+    outbound = importlib.import_module("sandloom.core.rpc.outbound")
+    wire = importlib.import_module("sandloom.core.rpc.wire")
     # The describe GET is MACed with the pair key of the provider the
     # contract's binding pins (SERVICE_BINDINGS[<contract>]["service_id"]).
     found: dict[str, dict[str, Any] | None] = {}
@@ -143,7 +143,7 @@ def _cmd_check(  # noqa: C901
     services: list[str],
     timeout: float,
 ) -> int:
-    _contract_compat = _import("sandloom.core.contract_compat")
+    _contract_compat = importlib.import_module("sandloom.core.contract_compat")
     compare_contract = _contract_compat.compare_contract
     load_snapshot_contracts = _contract_compat.load_snapshot_contracts
     is_url = against.startswith(("http://", "https://"))

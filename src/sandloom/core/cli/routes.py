@@ -30,12 +30,8 @@ from pathlib import Path
 from typing import Any
 
 
-def _import(name: str) -> Any:
-    return importlib.import_module(name)
-
-
 def _build_app() -> Any:
-    return _import("sandloom.core.composition").load_composition_app(
+    return importlib.import_module("sandloom.core.composition").load_composition_app(
         project_root=Path.cwd()
     )
 
@@ -43,12 +39,14 @@ def _build_app() -> Any:
 def _select(docs: dict[str, Any], only: list[str]) -> dict[str, Any]:
     if not only:
         return docs
-    _module_name = _import("sandloom.core.descriptors.module_names").module_name
+    _module_name = importlib.import_module(
+        "sandloom.core.descriptors.module_names"
+    ).module_name
     return {m: d for m, d in docs.items() if m in only or _module_name(m) in only}
 
 
 def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
-    rs = _import("sandloom.core.route_snapshots")
+    rs = importlib.import_module("sandloom.core.route_snapshots")
     app = _build_app()
     # --write attaches what the modules' tests observed (informational)
     docs = _select(rs.module_route_snapshots(app, observed=write), only)
@@ -84,14 +82,16 @@ def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
 def weakenings(path: Path, doc: dict[str, Any]) -> list[str]:
     """How ``doc`` weakens the committed snapshot at ``path`` (G-ROUTE-04):
     ``sandloom test`` refuses these; ``--write`` approves them, saying so."""
-    _weakenings = _import("sandloom.core.cli.route_weakening").weakenings
+    _weakenings = importlib.import_module(
+        "sandloom.core.cli.route_weakening"
+    ).weakenings
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     result: list[str] = _weakenings(current, doc)
     return result
 
 
 def _cmd_reference(target: Path | None) -> int:
-    rs = _import("sandloom.core.route_snapshots")
+    rs = importlib.import_module("sandloom.core.route_snapshots")
     text = rs.render_reference(_build_app())
     if target is None:
         sys.stdout.write(text)

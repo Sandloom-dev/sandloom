@@ -109,17 +109,13 @@ from sandloom.core.testing.slots import (
 )
 
 
-def _import(name: str) -> Any:
-    return importlib.import_module(name)
-
-
 def __getattr__(name: str) -> Any:
     if name in {
         "COMPOSITION_ROOT_ENV",
         "CompositionRootError",
         "composition_root_name",
     }:
-        return getattr(_import("sandloom.core.composition"), name)
+        return getattr(importlib.import_module("sandloom.core.composition"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -393,7 +389,9 @@ _ARCH_RECORD = _ArchRecord()
 
 
 def _sandloom_check(argv: list[str]) -> int:
-    code: int = _import("sandloom.core.cli.check").main(argv, record=_ARCH_RECORD.path)
+    code: int = importlib.import_module("sandloom.core.cli.check").main(
+        argv, record=_ARCH_RECORD.path
+    )
     return code
 
 
@@ -418,17 +416,21 @@ def _contracts(argv: list[str]) -> int:
 
 
 def _generated(argv: list[str]) -> int:
-    code: int = _import("sandloom.core.cli.generated").main(argv)
+    code: int = importlib.import_module("sandloom.core.cli.generated").main(argv)
     return code
 
 
 def _static_checks(argv: list[str]) -> int:
-    code: int = _import("sandloom.core.testing.static_checks").main(argv)
+    code: int = importlib.import_module("sandloom.core.testing.static_checks").main(
+        argv
+    )
     return code
 
 
 def _static_checks_skip_note() -> str | None:
-    note: str | None = _import("sandloom.core.testing.static_checks").skip_note()
+    note: str | None = importlib.import_module(
+        "sandloom.core.testing.static_checks"
+    ).skip_note()
     return note
 
 
@@ -444,8 +446,8 @@ def _composition_env(root: Path) -> dict[str, str]:
 
 def _drift_note() -> str | None:
     """ "skipped" on the drift step's summary line when it skipped itself."""
-    migrate_drift = _import("sandloom.core.cli.migrate_drift")
-    dep_error: type[BaseException] = _import(
+    migrate_drift = importlib.import_module("sandloom.core.cli.migrate_drift")
+    dep_error: type[BaseException] = importlib.import_module(
         "sandloom.core.migrations.migrations"
     ).MigrationDependencyError
     try:
