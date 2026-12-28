@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -198,8 +199,10 @@ def test_a_stub_with_a_skipped_class_is_ruff_formatted(tmp_path: Path) -> None:
     """The comment between and after the classes is what ``ruff format`` writes."""
     path = tmp_path / "sdkgen_clash_v1.py"
     path.write_text(render_stub("sdkgen.clash.v1", Clash))
+    ruff = shutil.which("ruff")
+    cmd = [ruff] if ruff else [sys.executable, "-m", "ruff"]
     proc = subprocess.run(
-        [sys.executable, "-m", "ruff", "format", "--check", "--no-cache", str(path)],
+        [*cmd, "format", "--check", "--no-cache", str(path)],
         capture_output=True,
         text=True,
         check=False,
@@ -420,7 +423,8 @@ def test_mypy_checks_the_keys_and_types_of_an_args_function(tmp_path: Path) -> N
     optional key, compensation, a lambda) passes ``--strict``; a misspelled key,
     a wrong type, a missing key and the idempotency key each fail, on their
     own line."""
-    (tmp_path / "sdkgen_ledger_v1.py").write_text(render_stub(CONTRACT, Ledger))
+    stub_path = tmp_path / "sdkgen_ledger_v1.py"
+    stub_path.write_text(render_stub(CONTRACT, Ledger))
     (tmp_path / "good.py").write_text(_GOOD)
     (tmp_path / "bad.py").write_text(_BAD)
     config = REPO / "tests" / "typing" / "mypy.ini"
@@ -434,6 +438,10 @@ def test_mypy_checks_the_keys_and_types_of_an_args_function(tmp_path: Path) -> N
             str(config),
             "--no-incremental",
             "--no-error-summary",
+            # Check the generated stub, good.py, and bad.py strictly without
+            # emitting diagnostics for already-checked transitive imports.
+            "--follow-imports=silent",
+            str(stub_path),
             str(tmp_path / "good.py"),
             str(tmp_path / "bad.py"),
         ],
@@ -446,7 +454,7 @@ def test_mypy_checks_the_keys_and_types_of_an_args_function(tmp_path: Path) -> N
     )
     out = proc.stdout + proc.stderr
     errors = [line for line in out.splitlines() if ": error:" in line]
-    assert not [e for e in errors if "good.py" in e], out
+    assert not [e for e in errors if "good.py" in e or "sdkgen_ledger_v1.py" in e], out
     bad = {
         int(line.split(":")[1]): line
         for line in errors

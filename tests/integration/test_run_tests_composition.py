@@ -73,8 +73,13 @@ _ADMIN_EXPORT = (
     "from sandloom.core.cli.admin import main; "
     "raise SystemExit(main(['export', '--output', 'probe-manifest.json', '--check']))"
 )
+# Scope the static rule pass to one fast rule: this file verifies that
+# ``check --boot`` selects the project's default composition root (full
+# manifest rule coverage runs in ``test_static_cli_check_bundled_manifest.py``
+# and ``test_archcheck_library_installed_modules.py``).
 _CHECK_BOOT = (
-    "from sandloom.core.cli.check import main; raise SystemExit(main(['--boot']))"
+    "from sandloom.core.cli.check import main; "
+    "raise SystemExit(main(['--only', 'cursor-listener', '--boot']))"
 )
 _MIGRATE_DRIFT = (
     "from sandloom.core.cli.migrate import main; raise SystemExit(main(['drift']))"

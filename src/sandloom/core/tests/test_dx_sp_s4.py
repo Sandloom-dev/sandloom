@@ -25,6 +25,9 @@ Covers:
 from __future__ import annotations
 
 import importlib
+import json
+import shutil
+import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
@@ -66,10 +69,14 @@ def _redis_free(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(key, value)
 
 
-def _fresh_app(tmp_path: Path) -> Path:
+@pytest.fixture(scope="module")
+def _fresh_app_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Scaffold and generate ``s4_probe`` once via the real ``run_generate`` CLI
+    subprocess; individual tests work on isolated copies."""
+    parent = tmp_path_factory.mktemp("s4-base")
     # A generic "probe" can already be imported by another scaffold test.
-    generate_project("s4_probe", tmp_path, sample_module="notes")
-    root = tmp_path / "s4_probe"
+    generate_project("s4_probe", parent, sample_module="notes")
+    root = parent / "s4_probe"
     where = add.layout(root)
     add.add_module("stats", where)
     add.add_event("notes", "NoteArchived", where, ["note_id:UUID", "reason:str"])
@@ -78,13 +85,72 @@ def _fresh_app(tmp_path: Path) -> Path:
     return root
 
 
+def _fresh_app(template: Path, tmp_path: Path) -> Path:
+    root = tmp_path / "s4_probe"
+    shutil.copytree(template, root)
+    return root
+
+
+_GENERATE_BATCH = """\
+import contextlib, io, json, sys
+from pathlib import Path
+from sandloom.core.cli.run_tests import load_project_test_env
+from sandloom.core.observability import log_level
+log_level.request_default("WARNING")
+root = Path(sys.argv[1])
+load_project_test_env(root)
+from sandloom.core.cli.generated import main
+results = []
+for step in json.loads(sys.argv[2]):
+    action = step["action"]
+    if action == "write":
+        (root / step["rel"]).write_text(step["text"], encoding="utf-8")
+        continue
+    if action == "unlink":
+        (root / step["rel"]).unlink()
+        continue
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        code = main(["--root", str(root), *step["args"]])
+    snap = None
+    if "check_rel" in step:
+        target = root / step["check_rel"]
+        snap = target.read_text(encoding="utf-8") if target.exists() else None
+    results.append([code, buf.getvalue(), snap])
+print("__BATCH__" + json.dumps(results))
+"""
+
+
+def _run_generate_steps(
+    root: Path, steps: list[dict[str, object]]
+) -> list[tuple[int, str, str | None]]:
+    """Run a sequence of file mutations and ``sandloom generate`` invocations
+    in one fresh child Python process (avoiding repeated cold imports and
+    keeping SQLAlchemy ``Base.metadata`` isolated from the test process)."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _GENERATE_BATCH, str(root.resolve()), json.dumps(steps)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert "__BATCH__" in proc.stdout, proc.stdout + proc.stderr
+    payload = proc.stdout.rsplit("__BATCH__", 1)[1]
+    return [
+        (int(code), str(out), None if snap is None else str(snap))
+        for code, out, snap in json.loads(payload)
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # Application shared/events/<channel_stem>.py
 # --------------------------------------------------------------------------- #
 
 
-def test_application_generate_writes_event_view_classes(tmp_path: Path) -> None:
-    root = _fresh_app(tmp_path)
+def test_application_generate_writes_event_view_classes(
+    _fresh_app_template: Path, tmp_path: Path
+) -> None:
+    root = _fresh_app(_fresh_app_template, tmp_path)
     events_dir = root / "s4_probe" / "shared" / "events"
     view_file = events_dir / "notes_note_archived_v1.py"
     item_file = events_dir / "notes_item_created_v1.py"
@@ -104,9 +170,9 @@ def test_application_generate_writes_event_view_classes(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_generated_view_is_read_only_and_decodes_producer_payload(
-    tmp_path: Path,
+    _fresh_app_template: Path, tmp_path: Path
 ) -> None:
-    root = _fresh_app(tmp_path)
+    root = _fresh_app(_fresh_app_template, tmp_path)
     sys.path.insert(0, str(root))
     importlib.invalidate_caches()
 
@@ -135,49 +201,66 @@ async def test_generated_view_is_read_only_and_decodes_producer_payload(
 
 
 def test_stale_check_detects_missing_modified_and_orphan_event_views(
-    tmp_path: Path,
+    _fresh_app_template: Path, tmp_path: Path
 ) -> None:
-    root = _fresh_app(tmp_path)
-    view_file = root / "s4_probe" / "shared" / "events" / "notes_note_archived_v1.py"
+    root = _fresh_app(_fresh_app_template, tmp_path)
+    rel = "s4_probe/shared/events/notes_note_archived_v1.py"
+    view_file = root / rel
     original = view_file.read_text(encoding="utf-8")
 
     # 1. Modified view fails --check and is not overwritten
-    view_file.write_text(original + "\n# hand edit\n", encoding="utf-8")
-    code, output = add.run_generate(root, "--check")
-    assert code == 1, output
-    assert "notes_note_archived_v1.py" in output
-    assert "# hand edit" in view_file.read_text(encoding="utf-8")
-
     # 2. Missing view fails --check and is not created
-    view_file.unlink()
-    code, output = add.run_generate(root, "--check")
-    assert code == 1, output
-    assert "notes_note_archived_v1.py" in output
-    assert not view_file.exists()
-
     # 3. sandloom generate restores it
-    code, output = add.run_generate(root)
-    assert code == 0, output
-    assert view_file.read_text(encoding="utf-8") == original
+    # (One child process keeps SQLAlchemy metadata isolated from pytest while
+    # paying cold startup once across the unchanged app module graph.)
+    (
+        (mod_code, mod_out, mod_snap),
+        (miss_code, miss_out, miss_snap),
+        (rest_code, rest_out, rest_snap),
+    ) = _run_generate_steps(
+        root,
+        [
+            {"action": "write", "rel": rel, "text": original + "\n# hand edit\n"},
+            {"action": "run", "args": ["--check"], "check_rel": rel},
+            {"action": "unlink", "rel": rel},
+            {"action": "run", "args": ["--check"], "check_rel": rel},
+            {"action": "run", "args": [], "check_rel": rel},
+        ],
+    )
+    assert mod_code == 1, mod_out
+    assert "notes_note_archived_v1.py" in mod_out
+    assert mod_snap is not None and "# hand edit" in mod_snap
+    assert miss_code == 1, miss_out
+    assert "notes_note_archived_v1.py" in miss_out
+    assert miss_snap is None
+    assert rest_code == 0, rest_out
+    assert rest_snap == original
 
     # 4. Dropping the producer event makes the view an orphan
     events_py = root / "s4_probe" / "modules" / "notes" / "events.py"
     text = events_py.read_text(encoding="utf-8")
     events_py.write_text(text.split("class NoteArchived")[0], encoding="utf-8")
-    code, output = add.run_generate(root, "--check")
-    assert code == 1, output
-    assert "notes_note_archived_v1.py" in output and "orphan" in output
-    assert view_file.is_file()
-
-    code, output = add.run_generate(root)
-    assert code == 0, output
-    assert not view_file.exists()
+    (
+        (orph_check_code, orph_check_out, orph_check_snap),
+        (orph_rm_code, orph_rm_out, orph_rm_snap),
+    ) = _run_generate_steps(
+        root,
+        [
+            {"action": "run", "args": ["--check"], "check_rel": rel},
+            {"action": "run", "args": [], "check_rel": rel},
+        ],
+    )
+    assert orph_check_code == 1, orph_check_out
+    assert "notes_note_archived_v1.py" in orph_check_out and "orphan" in orph_check_out
+    assert orph_check_snap is not None
+    assert orph_rm_code == 0, orph_rm_out
+    assert orph_rm_snap is None
 
 
 def test_app_module_importing_unwritten_shared_event_view_still_generates(
-    tmp_path: Path,
+    _fresh_app_template: Path, tmp_path: Path
 ) -> None:
-    root = _fresh_app(tmp_path)
+    root = _fresh_app(_fresh_app_template, tmp_path)
     view_file = root / "s4_probe" / "shared" / "events" / "notes_note_archived_v1.py"
     view_file.unlink()
 
