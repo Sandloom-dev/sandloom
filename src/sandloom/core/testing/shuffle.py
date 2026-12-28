@@ -294,20 +294,34 @@ def _deal(
     *,
     tie_counts: Mapping[str, int] | None = None,
 ) -> list[set[str]]:
-    """Deal ``files`` (already in their seeded / LPT order) to ``total`` parts,
-    each to the part with the smallest load so far (fewest tests then lowest
-    index on a tie when ``tie_counts`` is given, else lowest index)."""
+    """Deal ``files`` (already in their seeded / LPT order) to ``total`` parts.
+
+    Files with positive weight are dealt first to the part with the smallest
+    load so far (LPT bin-packing). Zero-weight (untimed) files are dealt in a
+    second pass to the part with the fewest tests (or files when
+    ``tie_counts`` is omitted), then smallest load, so an untimed tail never
+    piles onto whichever single shard had the lowest timed sum.
+    """
     parts: list[set[str]] = [set() for _ in range(total)]
     loads = [0.0] * total
     counts = [0] * total
+    untimed: list[str] = []
     for name in files:
+        weight = float(sizes[name])
+        if weight == 0.0:
+            untimed.append(name)
+            continue
         if tie_counts is None:
             smallest = min(range(total), key=lambda i: (loads[i], i))
         else:
             smallest = min(range(total), key=lambda i: (loads[i], counts[i], i))
             counts[smallest] += tie_counts[name]
         parts[smallest].add(name)
-        loads[smallest] += float(sizes[name])
+        loads[smallest] += weight
+    for name in untimed:
+        smallest = min(range(total), key=lambda i: (counts[i], loads[i], i))
+        parts[smallest].add(name)
+        counts[smallest] += 1 if tie_counts is None else tie_counts[name]
     return parts
 
 
