@@ -14,19 +14,88 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+
+import pytest
 
 from sandloom.core.tests._root_support import redis_free_infra_env
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "docs" / "docs_generated.py"
+WORKERS_ENV = "SANDLOOM_DOCS_TEST_WORKERS"
+_RUN_WITH_WORKERS = (
+    "import os, runpy, sys; "
+    "script, workers = sys.argv[1], int(sys.argv[2]); "
+    "os.cpu_count = lambda: workers; "
+    "sys.argv = [script, '--check']; "
+    "runpy.run_path(script, run_name='__main__')"
+)
+
+
+def _docs_test_workers(env: Mapping[str, str], cpus: int | None = None) -> int | None:
+    """Cap ``docs_generated.py``'s thread pool under xdist or an explicit env var.
+
+    Standalone runs return ``None`` so the generator script uses ``os.cpu_count()``
+    directly and saturates the host.
+    """
+    override = env.get(WORKERS_ENV, "").strip()
+    if override:
+        value = int(override)
+        if value < 1:
+            raise ValueError(f"{WORKERS_ENV} must be >= 1, got {override!r}")
+        return value
+    if not env.get("PYTEST_XDIST_WORKER"):
+        return None
+    available = cpus if cpus is not None else (os.cpu_count() or 4)
+    try:
+        xdist_workers = max(1, int(env.get("PYTEST_XDIST_WORKER_COUNT", "4")))
+    except ValueError:
+        xdist_workers = 4
+    return max(1, available // xdist_workers)
+
+
+def test_docs_test_workers_caps_xdist_and_respects_override() -> None:
+    assert _docs_test_workers({}, cpus=8) is None
+    assert _docs_test_workers({WORKERS_ENV: "3"}, cpus=8) == 3
+    assert (
+        _docs_test_workers(
+            {"PYTEST_XDIST_WORKER": "gw0", "PYTEST_XDIST_WORKER_COUNT": "4"}, cpus=4
+        )
+        == 1
+    )
+    assert (
+        _docs_test_workers(
+            {"PYTEST_XDIST_WORKER": "gw0", "PYTEST_XDIST_WORKER_COUNT": "4"}, cpus=8
+        )
+        == 2
+    )
+    assert (
+        _docs_test_workers(
+            {
+                "PYTEST_XDIST_WORKER": "gw0",
+                "PYTEST_XDIST_WORKER_COUNT": "4",
+                WORKERS_ENV: "6",
+            },
+            cpus=4,
+        )
+        == 6
+    )
+    with pytest.raises(ValueError, match=WORKERS_ENV):
+        _docs_test_workers({WORKERS_ENV: "0"}, cpus=8)
 
 
 def test_the_docs_generator_output_is_current() -> None:
     # The scratch apps and the tutorial select the Redis drivers: where
     # ``sandloom-redis`` is not installed (``kernel-without-redis``) their
     # ``sandloom generate`` boot runs them on the kernel's memory drivers.
+    workers = _docs_test_workers(os.environ)
+    cmd = (
+        [sys.executable, str(SCRIPT), "--check"]
+        if workers is None
+        else [sys.executable, "-c", _RUN_WITH_WORKERS, str(SCRIPT), str(workers)]
+    )
     proc = subprocess.run(
-        [sys.executable, str(SCRIPT), "--check"],
+        cmd,
         env={**os.environ, **redis_free_infra_env()},
         capture_output=True,
         text=True,

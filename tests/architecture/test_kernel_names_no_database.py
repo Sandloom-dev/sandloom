@@ -22,9 +22,15 @@ is exact, and a stale entry fails.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import re
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _repo_scan as repo_scan
 
 from sandloom.core.archcheck.analyzers import find_dialect_imports
 
@@ -120,7 +126,7 @@ def _sql_text(node: ast.Call) -> str | None:
 
 def sites(path: Path) -> int:
     """How many places in ``path`` name a database."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = repo_scan.parse(path)
     count = len(find_dialect_imports(path))
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare) and any(
@@ -179,9 +185,10 @@ def sites(path: Path) -> int:
     return count
 
 
+@functools.lru_cache(maxsize=1)
 def current() -> dict[str, int]:
     found: dict[str, int] = {}
-    for path in sorted(ROOT.rglob("*.py")):
+    for path in repo_scan.py_files(ROOT):
         relative = path.relative_to(ROOT).as_posix()
         if relative.startswith(EXEMPT) or "/tests/" in f"/{relative}":
             continue

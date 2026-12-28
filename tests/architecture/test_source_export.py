@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,9 +12,17 @@ import pytest
 from tools.packaging import export_repository as exporter
 
 
-@pytest.fixture
-def source(tmp_path: Path) -> Path:
-    root = tmp_path / "source"
+def _ignore_git_lock_files(directory: str, names: list[str]) -> list[str]:
+    """Skip ``*.lock`` files git leaves inside ``.git`` while copying a template."""
+    if ".git" not in Path(directory).parts:
+        return []
+    return [name for name in names if name.endswith(".lock")]
+
+
+@pytest.fixture(scope="module")
+def _source_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Minimal git repository built once per module and copied into each test."""
+    root = tmp_path_factory.mktemp("source-template") / "source"
     (root / "tools/packaging").mkdir(parents=True)
     (root / "README.md").write_text("Reviewed source\n")
     (root / "pyproject.toml").write_text('[project]\nlicense = "Apache-2.0"\n')
@@ -36,10 +45,27 @@ def source(tmp_path: Path) -> Path:
             }
         )
     )
+    env = exporter.git_environment()
+    subprocess.run(["git", "init", "--quiet", str(root)], check=True, env=env)
+    # Prevent background auto-maintenance from mutating the template while tests copy it.
     subprocess.run(
-        ["git", "init", "--quiet", str(root)],
+        ["git", "-C", str(root), "config", "maintenance.auto", "false"],
         check=True,
-        env=exporter.git_environment(),
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "config", "gc.auto", "0"],
+        check=True,
+        env=env,
+    )
+    return root
+
+
+@pytest.fixture
+def source(tmp_path: Path, _source_template: Path) -> Path:
+    root = tmp_path / "source"
+    shutil.copytree(
+        _source_template, root, symlinks=True, ignore=_ignore_git_lock_files
     )
     return root
 
