@@ -93,11 +93,14 @@ const THEMES: { value: ThemePreference; label: string; icon: typeof Sun }[] = [
 
 function UserMenu() {
   const { theme, setTheme } = useTheme();
+  const subject = api.snapshot?.subject;
+  const seeded = api.peekMe(subject);
   const me = useQuery({
-    queryKey: ['me', api.snapshot?.subject],
+    queryKey: ['me', subject],
     enabled: api.auth.me !== undefined,
-    queryFn: () => api.me(),
+    queryFn: ({ signal }) => api.me(signal),
     staleTime: 60_000,
+    ...(seeded ? { initialData: seeded.data, initialDataUpdatedAt: seeded.updatedAt } : {}),
   });
   const name = me.data?.full_name ?? 'Operator';
   return (

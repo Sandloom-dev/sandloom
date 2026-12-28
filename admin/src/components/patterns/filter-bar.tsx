@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ListFilter, Search, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input, NativeSelect } from '@/components/ui/input';
@@ -109,15 +109,19 @@ function SearchBox({
     setSynced(value);
     setDraft(value);
   }
+  const onChangeRef = useRef(onChange);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
   useEffect(() => {
     if (draft === value) return;
     const timer = window.setTimeout(() => {
-      onChange(draft.trim());
+      onChangeRef.current(draft.trim());
     }, SEARCH_DEBOUNCE);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [draft, value, onChange]);
+  }, [draft, value]);
   return (
     <div className="relative w-full max-w-field">
       <Search

@@ -128,6 +128,29 @@ export async function fetchListPage(
   return { rows, hasPreviousPage: page > 1, hasNextPage: Boolean(next) };
 }
 
+export const MAX_CURSOR_CHAINS = 32;
+
+export function touchCursorChain(
+  chains: Map<string, Map<number, string>>,
+  key: string,
+  max = MAX_CURSOR_CHAINS,
+): Map<number, string> {
+  const existing = chains.get(key);
+  if (existing) {
+    chains.delete(key);
+    chains.set(key, existing);
+    return existing;
+  }
+  while (chains.size >= max) {
+    const oldest = chains.keys().next().value;
+    if (oldest === undefined) break;
+    chains.delete(oldest);
+  }
+  const chain = new Map<number, string>();
+  chains.set(key, chain);
+  return chain;
+}
+
 export function useResourceList(resource: AdminResource, params: ListParams) {
   const subject = useSubject();
   // Cursor chains are per filter/size/scope: never reuse another query's cursor.
@@ -142,11 +165,7 @@ export function useResourceList(resource: AdminResource, params: ListParams) {
   return useQuery({
     queryKey: resourceKeys.list(subject, resource.name, params),
     queryFn: ({ signal }) => {
-      let chain = chains.current.get(chainKey);
-      if (!chain) {
-        chain = new Map();
-        chains.current.set(chainKey, chain);
-      }
+      const chain = touchCursorChain(chains.current, chainKey);
       return fetchListPage(api, resource, params, chain, signal);
     },
     placeholderData: (previous, query) => {

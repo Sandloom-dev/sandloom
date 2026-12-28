@@ -8,7 +8,7 @@ import { NativeSelect } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { CopyText } from '@/components/patterns/copy-text';
-import { DataTable } from '@/components/patterns/data-table';
+import { DataTable, type DataTableProps } from '@/components/patterns/data-table';
 import { PageHeader } from '@/components/patterns/page-header';
 import { Segmented } from '@/components/patterns/segmented';
 import { EmptyState } from '@/components/patterns/states';
@@ -93,6 +93,39 @@ function OutboxDeadLetters({ source }: { source: string }) {
     ],
     [],
   );
+  const invalidateKeys = useMemo(
+    () => [platformKeys.view(subject, source, 'outbox/dead')],
+    [subject, source],
+  );
+  const resetPage = rows.resetPage;
+  const tableSelection = useMemo<DataTableProps<DeadLetter>['selection']>(
+    () => ({
+      value: selection,
+      onChange: setSelection,
+      actions: (selected) => (
+        <ReasonCommand
+          trigger={`Requeue ${selected.length}…`}
+          title={`Requeue ${selected.length} dead letter${selected.length === 1 ? '' : 's'}?`}
+          description="The relay redelivers them with a fresh attempt budget (sandloom outbox requeue). Recorded in the audit log as core.outbox.requeued."
+          confirmLabel="Requeue"
+          run={(reason, reference) =>
+            command(
+              source,
+              'outbox/requeue',
+              { ids: selected.map((row) => row.id), reason },
+              reference,
+            )
+          }
+          invalidate={invalidateKeys}
+          onDone={() => {
+            setSelection({});
+            resetPage();
+          }}
+        />
+      ),
+    }),
+    [selection, source, invalidateKeys, resetPage],
+  );
   return (
     <div className="flex flex-col gap-3">
       <p className="text-fg-muted">
@@ -125,31 +158,7 @@ function OutboxDeadLetters({ source }: { source: string }) {
             description="Every outbox event of this database reached the broker."
           />
         }
-        selection={{
-          value: selection,
-          onChange: setSelection,
-          actions: (selected) => (
-            <ReasonCommand
-              trigger={`Requeue ${selected.length}…`}
-              title={`Requeue ${selected.length} dead letter${selected.length === 1 ? '' : 's'}?`}
-              description="The relay redelivers them with a fresh attempt budget (sandloom outbox requeue). Recorded in the audit log as core.outbox.requeued."
-              confirmLabel="Requeue"
-              run={(reason, reference) =>
-                command(
-                  source,
-                  'outbox/requeue',
-                  { ids: selected.map((row) => row.id), reason },
-                  reference,
-                )
-              }
-              invalidate={[platformKeys.view(subject, source, 'outbox/dead')]}
-              onDone={() => {
-                setSelection({});
-                rows.resetPage();
-              }}
-            />
-          ),
-        }}
+        selection={tableSelection}
       />
     </div>
   );
@@ -203,6 +212,52 @@ function StreamDeadLetters({ source, channels }: { source: string; channels: str
       },
     ],
     [],
+  );
+  const invalidateKeys = useMemo(
+    () => [platformKeys.view(subject, source, 'streams/dlq')],
+    [subject, source],
+  );
+  const resetPage = rows.resetPage;
+  const tableSelection = useMemo<DataTableProps<StreamDeadLetter>['selection']>(
+    () => ({
+      value: selection,
+      onChange: setSelection,
+      actions: (selected) => {
+        const groups = new Set(selected.map((row) => row.group));
+        const [group] = [...groups];
+        const valid = groups.size === 1 && group && selected.every((row) => row.replayable);
+        return (
+          <>
+            {!valid && (
+              <span className="text-xs text-fg-muted">
+                Select replayable entries of a single consumer group.
+              </span>
+            )}
+            <ReasonCommand
+              trigger={`Replay ${selected.length}…`}
+              disabled={!valid}
+              title={`Replay ${selected.length} entr${selected.length === 1 ? 'y' : 'ies'} to ${group ?? 'its group'}?`}
+              description="Re-published to the stream for that group only, with a fresh delivery budget (sandloom streams dlq-replay --group). Recorded in the audit log."
+              confirmLabel="Replay"
+              run={(reason, reference) =>
+                command(
+                  source,
+                  'streams/replay',
+                  { channel: active, group, ids: selected.map((row) => row.id), reason },
+                  reference,
+                )
+              }
+              invalidate={invalidateKeys}
+              onDone={() => {
+                setSelection({});
+                resetPage();
+              }}
+            />
+          </>
+        );
+      },
+    }),
+    [selection, source, active, invalidateKeys, resetPage],
   );
   if (channels.length === 0)
     return (
@@ -264,44 +319,7 @@ function StreamDeadLetters({ source, channels }: { source: string; channels: str
             description={`No entry of ${active} is parked.`}
           />
         }
-        selection={{
-          value: selection,
-          onChange: setSelection,
-          actions: (selected) => {
-            const groups = new Set(selected.map((row) => row.group));
-            const [group] = [...groups];
-            const valid = groups.size === 1 && group && selected.every((row) => row.replayable);
-            return (
-              <>
-                {!valid && (
-                  <span className="text-xs text-fg-muted">
-                    Select replayable entries of a single consumer group.
-                  </span>
-                )}
-                <ReasonCommand
-                  trigger={`Replay ${selected.length}…`}
-                  disabled={!valid}
-                  title={`Replay ${selected.length} entr${selected.length === 1 ? 'y' : 'ies'} to ${group ?? 'its group'}?`}
-                  description="Re-published to the stream for that group only, with a fresh delivery budget (sandloom streams dlq-replay --group). Recorded in the audit log."
-                  confirmLabel="Replay"
-                  run={(reason, reference) =>
-                    command(
-                      source,
-                      'streams/replay',
-                      { channel: active, group, ids: selected.map((row) => row.id), reason },
-                      reference,
-                    )
-                  }
-                  invalidate={[platformKeys.view(subject, source, 'streams/dlq')]}
-                  onDone={() => {
-                    setSelection({});
-                    rows.resetPage();
-                  }}
-                />
-              </>
-            );
-          },
-        }}
+        selection={tableSelection}
       />
     </div>
   );

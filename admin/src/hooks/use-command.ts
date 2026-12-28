@@ -35,11 +35,10 @@ export function useCommand<TInput, TResult>(options: CommandOptions<TInput, TRes
     };
   }, []);
   const refresh = async (value: Attempt<TInput, TResult>) => {
-    await Promise.all(
-      [['audit'], ...(value.options.invalidate ?? [])].map((queryKey) =>
-        client.invalidateQueries({ queryKey }),
-      ),
-    );
+    const extra = value.options.invalidate ?? [];
+    const hasAuditKey = extra.some((key) => key[0] === 'audit');
+    const keys = hasAuditKey ? extra : ([['audit'], ...extra] as const);
+    await Promise.all(keys.map((queryKey) => client.invalidateQueries({ queryKey })));
   };
   const mutation = useMutation<TResult, unknown, Attempt<TInput, TResult>>({
     mutationFn: (value) => value.options.run(structuredClone(value.input), value.reference),

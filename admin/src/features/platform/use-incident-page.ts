@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/api/client';
 import { useSubject } from '@/app/session';
@@ -28,11 +28,12 @@ export function useIncidentPage<T>(
       return { rows: response.data, next: response.headers.get('X-Next-Cursor') };
     },
   });
+  const resetPage = useCallback(() => {
+    setHistory({ key, cursors: [] });
+  }, [key]);
   return {
     ...query,
-    resetPage: () => {
-      setHistory({ key, cursors: [] });
-    },
+    resetPage,
     data: query.data?.rows,
     pagination: {
       page: cursors.length + 1,
