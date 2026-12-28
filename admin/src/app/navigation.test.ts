@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { parseManifest } from '@/schema/manifest';
 import raw from '../../public/admin-manifest.json';

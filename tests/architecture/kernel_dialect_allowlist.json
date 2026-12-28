@@ -35,6 +35,10 @@
     "sites": 1,
     "reason": "test provisioning: a .env.test.local slot leases a PostgreSQL server's database names. The harness provisions the test database itself, with the sync PostgreSQL driver (design.md section 4), beside the SQLAlchemy driver"
   },
+  "core/testing/template_db.py": {
+    "sites": 1,
+    "reason": "test provisioning: reusable CREATE DATABASE ... TEMPLATE helper checks for a PostgreSQL URL scheme before cloning a template database or falling back to a sibling SQLite file. The harness provisions test databases itself, with the sync PostgreSQL driver (design.md section 4), beside the SQLAlchemy driver"
+  },
   "core/testing/workers.py": {
     "sites": 4,
     "reason": "test provisioning: one database per xdist worker is a PostgreSQL CREATE DATABASE or a SQLite file beside the configured one. The harness provisions the test database itself, with the sync PostgreSQL driver (design.md section 4), beside the SQLAlchemy driver"

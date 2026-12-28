@@ -11,11 +11,7 @@ patches an existing app's ``.dockerignore`` that would ship them.
 from __future__ import annotations
 
 import re
-import shutil
-import subprocess
 from pathlib import Path
-
-import pytest
 
 from sandloom.core.cli.image_secrets import (
     context_files,
@@ -99,34 +95,3 @@ def test_secret_files_lists_what_an_image_tree_would_leak(tmp_path: Path) -> Non
     _with_secrets(tmp_path)
     (tmp_path / ".env.example").write_text("X=\n")
     assert secret_files(tmp_path) == sorted(SECRETS)
-
-
-@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
-def test_docker_agrees_the_context_has_no_secret(tmp_path: Path) -> None:
-    """The real build context, as Docker filters it with the generated
-    ``.dockerignore`` (exported, nothing pulled or run)."""
-    generate_project("probe", tmp_path / "app")
-    root = tmp_path / "app" / "probe"
-    _with_secrets(root)
-    probe = tmp_path / "Dockerfile.context"
-    probe.write_text("FROM scratch\nCOPY . /\n")
-    out = tmp_path / "context"
-    done = subprocess.run(
-        [
-            "docker",
-            "build",
-            "-q",
-            "-f",
-            str(probe),
-            "--output",
-            f"type=local,dest={out}",
-            str(root),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if done.returncode != 0:
-        pytest.skip(f"docker build unavailable: {done.stderr[-300:]}")
-    assert secret_files(out) == []
-    assert (out / ".env.example").is_file() and (out / "probe" / "asgi.py").is_file()

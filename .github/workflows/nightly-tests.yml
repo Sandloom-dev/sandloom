@@ -1,0 +1,369 @@
+name: Nightly Tests
+
+# Scheduled nightly checks that complement PR CI without blocking merges:
+# - nightly-shuffle: full non-slow suite in a fresh random order (--sandloom-shuffle)
+#   to catch hidden test-order dependencies and cross-test state leaks.
+# - nightly-mutation: targeted, report-only mutmut baseline on security-critical
+#   modules (auth/JWT, tenant RLS/guard, billing webhooks, RPC pair-MAC).
+on:
+  schedule:
+    # Daily at 03:00 UTC.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Optional integer seed for --sandloom-shuffle (empty = random)"
+        type: string
+        required: false
+        default: ""
+      run_mutation:
+        description: "Run the targeted mutmut baseline job"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nightly-shuffle:
+    name: nightly-shuffle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sandloom_test
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U test_user"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start Redis with enough databases for every xdist worker
+        # Service containers cannot pass a command, and each worker offsets
+        # its Redis DB indexes by 16 * (N + 1) — the default 16 databases are
+        # not enough. `--databases 256` covers 15 workers.
+        run: |
+          docker run -d --name redis -p 6380:6379 redis:7 \
+            redis-server --databases 256 --save "" --appendonly no
+          for _ in $(seq 1 30); do
+            docker exec redis redis-cli ping | grep -q PONG && break
+            sleep 1
+          done
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          save-cache: false
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run full non-slow suite in shuffled order
+        id: shuffle
+        env:
+          SHUFFLE_SEED: ${{ inputs.seed || 'random' }}
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
+          # Redis instances come from .env.test's INFRA (no flat CACHE_URL / BROKER_URL).
+          JWT_SECRET: ci-nightly-shuffle-not-a-real-secret
+          GOOGLE_CLIENT_ID: ci-dummy-google-client-id
+          GOOGLE_CLIENT_SECRET: ci-dummy-google-client-secret
+          SANDLOOM_E2E_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          case "${SHUFFLE_SEED}" in
+            random) ;;
+            *[!0-9]*|"")
+              echo "::error::Invalid seed '${SHUFFLE_SEED}': expected an integer or 'random'."
+              exit 2
+              ;;
+          esac
+          mkdir -p nightly-artifacts
+          uv run pytest -n auto --dist worksteal -m "not slow" \
+            --sandloom-shuffle="${SHUFFLE_SEED}" --tb=short \
+            2>&1 | tee nightly-artifacts/nightly-shuffle.log
+
+      - name: Write shuffle summary
+        if: ${{ always() }}
+        env:
+          SHUFFLE_OUTCOME: ${{ steps.shuffle.outcome }}
+          REQUESTED_SEED: ${{ inputs.seed || 'random' }}
+        run: |
+          resolved_seed=""
+          if [ -f nightly-artifacts/nightly-shuffle.log ]; then
+            resolved_seed="$(grep -Eo 'sandloom-shuffle: seed [0-9]+' nightly-artifacts/nightly-shuffle.log | tail -n 1 | awk '{print $3}' || true)"
+          fi
+          replay_seed="${resolved_seed:-$REQUESTED_SEED}"
+          {
+            echo "### Nightly shuffled test run"
+            echo ""
+            echo "- Outcome: \`${SHUFFLE_OUTCOME}\`"
+            echo "- Requested seed: \`${REQUESTED_SEED}\`"
+            echo "- Resolved seed: \`${resolved_seed:-unknown}\`"
+            echo "- Reproduction command:"
+            echo ""
+            echo '```bash'
+            echo "uv run pytest -n auto --dist worksteal -m \"not slow\" --sandloom-shuffle=${replay_seed} --tb=short"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload shuffle failure log
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: nightly-shuffle-log
+          path: nightly-artifacts/nightly-shuffle.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  nightly-mutation:
+    name: nightly-mutation (report-only)
+    if: ${{ github.event_name == 'schedule' || inputs.run_mutation }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Report-only baseline: gather surviving-mutant data without false red alarms.
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: .
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: sandloom_test
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U test_user"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start Redis with enough databases for every worker
+        run: |
+          docker run -d --name redis -p 6380:6379 redis:7 \
+            redis-server --databases 256 --save "" --appendonly no
+          for _ in $(seq 1 30); do
+            docker exec redis redis-cli ping | grep -q PONG && break
+            sleep 1
+          done
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          save-cache: false
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Write targeted mutmut configuration
+        # mutmut 3.x reads [mutmut] from setup.cfg when pyproject.toml has no
+        # [tool.mutmut] table; `mutmut run` does not accept --paths-to-mutate.
+        run: |
+          set -euo pipefail
+          TARGETS=(
+            "src/sandloom/core/auth/tokens.py"
+            "src/sandloom/core/auth/verification.py"
+            "src/sandloom_identity/services/token_service.py"
+            "src/sandloom/core/sql_alchemy/tenant_rls.py"
+            "src/sandloom/core/tenant/guard_hooks.py"
+            "src/sandloom_billing/services/webhook_service.py"
+            "src/sandloom/core/rpc_pair_mac.py"
+            "src/sandloom/core/rpc/inbound_auth.py"
+          )
+          for target in "${TARGETS[@]}"; do
+            test -f "$target" || { echo "::error::Missing mutation target: $target"; exit 1; }
+          done
+          TESTS=(
+            "src/sandloom/core/tests/test_verified_token_cache.py"
+            "src/sandloom/core/tests/test_asymmetric_jwt.py"
+            "src/sandloom/core/tests/test_http_auth_audit_fixes.py"
+            "src/sandloom_identity/tests/test_token_claims_and_revocation.py"
+            "src/sandloom/core/tests/test_tenant_rls.py"
+            "src/sandloom/core/tests/test_tenant_rls_allowlist.py"
+            "src/sandloom/core/tests/test_tenant_rls_bypass.py"
+            "src/sandloom/core/tests/test_tenant_rls_paths.py"
+            "src/sandloom/core/tests/test_database_tenant_rls_feature.py"
+            "src/sandloom/core/tests/test_tenant_guard_cache.py"
+            "src/sandloom/core/tests/test_tenant_guard_cte_dml.py"
+            "src/sandloom/core/tests/test_tenant_guard_cursor.py"
+            "src/sandloom/core/tests/test_tenant_guard_cursor_listener.py"
+            "src/sandloom/core/tests/test_tenant_guard_early_exit.py"
+            "src/sandloom/core/tests/test_tenant_guard_gaps.py"
+            "src/sandloom/core/tests/test_tenant_guard_read_paths.py"
+            "src/sandloom_billing/tests/test_webhooks.py"
+            "src/sandloom_billing/tests/test_webhook_hardening.py"
+            "src/sandloom_billing/tests/test_webhook_ownership.py"
+            "src/sandloom/core/tests/test_rpc_pair_mac.py"
+            "src/sandloom/core/tests/test_rpc_response_binding.py"
+            "src/sandloom/core/tests/test_non_ascii_header_compare.py"
+            "src/sandloom/core/tests/test_rpc_allowlist.py"
+          )
+          for tfile in "${TESTS[@]}"; do
+            test -f "$tfile" || { echo "::error::Missing targeted test file: $tfile"; exit 1; }
+          done
+          cat > setup.cfg <<'EOF'
+          [mutmut]
+          source_paths = src
+          only_mutate =
+              src/sandloom/core/auth/tokens.py
+              src/sandloom/core/auth/verification.py
+              src/sandloom_identity/services/token_service.py
+              src/sandloom/core/sql_alchemy/tenant_rls.py
+              src/sandloom/core/tenant/guard_hooks.py
+              src/sandloom_billing/services/webhook_service.py
+              src/sandloom/core/rpc_pair_mac.py
+              src/sandloom/core/rpc/inbound_auth.py
+          also_copy =
+              conftest.py
+              pyproject.toml
+              .env.test
+              migrations
+              tests
+              architecture_rules.yml
+          pytest_add_cli_args =
+              -o
+              addopts=
+              --tb=short
+              --strict-markers
+              --asyncio-mode=auto
+              -p
+              no:xdist
+              --no-cov
+          pytest_add_cli_args_test_selection =
+              -m
+              not slow
+              src/sandloom/core/tests/test_verified_token_cache.py
+              src/sandloom/core/tests/test_asymmetric_jwt.py
+              src/sandloom/core/tests/test_http_auth_audit_fixes.py
+              src/sandloom_identity/tests/test_token_claims_and_revocation.py
+              src/sandloom/core/tests/test_tenant_rls.py
+              src/sandloom/core/tests/test_tenant_rls_allowlist.py
+              src/sandloom/core/tests/test_tenant_rls_bypass.py
+              src/sandloom/core/tests/test_tenant_rls_paths.py
+              src/sandloom/core/tests/test_database_tenant_rls_feature.py
+              src/sandloom/core/tests/test_tenant_guard_cache.py
+              src/sandloom/core/tests/test_tenant_guard_cte_dml.py
+              src/sandloom/core/tests/test_tenant_guard_cursor.py
+              src/sandloom/core/tests/test_tenant_guard_cursor_listener.py
+              src/sandloom/core/tests/test_tenant_guard_early_exit.py
+              src/sandloom/core/tests/test_tenant_guard_gaps.py
+              src/sandloom/core/tests/test_tenant_guard_read_paths.py
+              src/sandloom_billing/tests/test_webhooks.py
+              src/sandloom_billing/tests/test_webhook_hardening.py
+              src/sandloom_billing/tests/test_webhook_ownership.py
+              src/sandloom/core/tests/test_rpc_pair_mac.py
+              src/sandloom/core/tests/test_rpc_response_binding.py
+              src/sandloom/core/tests/test_non_ascii_header_compare.py
+              src/sandloom/core/tests/test_rpc_allowlist.py
+          timeout_multiplier = 3.0
+          timeout_constant = 5.0
+          EOF
+
+      - name: Run targeted mutmut baseline
+        id: mutmut
+        continue-on-error: true
+        env:
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
+          # Redis instances come from .env.test's INFRA (no flat CACHE_URL / BROKER_URL).
+          JWT_SECRET: ci-nightly-mutation-not-a-real-secret
+          GOOGLE_CLIENT_ID: ci-dummy-google-client-id
+          GOOGLE_CLIENT_SECRET: ci-dummy-google-client-secret
+        run: |
+          set -euo pipefail
+          mkdir -p mutmut-report
+          # Pinned mutmut run via ephemeral uv overlay over the frozen project venv.
+          uv run --no-sync --with mutmut==3.10.0 mutmut run --max-children 2 \
+            2>&1 | tee mutmut-report/run.log
+
+      - name: Export mutmut results and stats
+        if: ${{ always() }}
+        run: |
+          mkdir -p mutmut-report
+          uv run --no-sync --with mutmut==3.10.0 mutmut results \
+            > mutmut-report/results.txt 2>&1 || true
+          uv run --no-sync --with mutmut==3.10.0 mutmut export-cicd-stats \
+            2>&1 | tee -a mutmut-report/run.log || true
+          if [ -f mutants/mutmut-cicd-stats.json ]; then
+            cp mutants/mutmut-cicd-stats.json mutmut-report/mutmut-cicd-stats.json
+          fi
+
+      - name: Write mutation summary
+        if: ${{ always() }}
+        env:
+          MUTMUT_OUTCOME: ${{ steps.mutmut.outcome }}
+        run: |
+          {
+            echo "### Nightly targeted mutation baseline (report-only)"
+            echo ""
+            echo "- Outcome: \`${MUTMUT_OUTCOME}\`"
+            echo "- Targets: auth/JWT (\`tokens.py\`, \`verification.py\`, \`token_service.py\`), tenant RLS/guard (\`tenant_rls.py\`, \`guard_hooks.py\`), billing webhooks (\`webhook_service.py\`), RPC pair-MAC (\`rpc_pair_mac.py\`, \`inbound_auth.py\`)"
+            if [ -f mutmut-report/mutmut-cicd-stats.json ]; then
+              echo ""
+              echo '```json'
+              cat mutmut-report/mutmut-cicd-stats.json
+              echo '```'
+            fi
+            if [ -s mutmut-report/results.txt ]; then
+              survivors="$(grep -c ': survived$' mutmut-report/results.txt || true)"
+              total="$(wc -l < mutmut-report/results.txt | tr -d ' ')"
+              echo ""
+              echo "- Non-killed mutants listed: \`${total}\` (survived: \`${survivors}\`)"
+              echo ""
+              echo "<details><summary>First 100 non-killed mutants</summary>"
+              echo ""
+              echo '```text'
+              head -n 100 mutmut-report/results.txt
+              echo '```'
+              echo "</details>"
+            else
+              echo ""
+              echo "- No \`mutmut results\` output was produced; inspect \`mutmut-report/run.log\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutation report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: nightly-mutation-report
+          path: mutmut-report/
+          if-no-files-found: warn
+          retention-days: 14

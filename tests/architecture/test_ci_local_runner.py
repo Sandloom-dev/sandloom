@@ -478,25 +478,38 @@ def test_act_jobs_with_needs_get_a_unique_workflow_name(ci_local: ModuleType) ->
     }
 
 
-def test_slow_suites_run_on_311_and_312_only(ci_local: ModuleType) -> None:
-    """Owner decision (2026-10-25): the `slow` multi-process suites run on the
-    supported floor and the coverage run; 3.13 / 3.14 run `-m "not slow"`."""
-    commands = {}
+def test_slow_suites_run_in_dedicated_py312_leg_only(ci_local: ModuleType) -> None:
+    """The `slow` multi-process suites and pg_dump run in one dedicated
+    parallel Python 3.12 leg (`-m "slow"`); py3.11/3.12-fast/3.13/3.14 run
+    `-m "not slow"`, and coverage spans all three py3.12 legs."""
+    commands: dict[str, str] = {}
     for job in ci_local.local_jobs(REPO):
         if job.spec.local != "backend-tests":
             continue
         step = next(
             s for s in job.body["steps"] if s.get("name", "").startswith("Full test")
         )
-        commands[job.matrix_python] = " ".join(
+        commands[str(job.matrix["ledger"])] = " ".join(
             ci_local.interpolate(step["run"], job.ctx()).split()
         )
-    assert set(commands) == {"3.11", "3.12", "3.13", "3.14"}
-    for python in ("3.11", "3.12"):
-        assert "-m" not in commands[python].split(), commands[python]
-    for python in ("3.13", "3.14"):
-        assert commands[python].endswith('-m "not slow"'), commands[python]
-    assert "--cov" in commands["3.12"]
+    assert set(commands) == {
+        "py3.11-part1",
+        "py3.11-part2",
+        "py3.13",
+        "py3.14-part1",
+        "py3.14-part2",
+        "py3.12-part1",
+        "py3.12-part2",
+        "py3.12-slow",
+    }
+    for ledger, command in commands.items():
+        if ledger == "py3.12-slow":
+            assert command.endswith('-m "slow"'), command
+            assert "--cov" in command
+        else:
+            assert command.endswith('-m "not slow"'), (ledger, command)
+    assert "--cov" in commands["py3.12-part1"]
+    assert "--cov" in commands["py3.12-part2"]
 
 
 def _runnable_apps() -> set[str]:

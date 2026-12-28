@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { identityClient } from './auth';
 import { describe, it, expect } from 'vitest';
 import { HttpError } from '../src/api/client';

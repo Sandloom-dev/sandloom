@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { formatRelative, humanize, initials, scalarText, shortId } from './format';
 

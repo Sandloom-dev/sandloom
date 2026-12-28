@@ -9,6 +9,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Keeps the `admin` job id expected by tests/architecture/test_ci_workflow_policy.py
+  # and tests/architecture/test_pr_evidence.py while running in parallel with
+  # admin-static-docker below.
   admin:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -51,16 +54,9 @@ jobs:
       - run: uv sync --frozen --project .
         working-directory: .
       - run: npm ci
-      # `npm run contracts:check` runs in ci.yml's admin-contracts job.
-      - run: npm run format:check
-      # ESLint (strict type-checked, a11y, no inline styles / arbitrary values)
-      # plus the design-token gate (no raw colors, px or ms outside tokens.css).
-      - run: npm run lint
-      # Type check, production build, license notices and the bundle budget.
-      - run: npm run build
-      - run: npm test
-      - run: npm run build-storybook
-      - run: npm run audit
+      # Build dist/ once (typecheck runs in admin-static-docker) so both Playwright configs
+      # serve it directly instead of rebuilding in each webServer command.
+      - run: npm run build:vite
       # Ubuntu 24.04 hosted runners provide the libraries used by headless Chromium.
       # Playwright installs the browser version pinned by the npm lockfile.
       - run: npx playwright install chromium
@@ -72,18 +68,6 @@ jobs:
           SANDLOOM_TEST_DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
           SANDLOOM_TEST_CACHE_URL: redis://127.0.0.1:6380/0
           SANDLOOM_TEST_BROKER_URL: redis://127.0.0.1:6380/1
-      - run: docker build -t sandloom-admin:local .
-      - run: python3 scripts/smoke-container.py
-      # The reproducibility check: the pinned Node packages the console again and the committed
-      # copy (.gz and .br included) must not change. Last, because it rewrites dist/.
-      - name: Packaged console is current and reproducible
-        run: |
-          npm run package
-          test -z "$(git status --porcelain -- ../src/sandloom_admin/console)" || {
-            git status --short -- ../src/sandloom_admin/console
-            echo "::error::npm run package changed src/sandloom_admin/console: run it on Node $(cat .nvmrc) and commit the result"
-            exit 1
-          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -92,3 +76,54 @@ jobs:
           path: |
             admin/test-results
             admin/playwright-report
+
+  admin-static-docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # The one Node that builds the console (admin/.nvmrc): the packaged .gz / .br bytes
+          # depend on its zlib and brotli.
+          node-version-file: admin/.nvmrc
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+      - run: npm ci
+      # `npm run contracts:check` runs in ci.yml's admin-contracts job.
+      - run: npm run format:check
+      # ESLint (strict type-checked, a11y, no inline styles / arbitrary values)
+      # plus the design-token gate (no raw colors, px or ms outside tokens.css).
+      - run: npm run lint
+      # Type check, production build, license notices and the bundle budget.
+      - run: npm run build
+      - run: npm test
+      - run: npm run build-storybook
+      - run: npm run audit
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build admin image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: admin
+          file: admin/Dockerfile
+          push: false
+          load: true
+          tags: sandloom-admin:local
+          cache-from: type=gha,scope=admin
+          cache-to: type=gha,scope=admin,mode=max
+      - run: python3 scripts/smoke-container.py
+      # The reproducibility check: the pinned Node packages the console again and the committed
+      # copy (.gz and .br included) must not change. Last, because it rewrites dist/.
+      # Reuses the tsc --noEmit check already run in `npm run build` above.
+      - name: Packaged console is current and reproducible
+        run: |
+          npm run package:built
+          test -z "$(git status --porcelain -- ../src/sandloom_admin/console)" || {
+            git status --short -- ../src/sandloom_admin/console
+            echo "::error::npm run package changed src/sandloom_admin/console: run it on Node $(cat .nvmrc) and commit the result"
+            exit 1
+          }

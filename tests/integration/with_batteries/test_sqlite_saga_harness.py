@@ -15,58 +15,94 @@ the bundled modules, so they run where the batteries are installed.
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
+import importlib
+import importlib.util
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 
-_REPO = Path(__file__).resolve().parents[3]
+from sandloom.core._internal.db_provider import get_db
+from sandloom.core.sql_alchemy.base import Base
+from sandloom.core.testing._uow import (
+    bind_test_uow,
+    contract_session_per_request,
+    shared_request_unit,
+)
+from sandloom.core.testing.database import (
+    open_test_engine,
+    open_test_session,
+    reset_schema,
+)
+from sandloom.core.testing.fixtures import *  # noqa: F403 - sandloom_app / sandloom_core fixtures
+from sandloom.core.testing.sagas import open_saga_harness
 
-#: Saga protocol tests whose steps (the transition unit, the step-started
-#: marker unit, the provider's command unit) nest on SQLite.
-_SAGA_TESTS = (
-    "src/sandloom/core/tests/test_sagas_protocol.py::"
-    "test_happy_path_runs_every_step_once_with_derived_keys",
-    "src/sandloom/core/tests/test_sagas_protocol.py::"
-    "test_duplicate_deliveries_never_run_a_step_twice",
-    "src/sandloom/core/tests/test_sagas_recovery.py::"
-    "test_refused_before_the_pivot_compensates_the_applied_steps",
-    # the harness beside the client fixture: no mark waits for db's lock
-    "tests/integration/with_batteries/test_saga_harness_with_client.py::"
-    "test_a_saga_run_between_requests_waits_for_no_lock",
+_CLIENT_TEST_PATH = (
+    Path(__file__).resolve().with_name("test_saga_harness_with_client.py")
 )
 
 
-@pytest.mark.subprocess_probe
-def test_saga_steps_run_on_the_sqlite_test_harness(tmp_path: Path) -> None:
+def _load_client_test_module() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "sandloom_test_saga_harness_with_client", _CLIENT_TEST_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_saga_steps_run_on_the_sqlite_test_harness(
+    tmp_path: Path,
+    sandloom_app: Any,
+    sandloom_core: Any,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The real saga protocol (``saga_harness``) on a SQLite test database:
     each step's units nest in the transition's unit and commit with it."""
     url = f"sqlite+aiosqlite:///{tmp_path / 'saga_test.db'}"
-    env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")},
-        "SANDLOOM_TEST_DATABASE_URL": url,
-        "DATABASE_URL": url,
-    }
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:xdist",
-            "-p",
-            "no:randomly",
-            *_SAGA_TESTS,
-        ],
-        cwd=_REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-2000:]
-    assert f"{len(_SAGA_TESTS)} passed" in proc.stdout, proc.stdout[-2000:]
+    monkeypatch.setenv("SANDLOOM_TEST_DATABASE_URL", url)
+    monkeypatch.setenv("DATABASE_URL", url)
+
+    protocol = importlib.import_module("sandloom.core.tests.test_sagas_protocol")
+    recovery = importlib.import_module("sandloom.core.tests.test_sagas_recovery")
+    with_client = _load_client_test_module()
+
+    async with open_test_engine(url) as db_engine:
+        for step_fn in (
+            protocol.test_happy_path_runs_every_step_once_with_derived_keys,
+            protocol.test_duplicate_deliveries_never_run_a_step_twice,
+            recovery.test_refused_before_the_pivot_compensates_the_applied_steps,
+        ):
+            await reset_schema(db_engine, Base.metadata)
+            async with open_saga_harness(sandloom_core) as harness:
+                await step_fn(harness)
+
+        await reset_schema(db_engine, Base.metadata)
+        async with (
+            open_saga_harness(sandloom_core) as harness,
+            open_test_session(db_engine) as db,
+        ):
+
+            async def _override_get_db() -> AsyncIterator[Any]:
+                with bind_test_uow(db):
+                    yield db
+
+            sandloom_app.dependency_overrides[get_db] = _override_get_db
+            try:
+                with (
+                    shared_request_unit(sandloom_core, db),
+                    contract_session_per_request(sandloom_app.router, db),
+                ):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=sandloom_app),
+                        base_url="http://test",
+                    ) as http:
+                        await with_client.test_a_saga_run_between_requests_waits_for_no_lock(
+                            harness, http, db, db_engine, caplog, monkeypatch
+                        )
+            finally:
+                sandloom_app.dependency_overrides.pop(get_db, None)

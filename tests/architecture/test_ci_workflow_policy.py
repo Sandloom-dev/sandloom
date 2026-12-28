@@ -141,7 +141,12 @@ def test_serial_gate_only_omits_probes_still_covered_by_the_full_matrix(runner):
     )
     assert "subprocess_probe" not in parallel
     full = runner._expand_matrix(jobs["backend-tests"], full_validation=True)
-    assert {r["python"] for r in full if r["slow"]} == {"3.11", "3.12"}
+    # Slow multi-process suites (including subprocess_probe + slow tests and
+    # pg_dump) run once in the dedicated parallel py3.12-slow leg, decoupled
+    # from py3.11 and the fast coverage shards.
+    assert [(r["python"], r.get("slow_only", False)) for r in full if r["slow"]] == [
+        ("3.12", True)
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -198,11 +203,19 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
     )
     full = runner._expand_matrix(job, full_validation=True)
     assert {row["python"] for row in full} == {"3.11", "3.12", "3.13", "3.14"}
-    assert {row["python"] for row in full if row["slow"]} == {"3.11", "3.12"}
-    assert [row["python"] for row in full if row["coverage"]] == ["3.12", "3.12"]
+    assert [
+        (row["python"], row.get("slow_only", False), row["ledger"])
+        for row in full
+        if row["slow"]
+    ] == [("3.12", True, "py3.12-slow")]
+    assert [row["python"] for row in full if row["coverage"]] == [
+        "3.12",
+        "3.12",
+        "3.12",
+    ]
     for python, expected_parts in (
         ("3.11", ["1/2", "2/2"]),
-        ("3.12", ["1/2", "2/2"]),
+        ("3.12", ["1/2", "2/2", "1/1"]),
         ("3.14", ["1/2", "2/2"]),
     ):
         assert [r["part"] for r in full if r["python"] == python] == expected_parts
@@ -888,21 +901,33 @@ def test_every_kernel_directory_is_in_the_admin_filter_or_named_as_left_out():
 
 
 def test_architecture_tests_of_backend_static_run_on_four_workers_with_a_server():
-    """Each xdist worker's conftest creates its own test database: without the
-    PostgreSQL service the workers crash at collection (the service is not
-    for the tests, which keep their own checks)."""
+    """The architecture tests run on 4 xdist workers against SQLite: no
+    PostgreSQL service is needed, and SANDLOOM_TEST_DATABASE_URL overrides
+    .env.test so workers never connect to PostgreSQL at collection."""
     job = workflow("ci.yml")["jobs"]["backend-static"]
     step = next(s for s in job["steps"] if "tests/architecture" in s.get("run", ""))
     assert "-n 4 --dist worksteal " in step["run"]
-    service = job["services"]["postgres"]
-    assert service["ports"] == ["5433:5432"]
-    # The workers connect with the step's DATABASE_URL, not the job's dummy one
-    # (a role the server lacks: every worker crashed on the first PR run).
-    env = service["env"]
-    assert step["env"]["DATABASE_URL"] == (
-        f"postgresql+asyncpg://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}"
-        f"@127.0.0.1:5433/{env['POSTGRES_DB']}"
-    )
+    assert "postgres" not in job.get("services", {})
+    expected_url = "sqlite+aiosqlite:////tmp/arch-static/sandloom_test.db"
+    assert job["env"]["DATABASE_URL"] == expected_url
+    assert job["env"]["SANDLOOM_TEST_DATABASE_URL"] == expected_url
+    assert "DATABASE_URL" not in step.get("env", {})
+
+
+def test_workflow_job_env_uses_no_step_only_contexts():
+    """GitHub Actions rejects ``runner.*``, ``steps.*``, ``job.*`` and ``env.*``
+    inside job-level ``env:`` at workflow parse time (zero jobs start)."""
+    forbidden = ("runner.", "steps.", "job.", "env.")
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job_name, job in (workflow(path.name).get("jobs") or {}).items():
+            for key, value in (job.get("env") or {}).items():
+                text = str(value)
+                for expr in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.S):
+                    for bad in forbidden:
+                        assert bad not in expr, (
+                            f"{path.name}: jobs.{job_name}.env.{key} references "
+                            f"{bad!r} which is unavailable in job-level env"
+                        )
 
 
 def test_packages_workflow_keeps_only_the_wheel_matrix_of_module_subsets():

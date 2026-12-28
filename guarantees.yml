@@ -144,12 +144,12 @@ guarantees:
   - docs/modules/database/multi-tenancy.md
   - tests/fixtures/specs/public-api-1.0-spec.md#4.2 Route kinds
   tests:
-  - tests/integration/test_request_boundaries.py::test_a_missing_tenant_at_the_boundary_is_the_tenant_scope_400
-  - tests/integration/test_request_boundaries.py::test_tenant_scope_without_a_tenant_answers_400
-  - tests/integration/test_request_boundaries.py::test_the_tenant_required_text_names_the_configured_header
-  - tests/integration/test_request_boundaries.py::test_a_selected_tenant_the_token_does_not_list_names_the_header
-  - tests/integration/test_request_boundaries.py::test_a_token_granting_several_tenants_needs_the_selector
-  - tests/integration/test_request_boundaries.py::test_a_grant_the_claim_policy_removed_answers_before_the_tenant_400
+  - src/sandloom/core/tests/test_request_boundaries.py::test_a_missing_tenant_at_the_boundary_is_the_tenant_scope_400
+  - src/sandloom/core/tests/test_request_boundaries.py::test_tenant_scope_without_a_tenant_answers_400
+  - src/sandloom/core/tests/test_request_boundaries.py::test_the_tenant_required_text_names_the_configured_header
+  - src/sandloom/core/tests/test_request_boundaries.py::test_a_selected_tenant_the_token_does_not_list_names_the_header
+  - src/sandloom/core/tests/test_request_boundaries.py::test_a_token_granting_several_tenants_needs_the_selector
+  - src/sandloom/core/tests/test_request_boundaries.py::test_a_grant_the_claim_policy_removed_answers_before_the_tenant_400
   - src/sandloom/core/tests/test_tenant_isolation.py::test_single_tenant_mode_rejects_other_tenant_selector
   - src/sandloom/core/tests/test_tenant_isolation.py::test_single_tenant_mode_rejects_a_token_naming_another_tenant
 - id: G-TENANT-13
@@ -1248,7 +1248,7 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#5. One writer per request
   - tests/fixtures/specs/public-api-1.0-spec.md#6.1 Write store
   tests:
-  - tests/integration/test_write_store.py::test_several_writable_sessions_need_a_write_store
+  - src/sandloom/core/tests/test_write_store.py::test_several_writable_sessions_need_a_write_store
 - id: G-MSTORE-02
   statement: A money-ledger insert in an opted-out (allow_multi_db_write) secondary is refused (SANDLOOM-B014);
     the same insert in the route's write store is admitted.
@@ -1256,7 +1256,7 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#5. One writer per request
   - tests/fixtures/specs/public-api-1.0-spec.md#6.1 Write store
   tests:
-  - tests/integration/test_write_store.py::test_a_money_effect_in_an_opted_out_secondary_is_refused
+  - src/sandloom/core/tests/test_write_store.py::test_a_money_effect_in_an_opted_out_secondary_is_refused
 - id: G-MSTORE-03
   statement: 'One writer per request: the first unit that writes becomes the writer; a write by any other unit
     of the request is refused before the cursor (SANDLOOM-R007), unflushed changes at COMMIT included; a read-only
@@ -1304,8 +1304,8 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#5. One writer per request
   - tests/fixtures/specs/public-api-1.0-spec.md#6.1 Write store
   tests:
-  - tests/integration/test_write_store.py::test_a_write_store_without_a_default_feature_is_refused_at_boot
-  - tests/integration/test_write_store.py::test_a_database_hosting_request_units_needs_write_admission
+  - src/sandloom/core/tests/test_write_store.py::test_a_write_store_without_a_default_feature_is_refused_at_boot
+  - src/sandloom/core/tests/test_write_store.py::test_a_database_hosting_request_units_needs_write_admission
 - id: G-MSTORE-06
   statement: create_app refuses (SANDLOOM-B011) a write route with a writable session on a store without transactions
     (it cannot commit with the request unit), unless that database is a declared allow_multi_db_write secondary.
@@ -1313,7 +1313,7 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#5. One writer per request
   - tests/fixtures/specs/public-api-1.0-spec.md#6.1 Write store
   tests:
-  - tests/integration/test_write_store.py::test_a_non_transactional_store_in_a_write_route_is_refused
+  - src/sandloom/core/tests/test_write_store.py::test_a_non_transactional_store_in_a_write_route_is_refused
 - id: G-MSTORE-07
   statement: 'Consistency tokens never become an error: SANDLOOM-Consistency-Token is HMAC-SHA256 under PROJECTION_TOKEN_KEYS
     (the newest kid signs, every listed kid verifies), expires after 600 s, carries at most 16 entries (a larger
@@ -2359,7 +2359,7 @@ guarantees:
   - docs/modules/index.md#What you get by default, and what you declare
   - docs/advanced/security-model.md#Authentication
   tests:
-  - tests/integration/test_review_hardening.py::test_guard_rejects_token_without_access_type
+  - tests/integration/with_batteries/test_review_hardening.py::test_guard_rejects_token_without_access_type
   - src/sandloom/core/tests/test_auth_rotation_revocation.py::test_bearer_claims_is_the_single_access_token_parser
   - src/sandloom/core/tests/test_auth_rotation_revocation.py::test_idempotency_and_tenant_scope_ignore_non_access_bearers
 - id: G-AUTH-02
@@ -2370,7 +2370,7 @@ guarantees:
   tests:
   - src/sandloom/core/tests/test_auth_rotation_revocation.py::test_decode_requires_iat
   - tests/integration/test_shared_authz_review.py::test_token_without_iat_is_rejected
-  - tests/integration/test_review_hardening.py::test_decode_token_requires_exp
+  - tests/integration/with_batteries/test_review_hardening.py::test_decode_token_requires_exp
 - id: G-AUTH-03
   statement: JWT_ALGORITHM accepts only HS256/HS384/HS512, EdDSA, RS256 or ES256 (none and anything else
     fail settings validation); each asymmetric algorithm is bound to one key type at boot (wrong key type,
@@ -2490,9 +2490,9 @@ guarantees:
   - docs/advanced/security-model.md#Authorization
   tests:
   - src/sandloom/core/tests/test_ops_security_hardening.py::test_claims_provenance_always_stamped
-  - tests/integration/test_claims_provenance_and_subscribed.py::test_authoritative_provenance_trusts_only_listed_owner
-  - tests/integration/test_claims_provenance_and_subscribed.py::test_owner_in_both_lists_is_not_trusted
-  - tests/integration/test_claims_provenance_and_subscribed.py::test_subscribed_is_503_when_billing_failed_at_mint
+  - tests/integration/with_batteries/test_claims_provenance_and_subscribed.py::test_authoritative_provenance_trusts_only_listed_owner
+  - tests/integration/with_batteries/test_claims_provenance_and_subscribed.py::test_owner_in_both_lists_is_not_trusted
+  - tests/integration/with_batteries/test_claims_provenance_and_subscribed.py::test_subscribed_is_503_when_billing_failed_at_mint
   - src/sandloom/core/tests/test_absent_claim_policy.py::test_a_successful_contributor_without_the_claim_is_501_by_default
 - id: G-AUTH-13
   statement: Claims contributors cannot write the identity claims. sub and token_type are the minting
@@ -3538,8 +3538,8 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   tests:
   - tests/integration/test_shared_authz_review.py::test_http_claims_only_policy_opens_no_db_session
-  - tests/integration/test_authz_algebra.py::test_cheap_claim_short_circuits_before_resource_load
-  - tests/integration/test_access_subsystem.py::test_and_returns_first_failing_cheapest_first
+  - tests/integration/with_batteries/test_authz_algebra.py::test_cheap_claim_short_circuits_before_resource_load
+  - tests/integration/with_batteries/test_access_subsystem.py::test_and_returns_first_failing_cheapest_first
   - src/sandloom/core/tests/test_contract_check_outage.py::test_a_contract_check_opens_no_request_session
 - id: G-AUTHZ-03
   statement: SubscriptionActive(of=...) and Credits(n, of=...) (of= required) are live and authoritative, resolved
@@ -3584,8 +3584,8 @@ guarantees:
   sources:
   - docs/advanced/security-model.md#Authorization
   tests:
-  - tests/integration/test_authz_algebra.py::test_require_rejects_resource_policy
-  - tests/integration/test_authz_algebra.py::test_require_allows_claim_and_live_policies
+  - tests/integration/with_batteries/test_authz_algebra.py::test_require_rejects_resource_policy
+  - tests/integration/with_batteries/test_authz_algebra.py::test_require_allows_claim_and_live_policies
 - id: G-AUTHZ-07
   statement: Org-scoped billing facts take the organization from the path or the bound tenant, never from
     the user id; without an org context the decision is indeterminate and a missing org can never be negated
@@ -3603,7 +3603,7 @@ guarantees:
   sources:
   - docs/advanced/security-model.md#Audit trail
   tests:
-  - tests/integration/test_access_subsystem.py::test_enforce_denies_and_records_metric
+  - tests/integration/with_batteries/test_access_subsystem.py::test_enforce_denies_and_records_metric
 - id: G-AUTHZ-09
   statement: Billing's generated Subscribed, SubscriptionActive, Credits, Feature and WithinLimit require of=
     (the kernel ships none of them since KB-34); their generated signature makes of= keyword-only and required, so
@@ -3614,7 +3614,7 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   - tests/fixtures/specs/public-api-1.0-spec.md#7.2 `of=` (required, no default)
   tests:
-  - tests/integration/test_authz_subjects.py::test_every_billing_atom_requires_of
+  - tests/integration/with_batteries/test_authz_subjects.py::test_every_billing_atom_requires_of
 - id: G-AUTHZ-10
   statement: Account.org(param=) resolves the path, then the query parameter, else X-Tenant-Id, else the bound
     tenant, validated as before; no organization, or the caller's own personal tenant, is indeterminate and
@@ -3624,8 +3624,8 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   - tests/fixtures/specs/public-api-1.0-spec.md#7.2 `of=` (required, no default)
   tests:
-  - tests/integration/test_authz_subjects.py::test_route_shapes_resolve_the_stated_account_only
-  - tests/integration/test_authz_subjects.py::test_no_resolution_returns_a_foreign_account
+  - tests/integration/with_batteries/test_authz_subjects.py::test_route_shapes_resolve_the_stated_account_only
+  - tests/integration/with_batteries/test_authz_subjects.py::test_no_resolution_returns_a_foreign_account
   - examples/helpdesk/helpdesk/modules/tickets/tests/test_tickets_api.py::TestTickets::test_export_requires_subscription
 - id: G-AUTHZ-11
   statement: 'Account.bound_tenant() resolves by tenant kind: personal is the user, an organization confirmed
@@ -3634,9 +3634,9 @@ guarantees:
   sources:
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   tests:
-  - tests/integration/test_authz_subjects.py::test_bound_tenant_resolves_by_tenant_kind
-  - tests/integration/test_authz_subjects.py::test_tenant_kind_is_authoritative_and_memoised
-  - tests/integration/test_tenant_witness.py::test_a_bound_tenant_policy_consumes_the_witness_contract
+  - tests/integration/with_batteries/test_authz_subjects.py::test_bound_tenant_resolves_by_tenant_kind
+  - tests/integration/with_batteries/test_authz_subjects.py::test_tenant_kind_is_authoritative_and_memoised
+  - tests/integration/with_batteries/test_tenant_witness.py::test_a_bound_tenant_policy_consumes_the_witness_contract
   - src/sandloom/core/tests/test_contract_check.py::test_a_breaking_access_check_change_is_incompatible
 - id: G-AUTHZ-12
   statement: The kernel ships no Feature / WithinLimit (KB-34); the atoms are billing's generated Feature
@@ -3690,7 +3690,7 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   - docs/adr/0014-claims-trust-and-authorization-portability.md#15. What else moves, and what stays
   tests:
-  - tests/integration/test_authz_subjects.py::test_org_feature_and_limit_need_the_owners_fact
+  - tests/integration/with_batteries/test_authz_subjects.py::test_org_feature_and_limit_need_the_owners_fact
   - src/sandloom/core/tests/test_claim_read_atoms.py::test_the_user_account_decides_as_the_kernel_atom
   - src/sandloom/core/tests/test_claim_read_atoms.py::test_an_organization_asks_the_live_check_with_its_parameters
   - src/sandloom/core/tests/test_claim_read_atoms.py::test_without_a_provider_the_organization_path_is_501
@@ -4131,7 +4131,7 @@ guarantees:
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   - tests/fixtures/specs/public-api-1.0-spec.md#7.4 Account selection in billing itself
   tests:
-  - tests/integration/test_authz_subjects.py::test_a_personal_spend_must_be_the_callers_own
+  - tests/integration/with_batteries/test_authz_subjects.py::test_a_personal_spend_must_be_the_callers_own
   - tests/integration/test_durable_command_idempotency.py::test_a_replay_never_serves_another_callers_result
   - tests/integration/test_durable_command_idempotency.py::test_a_personal_spend_replay_is_the_spenders_only
   - tests/integration/test_rpc_caller_parity.py::test_the_end_user_crosses_every_hop
@@ -5834,10 +5834,10 @@ guarantees:
   - src/sandloom/core/tests/test_settings_gate.py::test_a_secret_literal_is_never_echoed
   - src/sandloom/core/tests/test_settings_gate.py::test_a_placeholder_or_a_valid_literal_passes
   - src/sandloom/core/tests/test_settings_gate.py::test_generate_records_the_settings_and_grandfathers_a_module_that_adopts_them
-  - tests/integration/test_settings_gate_fixture.py::test_p9_a_name_two_modules_declare_is_flagged_though_they_never_load_together
-  - tests/integration/test_settings_gate_fixture.py::test_p6_a_module_that_reads_its_settings_at_import_is_reported
-  - tests/integration/test_settings_gate_fixture.py::test_a_module_that_declares_settings_needs_its_snapshot_record
-  - tests/integration/test_settings_gate_fixture.py::test_the_gate_reaches_sandloom_check
+  - src/sandloom/core/tests/test_settings_gate_fixture.py::test_p9_a_name_two_modules_declare_is_flagged_though_they_never_load_together
+  - src/sandloom/core/tests/test_settings_gate_fixture.py::test_p6_a_module_that_reads_its_settings_at_import_is_reported
+  - src/sandloom/core/tests/test_settings_gate_fixture.py::test_a_module_that_declares_settings_needs_its_snapshot_record
+  - src/sandloom/core/tests/test_settings_gate_fixture.py::test_the_gate_reaches_sandloom_check
 - id: G-CONFIG-14
   statement: 'The refresh-session lifetimes REFRESH_TOKEN_EXPIRE_DAYS and MAX_SESSION_DAYS (1 to 365 days, an
     absolute deadline a refresh does not extend) are identity''s declared settings under unchanged env names;
@@ -6472,7 +6472,7 @@ guarantees:
   - src/sandloom/core/tests/test_image_secrets.py::test_the_generated_context_ships_no_secret_file
   - src/sandloom/core/tests/test_image_secrets.py::test_the_generated_dockerfile_copies_only_what_it_builds
   - src/sandloom/core/tests/test_image_secrets.py::test_sandloom_add_deploy_patches_an_old_dockerignore
-  - src/sandloom/core/tests/test_image_secrets.py::test_docker_agrees_the_context_has_no_secret
+  - tests/integration/test_image_secrets_docker.py::test_docker_agrees_the_context_has_no_secret
   - tests/integration/with_batteries/test_scaffold_deploy_with_bundled_modules.py::test_deploy_patches_a_dockerignore_that_would_ship_the_env_file
   - tests/e2e/test_app_split.py::test_an_sandloom_new_app_splits_into_microservices
 - id: G-OPS-23
@@ -6954,7 +6954,7 @@ guarantees:
   - tests/sdk/test_sdk_schema_differential.py::test_a_field_declared_on_an_open_model_must_accept_its_old_extras
   - tests/sdk/test_sdk_schema_differential.py::test_a_field_added_with_a_default_factory_is_compatible_both_ways
   - tests/sdk/test_sdk_schema_differential.py::test_a_field_added_without_a_default_is_still_required_now
-  - tests/integration/test_review_hardening.py::test_the_registry_accepts_a_field_added_with_a_default_factory
+  - tests/integration/with_batteries/test_review_hardening.py::test_the_registry_accepts_a_field_added_with_a_default_factory
   - tests/sdk/test_sdk_schema_differential.py::test_removing_a_default_breaks_a_producer_from_before_the_field
   - tests/sdk/test_sdk_schema_differential.py::test_the_registry_refuses_a_removed_default
   - tests/sdk/test_sdk_schema_differential.py::test_an_old_strict_nested_reader_ignores_a_newer_producers_field
@@ -6977,7 +6977,7 @@ guarantees:
   - tests/sdk/test_sdk_event_reader.py::test_the_reader_returns_the_real_classes_and_construction_stays_strict
   - tests/sdk/test_sdk_schema_differential.py::test_every_refused_shape_raises_at_definition
   - tests/integration/with_batteries/test_sdk_schema_bundled_events.py::test_every_bundled_event_is_in_the_closed_set
-  - tests/integration/test_review_hardening.py::test_enum_values_compare_as_json_values
+  - tests/integration/with_batteries/test_review_hardening.py::test_enum_values_compare_as_json_values
   - tests/sdk/test_sdk_generated.py::test_an_incompatible_change_fails_before_anything_is_written
   - tests/sdk/test_sdk_generated.py::test_plan_generates_the_l1_module_files
   - tests/sdk/test_sdk_events.py::test_the_wire_schema_requires_defaults_and_accepts_added_fields
@@ -7349,10 +7349,10 @@ capabilities:
   - docs/advanced/security-model.md#Authorization
   - docs/adr/0010-public-api-1.0.md#7. Explicit authorization subjects
   tests:
-  - tests/integration/test_authz_algebra.py::test_perm_and_role_membership
-  - tests/integration/test_authz_algebra.py::test_and_or_not
-  - tests/integration/test_authz_algebra.py::test_owner_loads_resource_once
-  - tests/integration/test_access_subsystem.py::test_enforce_allows_and_returns_decision
+  - tests/integration/with_batteries/test_authz_algebra.py::test_perm_and_role_membership
+  - tests/integration/with_batteries/test_authz_algebra.py::test_and_or_not
+  - tests/integration/with_batteries/test_authz_algebra.py::test_owner_loads_resource_once
+  - tests/integration/with_batteries/test_access_subsystem.py::test_enforce_allows_and_returns_decision
 - id: C-AUTH-07
   statement: subject_commit_check(request), at_commit() (an explicit commit obligation on a non-write route;
     replaces revocation_at_commit()) and before_commit(callback) as reusable kernel hooks; the re-check runs
@@ -7383,7 +7383,7 @@ capabilities:
   - docs/adr/0009-route-policy-and-session-freshness.md#Defaults every route gets (nothing to declare)
   - 'tests/fixtures/specs/public-api-1.0-spec.md#2.3 New names: exact signatures'
   tests:
-  - tests/integration/test_request_boundaries.py::test_current_service_authenticates_a_service_principal
+  - src/sandloom/core/tests/test_request_boundaries.py::test_current_service_authenticates_a_service_principal
 - id: C-ROUTE-01
   statement: no_idempotency(reason=) opts a write route out of the automatic idempotency guard; an explicit
     idempotency_guard(...) keeps all its parameters (scope, durable, store_response, fail_closed) and its misuse
@@ -7681,7 +7681,7 @@ capabilities:
   - src/sandloom/core/tests/test_relational_driver_contract.py::test_the_lazy_unit_needs_the_lazy_uow_contract
   - src/sandloom/core/tests/test_relational_driver_contract.py::test_the_commit_hooks_ask_the_driver_for_pending_changes
   - src/sandloom/core/tests/test_relational_driver_contract.py::test_the_sqlalchemy_driver_reports_unflushed_orm_changes
-  - tests/integration/test_write_store.py::test_a_database_hosting_request_units_needs_write_admission
+  - src/sandloom/core/tests/test_write_store.py::test_a_database_hosting_request_units_needs_write_admission
 - id: C-MODULE-01
   statement: 'sandloom add module <name> generates a compliant, parseable module skeleton (ORM-free api,
     versioned event channels, TenantScoped example, declarative register), namespace-portable, refusing
@@ -8052,7 +8052,7 @@ capabilities:
   tests:
   - src/sandloom/core/tests/test_backup_cli.py::test_plan_covers_databases_and_security_redis_without_secrets
   - tests/integration/with_batteries/test_backup_cli_restore_checks.py::test_verify_passes_for_a_current_restore_and_drops_the_scratch_db
-  - src/sandloom/core/tests/test_backup_cli.py::test_real_pg_dump_round_trip
+  - tests/integration/test_backup_pg_dump_roundtrip.py::test_real_pg_dump_round_trip
 - id: C-OPS-07
   statement: sandloom backup reconcile-security and sandloom security audit-export re-derive blocks/revocations
     from the audit log and outbox (newest record wins, a tie stays blocked) and flag a too-short outbox
