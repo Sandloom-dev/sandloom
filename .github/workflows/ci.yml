@@ -219,6 +219,7 @@ jobs:
               - 'src/sandloom/core/schema/**'
               - 'src/sandloom/core/sql_alchemy/**'
               - 'src/sandloom/core/tasks/**'
+              - 'src/sandloom/core/tenant/**'
               - 'src/sandloom/core/unit_of_work/**'
               - '.github/workflows/admin.yml'
               - '.github/workflows/ci.yml'

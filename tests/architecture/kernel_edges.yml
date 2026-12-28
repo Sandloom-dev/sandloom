@@ -998,7 +998,7 @@ loader_call_sites:
   - {path: sandloom/core/testing/settings_gate.py, symbol: _declaration, row: A13, reason: "the settings gate imports each module of the app to read its declared settings (ADR-0015 decision 7)"}
   - {path: sandloom/core/testing/settings_gate.py, symbol: _resolvable, row: A13, reason: "the settings gate asks whether a SANDLOOM_MODULES entry names an importable package, without importing it"}
   - {path: sandloom/core/config/module_settings.py, symbol: declared_model, row: A13, reason: "a refused flat risk id imports the installed modules to name the namespaced replacement (ADR-0015 decision 4)"}
-  - {path: sandloom/core/cli/consumer_copies.py, symbol: _contracts_module, row: A13, reason: "sandloom generate imports each provider's contracts module, never composed, to render a consumer's copies (ADR-0013, KB-20)"}
+  - {path: sandloom/core/cli/consumer_copies/providers.py, symbol: _contracts_module, row: A13, reason: "sandloom generate imports each provider's contracts module, never composed, to render a consumer's copies (ADR-0013, KB-20)"}
   - {path: sandloom/core/cli/extract.py, symbol: module_tables, row: A14, reason: "sandloom migrate extract-module imports <pkg>.models"}
   - {path: sandloom/core/testing/migrations.py, symbol: model_tables, row: A15, reason: "the test harness imports <module>.models and the kernel's models"}
   - {path: sandloom/core/testing/migrations.py, symbol: _migrations_dir, row: A15, reason: "the test harness locates a module's migration chain"}
@@ -1010,12 +1010,12 @@ loader_call_sites:
   - {path: sandloom/core/composition.py, symbol: load_composition_app, reason: the configured composition root (SANDLOOM_COMPOSITION_ROOT)}
   - {path: sandloom/core/composition.py, symbol: root_default_infra, reason: "the configured composition root's package exports the driver selection (DEFAULT_INFRA) a process that boots no app reads (SANDLOOM_COMPOSITION_ROOT)"}
   - {path: sandloom/core/rpc/client.py, symbol: _lazy_module, reason: lazy import of the HTTP client stack (cold start)}
-  - {path: sandloom/core/infra/registry.py, symbol: _import_target, reason: "a built-in driver row is a lazy module:Class target, imported when an instance selects it, as an entry point is (ADR-0016, ADR-0011 decision 2)"}
-  - {path: sandloom/core/infra/registry.py, symbol: _is_installed, reason: "the infra preflight finds a driver's declared packages (celery, redis) without importing them (KB-IC-1, SANDLOOM-B037)"}
+  - {path: sandloom/core/infra/registry/plugins.py, symbol: _import_target, reason: "a built-in driver row is a lazy module:Class target, imported when an instance selects it, as an entry point is (ADR-0016, ADR-0011 decision 2)"}
+  - {path: sandloom/core/infra/registry/catalog.py, symbol: is_installed, reason: "the infra preflight finds a driver's declared packages (celery, redis) without importing them (KB-IC-1, SANDLOOM-B037)"}
   - {path: sandloom/core/testing/families.py, symbol: client_installed, reason: "a harness family asks whether its client library is installed without importing it (an application on memory drivers has none)"}
   - {path: sandloom/core/testing/__init__.py, symbol: __getattr__, reason: "lazy exports from the kernel's own table _EXPORTS"}
   - {path: sandloom/core/testing/deploy_profile.py, symbol: _module_dir, reason: "the deploy-profile check locates a service's modules"}
-  - {path: sandloom/core/cli/add.py, symbol: _contract_bootstrap, reason: sandloom add contract imports the app module it scaffolds}
+  - {path: sandloom/core/cli/add/contract.py, symbol: _contract_bootstrap, reason: sandloom add contract imports the app module it scaffolds}
   - {path: sandloom/core/cli/scaffold_deploy.py, symbol: _importable, reason: sandloom add deploy checks a configured module is importable}
   - {path: sandloom/core/cli/project.py, symbol: write_generated_files, row: B-N5, reason: the starter imports the bundled module packages it scaffolds}
   - {path: sandloom/sdk/_prim/app.py, symbol: app_modules, reason: "an application's own modules package"}
