@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import (
     Any,
 )
+
+# Match StreamsEventBus._HEARTBEAT_SECONDS so slow batches do not emit
+# inventory heartbeats on every lease renewal tick (min_idle_ms / 3000).
+_DEFAULT_HEARTBEAT_SECONDS = 30.0
 
 
 class _BatchLease:
@@ -27,7 +32,9 @@ class _BatchLease:
     __slots__ = (
         "_consumer",
         "_heartbeat",
+        "_heartbeat_interval",
         "_interval",
+        "_last_heartbeat",
         "_owner",
         "_renew",
         "_renewal",
@@ -45,11 +52,14 @@ class _BatchLease:
         interval: float,
         consumer: str,
         heartbeat: Callable[[], Awaitable[None]],
+        heartbeat_interval: float = _DEFAULT_HEARTBEAT_SECONDS,
     ) -> None:
         self._renew = renew
         self._interval = interval
         self._consumer = consumer
         self._heartbeat = heartbeat
+        self._heartbeat_interval = heartbeat_interval
+        self._last_heartbeat = time.monotonic()
         self._owner: asyncio.Task[Any] | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._renewal: asyncio.Task[None] | None = None
@@ -76,7 +86,10 @@ class _BatchLease:
         try:
             async with self.lock:
                 await self._renew(list(self.pending.values()), self._consumer)
-            await self._heartbeat()
+            now = time.monotonic()
+            if now - self._last_heartbeat >= self._heartbeat_interval:
+                self._last_heartbeat = now
+                await self._heartbeat()
         except Exception as exc:  # noqa: BLE001 - surfaced through the owner
             if self.active and self._owner is not None:
                 self.error = exc

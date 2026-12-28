@@ -28,35 +28,25 @@ consumer or relay runs. Exit codes: 0 compatible, 1 incompatible / stale,
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import httpx
-
-import sandloom.core.composition as _composition
-import sandloom.core.contract_compat as _contract_compat
-from sandloom.core import rpc_binding
-from sandloom.core.config.settings import settings
-from sandloom.core.contract_compat import (
-    compare_contract,
-    load_snapshot_contracts,
-    module_snapshots,
-)
-from sandloom.core.descriptors.module_names import module_name as _module_name
-from sandloom.core.descriptors.release_marks import ReleaseMarkError
-from sandloom.core.rpc.outbound import _get_auth, _outbound_mac
-from sandloom.core.rpc.wire import _NONCE_HEADER, _unpack
-
 
 def _build_core() -> Any:
-    app = _composition.load_composition_app(project_root=Path.cwd())
+    app = importlib.import_module("sandloom.core.composition").load_composition_app(
+        project_root=Path.cwd()
+    )
     return app.state.core
 
 
 def _local_contracts(core: Any) -> dict[str, dict[str, Any]]:
+    module_snapshots = importlib.import_module(
+        "sandloom.core.contract_compat"
+    ).module_snapshots
     contracts: dict[str, dict[str, Any]] = {}
     for doc in module_snapshots(core).values():
         contracts.update(doc["contracts"])
@@ -64,6 +54,13 @@ def _local_contracts(core: Any) -> dict[str, dict[str, Any]]:
 
 
 def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
+    _contract_compat = importlib.import_module("sandloom.core.contract_compat")
+    _module_name = importlib.import_module(
+        "sandloom.core.descriptors.module_names"
+    ).module_name
+    release_mark_error = importlib.import_module(
+        "sandloom.core.descriptors.release_marks"
+    ).ReleaseMarkError
     core = _build_core()
     docs = _contract_compat.module_snapshots(core)
     if only:
@@ -82,7 +79,7 @@ def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
         current = path.read_text(encoding="utf-8") if path.is_file() else None
         try:
             marked, _released = _contract_compat.marked_snapshot(doc, current)
-        except ReleaseMarkError as exc:
+        except release_mark_error as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         text = _contract_compat.render_snapshot(marked)
@@ -110,6 +107,11 @@ def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
 def _fetch_remote(
     url: str, names: list[str], timeout: float
 ) -> dict[str, dict[str, Any] | None]:
+    httpx = importlib.import_module("httpx")
+    rpc_binding = importlib.import_module("sandloom.core.rpc_binding")
+    settings = importlib.import_module("sandloom.core.config.settings").settings
+    outbound = importlib.import_module("sandloom.core.rpc.outbound")
+    wire = importlib.import_module("sandloom.core.rpc.wire")
     # The describe GET is MACed with the pair key of the provider the
     # contract's binding pins (SERVICE_BINDINGS[<contract>]["service_id"]).
     found: dict[str, dict[str, Any] | None] = {}
@@ -117,9 +119,9 @@ def _fetch_remote(
         for name in names:
             pinned = settings.service_bindings.get(name, {}).get("service_id")
             provider = str(pinned) if pinned else None
-            mac_key = _outbound_mac(settings, provider, name)
-            headers, signer = _get_auth(name, settings, mac_key, provider)
-            nonce = headers[_NONCE_HEADER] = rpc_binding.new_nonce()
+            mac_key = outbound._outbound_mac(settings, provider, name)
+            headers, signer = outbound._get_auth(name, settings, mac_key, provider)
+            nonce = headers[wire._NONCE_HEADER] = rpc_binding.new_nonce()
             signer.apply(headers, nonce)
             response = client.get(
                 f"{url.rstrip('/')}/_sandloom/rpc/{quote(name, safe='.')}",
@@ -129,7 +131,7 @@ def _fetch_remote(
                 found[name] = None
                 continue
             response.raise_for_status()
-            data = _unpack(response.content)
+            data = wire._unpack(response.content)
             contract = data.get("contract") if isinstance(data, dict) else None
             found[name] = contract if isinstance(contract, dict) else None
     return found
@@ -141,6 +143,9 @@ def _cmd_check(  # noqa: C901
     services: list[str],
     timeout: float,
 ) -> int:
+    _contract_compat = importlib.import_module("sandloom.core.contract_compat")
+    compare_contract = _contract_compat.compare_contract
+    load_snapshot_contracts = _contract_compat.load_snapshot_contracts
     is_url = against.startswith(("http://", "https://"))
     role = direction or ("consumer" if is_url else "provider")
     core = _build_core()

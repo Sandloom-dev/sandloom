@@ -45,16 +45,17 @@ so in one line (SANDLOOM-R014). State: ``<git common dir>/sandloom/``
 from __future__ import annotations
 
 import argparse
+import importlib
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
-from sandloom.core.cli.dev import commands as _commands
-from sandloom.core.cli.dev import docker as _docker
-from sandloom.core.cli.dev import envfile as _envfile
-from sandloom.core.cli.dev import errors as _errors
-from sandloom.core.cli.dev import identity as _identity
-from sandloom.core.cli.dev import token as _token
+
+def __getattr__(name: str) -> Any:
+    if name == "_commands":
+        return importlib.import_module("sandloom.core.cli.dev.commands")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -148,13 +149,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     token.add_argument(
         "--user",
-        type=_token.uuid_argument,
+        type=importlib.import_module("sandloom.core.cli.dev.token").uuid_argument,
         default=None,
         help="the token's subject (default: a fixed dev user)",
     )
     token.add_argument(
         "--tenant",
-        type=_token.uuid_argument,
+        type=importlib.import_module("sandloom.core.cli.dev.token").uuid_argument,
         default=None,
         help="grant this tenant (needs a module that assigns tenant grants, "
         "tenancy by default)",
@@ -185,7 +186,8 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _dispatch(ctx: _commands.Context, args: argparse.Namespace) -> int:
+def _dispatch(ctx: Any, args: argparse.Namespace) -> int:
+    _commands = importlib.import_module("sandloom.core.cli.dev.commands")
     if args.action == "up":
         options = _commands.UpOptions(
             recreate=args.recreate,
@@ -196,37 +198,42 @@ def _dispatch(ctx: _commands.Context, args: argparse.Namespace) -> int:
             database_url=args.database_url,
             kv_url=args.kv_url,
         )
-        return _commands.up(ctx, options)
+        return int(_commands.up(ctx, options))
     if args.action == "status":
-        return _commands.status(ctx, as_json=args.json)
+        return int(_commands.status(ctx, as_json=args.json))
     if args.action == "run":
-        return _commands.run(
-            ctx,
-            port=args.port,
-            reload=not args.no_reload,
-            background=not args.no_background,
+        return int(
+            _commands.run(
+                ctx,
+                port=args.port,
+                reload=not args.no_reload,
+                background=not args.no_background,
+            )
         )
     if args.action == "reset":
-        return _commands.reset(ctx, force=args.force)
+        return int(_commands.reset(ctx, force=args.force))
     if args.action == "down":
         ctx.verbose = ctx.verbose or args.verbose
-        return _commands.down(
-            ctx, all_=args.all, volumes=args.volumes, force=args.force
+        return int(
+            _commands.down(ctx, all_=args.all, volumes=args.volumes, force=args.force)
         )
     if args.action == "prune":
-        return _commands.prune(ctx)
+        return int(_commands.prune(ctx))
     if args.action == "token":
-        return _token.run(
-            ctx,
-            _token.Request(
-                user=args.user,
-                tenant=args.tenant,
-                roles=tuple(args.role),
-                ttl_minutes=args.ttl_minutes,
-                quiet=args.quiet,
-            ),
+        _token = importlib.import_module("sandloom.core.cli.dev.token")
+        return int(
+            _token.run(
+                ctx,
+                _token.Request(
+                    user=args.user,
+                    tenant=args.tenant,
+                    roles=tuple(args.role),
+                    ttl_minutes=args.ttl_minutes,
+                    quiet=args.quiet,
+                ),
+            )
         )
-    return _commands.logs(ctx, service=args.service, follow=args.follow)
+    return int(_commands.logs(ctx, service=args.service, follow=args.follow))
 
 
 def _ci(action: str, env: Mapping[str, str]) -> int:
@@ -237,7 +244,8 @@ def _ci(action: str, env: Mapping[str, str]) -> int:
         )
         return 0
     if action == "token":
-        print(f"error: {_token.CI_REFUSAL}", file=sys.stderr)
+        token_mod = importlib.import_module("sandloom.core.cli.dev.token")
+        print(f"error: {token_mod.CI_REFUSAL}", file=sys.stderr)
         return 1
     print(
         f"error: `sandloom dev {action}` is for a developer machine; in CI, "
@@ -252,9 +260,14 @@ def main(
     argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None
 ) -> int:
     args = _parser().parse_args(argv)
+    _errors = importlib.import_module("sandloom.core.cli.dev.errors")
     env = _errors.environment() if environ is None else environ
+    _commands = importlib.import_module("sandloom.core.cli.dev.commands")
     if _commands.in_ci(env) and args.action != "run":
         return _ci(args.action, env)
+    _identity = importlib.import_module("sandloom.core.cli.dev.identity")
+    _docker = importlib.import_module("sandloom.core.cli.dev.docker")
+    _envfile = importlib.import_module("sandloom.core.cli.dev.envfile")
     ctx = _commands.Context(
         identity=_identity.resolve(Path.cwd(), env),
         environ=env,

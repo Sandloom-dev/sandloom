@@ -12,6 +12,7 @@ for the endpoint's whole scope. It reads the bearer through
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -154,7 +155,8 @@ def _resolve_tenant(  # noqa: C901
             raise RuntimeError(
                 "TENANCY_MODE=single requires a configured SINGLE_TENANT_ID"
             )
-        canonical = uuid.UUID(str(canonical))
+        if not isinstance(canonical, uuid.UUID):
+            canonical = uuid.UUID(str(canonical))
         if selected is not None and selected != canonical:
             raise TenantSelectionError(
                 status.HTTP_403_FORBIDDEN,
@@ -205,7 +207,7 @@ _TENANT_IDS_MEMO_SIZE = 2048
 #: ``TENANT_CLAIMS_MAX_ORGANIZATIONS`` ids) runs once per token, not per
 #: request. Only a fully valid list is remembered: a malformed (but signed)
 #: entry is re-parsed — and answers ``400`` — on every request.
-_parsed_tenant_ids: dict[str, frozenset[uuid.UUID]] = {}
+_parsed_tenant_ids: OrderedDict[str, frozenset[uuid.UUID]] = OrderedDict()
 
 
 def _granted_tenant_ids(values: Any, token: str | None) -> frozenset[uuid.UUID]:
@@ -215,15 +217,24 @@ def _granted_tenant_ids(values: Any, token: str | None) -> frozenset[uuid.UUID]:
     # parse is no longer this token's grant (ADR-0014 decision 4).
     if not values or not isinstance(values, (list, tuple, set)):
         return frozenset()
+    memo: dict[str, frozenset[uuid.UUID]] = _parsed_tenant_ids
     if token is not None:
-        cached = _parsed_tenant_ids.get(token)
+        cached = memo.get(token)
         if cached is not None:
+            if isinstance(memo, OrderedDict):
+                memo.move_to_end(token)
             return cached
     parsed = frozenset(_parse_uuid(str(value)) for value in values)
-    if token is not None:
-        if len(_parsed_tenant_ids) >= _TENANT_IDS_MEMO_SIZE:
-            _parsed_tenant_ids.pop(next(iter(_parsed_tenant_ids)), None)
-        _parsed_tenant_ids[token] = parsed
+    if token is not None and _TENANT_IDS_MEMO_SIZE > 0:
+        if token not in memo:
+            while len(memo) >= _TENANT_IDS_MEMO_SIZE:
+                if isinstance(memo, OrderedDict):
+                    memo.popitem(last=False)
+                else:
+                    memo.pop(next(iter(memo)), None)
+        memo[token] = parsed
+        if isinstance(memo, OrderedDict):
+            memo.move_to_end(token)
     return parsed
 
 

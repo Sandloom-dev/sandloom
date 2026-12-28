@@ -38,7 +38,9 @@ the same name (:func:`lookup_access_fact`).
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import secrets
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -67,6 +69,15 @@ _RANK = {MODE_CLAIM: 0, MODE_PROJECTION: 1, MODE_LIVE: 2}
 
 #: How long a consumer caches an owner's ``describe()`` (seconds).
 REMOTE_FACT_TTL_SECONDS = 300.0
+#: Fraction of :data:`REMOTE_FACT_TTL_SECONDS` deducted randomly to stagger expiry.
+REMOTE_FACT_TTL_JITTER = 0.1
+#: Short negative cache TTL (seconds) when an owner's ``describe()`` fails.
+REMOTE_FACT_ERROR_TTL_SECONDS = 2.0
+
+#: In-flight per-``(loop, cache, owner)`` describe tasks for singleflight.
+_inflight_owner_describes: dict[
+    tuple[int, int, str], asyncio.Task[dict[str, AccessFact]]
+] = {}
 
 _RULE_ONE_OF = "one_of"
 _RULE_TRUTHY = "truthy"
@@ -609,6 +620,68 @@ def fact_owner_present(ctx: AuthzContext, name: str, owner: str) -> bool:
     return callable(owners_fn) and owner in set(owners_fn())
 
 
+def _jittered_remote_fact_ttl() -> float:
+    jitter = REMOTE_FACT_TTL_JITTER * (secrets.randbelow(10_000) / 10_000.0)
+    return REMOTE_FACT_TTL_SECONDS * (1.0 - jitter)
+
+
+def _describe_done_callback(
+    flight_key: tuple[int, int, str] | None,
+    task: asyncio.Task[dict[str, AccessFact]],
+) -> None:
+    if flight_key is not None and _inflight_owner_describes.get(flight_key) is task:
+        _inflight_owner_describes.pop(flight_key, None)
+    if not task.cancelled():
+        # Retrieve any exception so a cancelled sole waiter does not trigger
+        # "Task exception was never retrieved"; active waiters still receive it.
+        task.exception()
+
+
+def _owner_unreachable(name: str, owner: str, detail: object) -> FactOwnerUnreachable:
+    return FactOwnerUnreachable(
+        f"access fact {name!r}: owner unreachable "
+        f"({facts_contract_name(owner)}: {detail})"
+    )
+
+
+async def _describe_owner_singleflight(
+    core: Any,
+    owner: str,
+    cache: dict[Any, Any],
+    *,
+    shared: bool,
+) -> dict[str, AccessFact]:
+    owner_key = ("owner", owner)
+    error_key = ("error", owner)
+
+    async def _fetch() -> dict[str, AccessFact]:
+        try:
+            facts = await _describe_owner(core, owner)
+        except Exception as exc:
+            cache[error_key] = (
+                time.monotonic() + REMOTE_FACT_ERROR_TTL_SECONDS,
+                str(exc),
+            )
+            raise
+        expires = time.monotonic() + _jittered_remote_fact_ttl()
+        cache[owner_key] = (expires, None)
+        for fact_name, fact in facts.items():
+            cache[("fact", owner, fact_name)] = (expires, fact)
+        cache.pop(error_key, None)
+        return facts
+
+    if not shared:
+        return await _fetch()
+    loop = asyncio.get_running_loop()
+    flight_key = (id(loop), id(cache), owner)
+    task = _inflight_owner_describes.get(flight_key)
+    if task is None or task.done():
+        task = loop.create_task(_fetch())
+        _inflight_owner_describes[flight_key] = task
+        task.add_done_callback(lambda t: _describe_done_callback(flight_key, t))
+    return await asyncio.shield(task)
+
+
 async def lookup_access_fact(
     ctx: AuthzContext, name: str, *, owner: str
 ) -> AccessFact | None:
@@ -638,8 +711,12 @@ async def lookup_access_fact(
     owners_fn = getattr(core, "remote_fact_owners", None)
     if not callable(owners_fn) or owner not in set(owners_fn()):
         return None
-    cache = getattr(core, "remote_access_fact_cache", None)
-    if not isinstance(cache, dict):
+    raw_cache = getattr(core, "remote_access_fact_cache", None)
+    if isinstance(raw_cache, dict):
+        shared = True
+        cache: dict[Any, Any] = raw_cache
+    else:
+        shared = False
         cache = {}
     now = time.monotonic()
     hit = cache.get(("fact", owner, name))
@@ -648,8 +725,11 @@ async def lookup_access_fact(
     described = cache.get(("owner", owner))
     if described is not None and described[0] > now:
         return None  # described recently and the fact was not among them
+    failed = cache.get(("error", owner))
+    if failed is not None and failed[0] > now:
+        raise _owner_unreachable(name, owner, failed[1])
     try:
-        facts = await _describe_owner(core, owner)
+        facts = await _describe_owner_singleflight(core, owner, cache, shared=shared)
     except Exception as exc:  # owner down / RPC error: re-raised as 503
         logger.warning(
             "access fact %r: could not describe %r: %s",
@@ -657,12 +737,5 @@ async def lookup_access_fact(
             facts_contract_name(owner),
             exc,
         )
-        raise FactOwnerUnreachable(
-            f"access fact {name!r}: owner unreachable "
-            f"({facts_contract_name(owner)}: {exc})"
-        ) from exc
-    expires = now + REMOTE_FACT_TTL_SECONDS
-    cache[("owner", owner)] = (expires, None)
-    for fact_name, fact in facts.items():
-        cache[("fact", owner, fact_name)] = (expires, fact)
+        raise _owner_unreachable(name, owner, exc) from exc
     return facts.get(name)

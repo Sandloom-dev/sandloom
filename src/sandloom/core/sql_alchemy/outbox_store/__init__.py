@@ -443,7 +443,7 @@ class SQLAlchemyOutboxStore(_RelayMixin):
         statement = select(func.min(table.c.emitted_at)).where(
             table.c.delivered_at.is_(None), table.c.dead_at.is_(None)
         )
-        async with uow_factory() as uow:
+        async with _system_uow(uow_factory) as uow:
             assert uow.session is not None  # noqa: S101 - type narrowing of an invariant
             oldest = (await uow.session.execute(statement)).scalar_one_or_none()
         if oldest is None:
@@ -474,7 +474,7 @@ class SQLAlchemyOutboxStore(_RelayMixin):
             .limit(limit)
             .scalar_subquery()
         )
-        async with uow_factory() as uow:
+        async with _system_uow(uow_factory) as uow:
             assert uow.session is not None  # noqa: S101 - type narrowing of an invariant
             result = await uow.session.execute(
                 delete(table).where(table.c.id.in_(victims))

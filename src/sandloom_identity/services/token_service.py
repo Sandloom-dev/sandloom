@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import ColumnElement, and_, bindparam, delete, update
+from sqlalchemy import ColumnElement, and_, bindparam, delete, func, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -363,20 +363,19 @@ class TokenService:
     @classmethod
     async def revoke_token(cls, refresh_token: str, db: AsyncSession) -> UUID | None:
         """Revoke refresh token and return its owner's user id, if found."""
-
         result = await db.execute(
-            select(RefreshToken).where(
-                RefreshToken.token == RefreshTokenUtils.hash_token(refresh_token)
+            update(RefreshToken)
+            .where(RefreshToken.token == RefreshTokenUtils.hash_token(refresh_token))
+            .values(
+                is_revoked=True,
+                # Keep original revoked_at for already-revoked tokens so repeat
+                # logouts do not extend retention, while still returning user_id
+                # to preserve logout event semantics.
+                revoked_at=func.coalesce(RefreshToken.revoked_at, datetime.now(UTC)),
             )
+            .returning(RefreshToken.user_id)
         )
-        token_obj = result.scalar_one_or_none()
-
-        if token_obj:
-            token_obj.is_revoked = True
-            token_obj.revoked_at = datetime.now(UTC)
-            await db.flush()
-            return token_obj.user_id
-        return None
+        return result.scalar_one_or_none()
 
     @classmethod
     async def revoke_all_user_tokens(cls, user_id: UUID, db: AsyncSession) -> None:

@@ -572,23 +572,31 @@ async def steps_of(
     return [dict(r) for r in (await session.execute(stmt)).mappings().all()]
 
 
-async def purge_terminal(session: AsyncSession, *, before: datetime) -> int:
-    """Delete completed / compensated instances (and their steps) last updated
-    before ``before``. Parked instances are kept for an operator."""
-    ids = (
+async def purge_terminal(
+    session: AsyncSession, *, before: datetime, limit: int = 1000
+) -> int:
+    """Delete up to ``limit`` completed / compensated instances (and their
+    steps) last updated before ``before``. Parked instances are kept for an
+    operator."""
+    if limit <= 0:
+        return 0
+    candidates = (
         select(INSTANCES.c.id)
         .where(
             INSTANCES.c.status.in_(PURGEABLE_STATUSES),
             INSTANCES.c.updated_at < before,
         )
-        .scalar_subquery()
+        .order_by(INSTANCES.c.updated_at)
+        .limit(limit)
     )
-    await session.execute(delete(STEPS).where(STEPS.c.instance_id.in_(ids)))
+    if skips_locked_rows(session):
+        candidates = for_update_for(session, candidates, skip_locked=True)
+    doomed_ids = list((await session.execute(candidates)).scalars())
+    if not doomed_ids:
+        return 0
+    await session.execute(delete(STEPS).where(STEPS.c.instance_id.in_(doomed_ids)))
     result = await session.execute(
-        delete(INSTANCES).where(
-            INSTANCES.c.status.in_(PURGEABLE_STATUSES),
-            INSTANCES.c.updated_at < before,
-        )
+        delete(INSTANCES).where(INSTANCES.c.id.in_(doomed_ids))
     )
     return int(getattr(result, "rowcount", 0) or 0)
 

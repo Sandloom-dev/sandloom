@@ -217,7 +217,9 @@ class DatabaseLeaseProvider(LeaseProvider):
                 {
                     "pool_size": self._opts.pool_size,
                     "max_overflow": 0,
-                    "pool_pre_ping": True,
+                    "pool_use_lifo": True,
+                    "pool_recycle": 1800,
+                    "pool_pre_ping": False,
                 }
                 if dialect == "postgresql"
                 else {}
@@ -233,16 +235,23 @@ class DatabaseLeaseProvider(LeaseProvider):
     async def _run(self, what: str, statement: Any) -> Any:
         """Run one statement in its own transaction; its rows, or the rowcount
         of a statement that returns none."""
-        engine, _ = self._engine_clock()
-        try:
-            async with asyncio.timeout(self._opts.statement_timeout_seconds):
-                async with engine.begin() as conn:
-                    result = await conn.execute(statement)
-                    return result.all() if result.returns_rows else result.rowcount
-        except InfraError:
-            raise
-        except Exception as exc:
-            raise self._fail(exc, what) from exc
+        engine, clock = self._engine_clock()
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(self._opts.statement_timeout_seconds):
+                    async with engine.begin() as conn:
+                        result = await conn.execute(statement)
+                        return result.all() if result.returns_rows else result.rowcount
+            except InfraError:
+                raise
+            except Exception as exc:
+                invalidated = isinstance(exc, sa_exc.DisconnectionError) or (
+                    isinstance(exc, sa_exc.DBAPIError) and exc.connection_invalidated
+                )
+                if attempt == 0 and clock.dialect == "postgresql" and invalidated:
+                    continue
+                raise self._fail(exc, what) from exc
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _check_name(self, name: str) -> None:
         if not isinstance(name, str) or not name or len(name) > MAX_LEASE_NAME_LENGTH:

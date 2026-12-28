@@ -2,7 +2,7 @@
   "manifest_versions": [
     1
   ],
-  "source_sha256": "9641781e402b9b5adc95cbdc6e16796480b6b79396b1893494e4d326f3be8405",
+  "source_sha256": "478801b66b77caca80e235f0717a379cb3b6c4b0bfec9ca01ccdeb6cd6e8e8aa",
   "widgets": [
     "billing.customer",
     "identity.account-safety",

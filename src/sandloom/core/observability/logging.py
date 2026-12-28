@@ -79,7 +79,9 @@ def _current_trace_id() -> str | None:
         return None
 
 
-def _redact_record(record: logging.LogRecord) -> None:  # noqa: C901
+def _redact_record(  # noqa: C901
+    record: logging.LogRecord, *, redact_extras: bool = True
+) -> None:
     """Apply value redaction to dict messages, args, and sensitive attrs."""
     if isinstance(record.msg, dict):
         record.msg = redact(record.msg)
@@ -97,6 +99,8 @@ def _redact_record(record: logging.LogRecord) -> None:  # noqa: C901
                 record.args = tuple(new_args)
         elif isinstance(record.args, dict):  # mapping style formatting
             record.args = redact(record.args)
+    if not redact_extras:
+        return
     # Extras (logger.x(..., extra={...})) are matched by SUBSTRING like every
     # other redaction path, so ``refresh_token`` / ``db_password`` are caught,
     # not just an attribute literally named ``token``.
@@ -134,7 +138,7 @@ class JsonFormatter(logging.Formatter):  # pragma: no cover
 
     def format(self, record: logging.LogRecord) -> str:
         try:
-            _redact_record(record)
+            _redact_record(record, redact_extras=False)
         except Exception:  # noqa: BLE001, S110 - redaction must never break logging
             pass
         payload: dict[str, Any] = {
@@ -151,21 +155,34 @@ class JsonFormatter(logging.Formatter):  # pragma: no cover
             payload["trace_id"] = tid
         if record.exc_info:
             payload["exc_info"] = scrub_text(self.formatException(record.exc_info))
-        # Include any structured extras passed via logger(..., extra={...}).
-        for key, value in record.__dict__.items():
-            if key not in _RESERVED_RECORD_ATTRS and not key.startswith("_"):
-                payload[key] = _json_safe(value)
+        _apply_json_extras(record, payload)
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, str):
-        return scrub_text(value)
-    if isinstance(value, int | float | bool) or value is None:
-        return value
-    if isinstance(value, dict):
-        return redact(value)
-    return str(value)
+def _apply_json_extras(record: logging.LogRecord, payload: dict[str, Any]) -> None:
+    """Redact structured extras once into both ``record`` and ``payload``."""
+    for key, value in list(record.__dict__.items()):
+        if key in _RESERVED_RECORD_ATTRS or key.startswith("_"):
+            continue
+        if is_sensitive_key(key):
+            setattr(record, key, "***")
+            payload[key] = "***"
+        elif isinstance(value, str):
+            scrubbed = scrub_text(value)
+            setattr(record, key, scrubbed)
+            payload[key] = scrubbed
+        elif isinstance(value, int | float | bool) or value is None:
+            payload[key] = value
+        elif isinstance(value, dict):
+            redacted = redact(value)
+            setattr(record, key, redacted)
+            payload[key] = redacted
+        elif isinstance(value, list | tuple):
+            redacted = redact(value)
+            setattr(record, key, redacted)
+            payload[key] = str(redacted)
+        else:
+            payload[key] = str(value)
 
 
 def configured_level_name() -> str:

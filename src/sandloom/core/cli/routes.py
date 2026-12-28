@@ -23,28 +23,30 @@ Builds the deployment's application (``SANDLOOM_COMPOSITION_ROOT``, default
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
-import sandloom.core.composition as _composition
-from sandloom.core import route_snapshots as rs
-from sandloom.core.cli.route_weakening import weakenings as _weakenings
-from sandloom.core.descriptors.module_names import module_name as _module_name
-
 
 def _build_app() -> Any:
-    return _composition.load_composition_app(project_root=Path.cwd())
+    return importlib.import_module("sandloom.core.composition").load_composition_app(
+        project_root=Path.cwd()
+    )
 
 
 def _select(docs: dict[str, Any], only: list[str]) -> dict[str, Any]:
     if not only:
         return docs
+    _module_name = importlib.import_module(
+        "sandloom.core.descriptors.module_names"
+    ).module_name
     return {m: d for m, d in docs.items() if m in only or _module_name(m) in only}
 
 
 def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
+    rs = importlib.import_module("sandloom.core.route_snapshots")
     app = _build_app()
     # --write attaches what the modules' tests observed (informational)
     docs = _select(rs.module_route_snapshots(app, observed=write), only)
@@ -80,11 +82,16 @@ def _cmd_snapshot(write: bool, check: bool, only: list[str]) -> int:
 def weakenings(path: Path, doc: dict[str, Any]) -> list[str]:
     """How ``doc`` weakens the committed snapshot at ``path`` (G-ROUTE-04):
     ``sandloom test`` refuses these; ``--write`` approves them, saying so."""
+    _weakenings = importlib.import_module(
+        "sandloom.core.cli.route_weakening"
+    ).weakenings
     current = path.read_text(encoding="utf-8") if path.is_file() else None
-    return _weakenings(current, doc)
+    result: list[str] = _weakenings(current, doc)
+    return result
 
 
 def _cmd_reference(target: Path | None) -> int:
+    rs = importlib.import_module("sandloom.core.route_snapshots")
     text = rs.render_reference(_build_app())
     if target is None:
         sys.stdout.write(text)

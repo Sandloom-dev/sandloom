@@ -156,7 +156,8 @@ async def _request_fingerprint(
         tenant = _tenant_identity(request)
     # Sorting pairs makes semantically identical query strings stable while
     # preserving repeated parameters.
-    query = meteorjson.dumps(sorted(request.query_params.multi_items()))
+    items = request.query_params.multi_items()
+    query = meteorjson.dumps(sorted(items)) if items else b"[]"
     raw = b"|".join(
         [
             request.method.encode(),

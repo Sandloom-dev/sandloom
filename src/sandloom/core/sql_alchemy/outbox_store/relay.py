@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import bindparam, case, or_, select, update
 
 from sandloom.core.contracts.uow import UnitOfWorkContract
 from sandloom.core.eventing.origin import event_origins
@@ -52,6 +52,108 @@ def _claims_batches(session: Any) -> bool:
     if not skips_locked_rows(session):
         return False
     return bool(getattr(session.get_bind().dialect, "update_returning", False))
+
+
+async def _settle_failures(
+    session: Any,
+    table: Any,
+    owned: Callable[..., Any],
+    now: datetime,
+    failures: list[tuple[uuid.UUID, int, str]],
+    *,
+    max_attempts: int,
+    backoff: Callable[[int], float],
+) -> tuple[int, int, list[uuid.UUID], dict[uuid.UUID, datetime | None]]:
+    """Record failed delivery attempts (batched via CASE+RETURNING when possible)."""
+    if not failures:
+        return 0, 0, [], {}
+    prepared: list[tuple[uuid.UUID, bool, datetime | None, str]] = []
+    for message_id, attempts_before, error in failures:
+        attempts = attempts_before + 1
+        is_dead = attempts >= max_attempts
+        delay = 0.0 if is_dead else max(0.0, float(backoff(attempts)))
+        next_at = None if is_dead else now + timedelta(seconds=delay)
+        prepared.append((message_id, is_dead, next_at, error))
+
+    failed = dead = 0
+    dead_ids: list[uuid.UUID] = []
+    due_again: dict[uuid.UUID, datetime | None] = {}
+    can_batch = len(prepared) > 1 and bool(
+        getattr(session.get_bind().dialect, "update_returning", False)
+    )
+    if can_batch:
+        fail_ids = [mid for mid, _, _, _ in prepared]
+        error_whens = [
+            (table.c.id == mid, bindparam(None, err, type_=table.c.last_error.type))
+            for mid, _, _, err in prepared
+        ]
+        dead_whens = [
+            (table.c.id == mid, bindparam(None, now, type_=table.c.dead_at.type))
+            for mid, is_dead, _, _ in prepared
+            if is_dead
+        ]
+        next_at_whens = [
+            (
+                table.c.id == mid,
+                bindparam(None, next_at, type_=table.c.next_attempt_at.type),
+            )
+            for mid, is_dead, next_at, _ in prepared
+            if not is_dead
+        ]
+        dead_at_expr: Any = (
+            None
+            if not dead_whens
+            else (
+                now
+                if len(dead_whens) == len(prepared)
+                else case(*dead_whens, else_=None)
+            )
+        )
+        next_at_expr: Any = (
+            None if not next_at_whens else case(*next_at_whens, else_=None)
+        )
+        result = await session.execute(
+            owned(_any_id(session, table, fail_ids))
+            .values(
+                delivery_attempts=table.c.delivery_attempts + 1,
+                last_error=case(*error_whens),
+                locked_until=None,
+                locked_by=None,
+                dead_at=dead_at_expr,
+                next_attempt_at=next_at_expr,
+            )
+            .returning(table.c.id)
+        )
+        updated_ids = {row[0] for row in result.all()}
+        for message_id, is_dead, next_at, _ in prepared:
+            if message_id in updated_ids:
+                due_again[message_id] = next_at
+                failed += 1
+                if is_dead:
+                    dead += 1
+                    dead_ids.append(message_id)
+            else:
+                due_again[message_id] = None
+        return failed, dead, dead_ids, due_again
+
+    for message_id, is_dead, next_at, error in prepared:
+        result = await session.execute(
+            owned(table.c.id == message_id).values(
+                delivery_attempts=table.c.delivery_attempts + 1,
+                last_error=error,
+                locked_until=None,
+                locked_by=None,
+                dead_at=now if is_dead else None,
+                next_attempt_at=next_at,
+            )
+        )
+        due_again[message_id] = next_at if result.rowcount else None
+        if result.rowcount:
+            failed += 1
+            if is_dead:
+                dead += 1
+                dead_ids.append(message_id)
+    return failed, dead, dead_ids, due_again
 
 
 class _RelayMixin(OutboxStore):
@@ -568,32 +670,15 @@ class _RelayMixin(OutboxStore):
                 )
             )
             delivered = int(result.rowcount or 0)
-        failed = dead = 0
-        dead_ids: list[uuid.UUID] = []
-        # blocking row -> when it is due again (None: dead / not ours, so
-        # whatever it held is simply released)
-        due_again: dict[uuid.UUID, datetime | None] = {}
-        for message_id, attempts_before, error in failures:
-            attempts = attempts_before + 1
-            is_dead = attempts >= max_attempts
-            delay = 0.0 if is_dead else max(0.0, float(backoff(attempts)))
-            next_at = None if is_dead else now + timedelta(seconds=delay)
-            result = await session.execute(
-                owned(table.c.id == message_id).values(
-                    delivery_attempts=table.c.delivery_attempts + 1,
-                    last_error=error,
-                    locked_until=None,
-                    locked_by=None,
-                    dead_at=now if is_dead else None,
-                    next_attempt_at=next_at,
-                )
-            )
-            due_again[message_id] = next_at if result.rowcount else None
-            if result.rowcount:
-                failed += 1
-                if is_dead:
-                    dead += 1
-                    dead_ids.append(message_id)
+        failed, dead, dead_ids, due_again = await _settle_failures(
+            session,
+            table,
+            owned,
+            now,
+            failures,
+            max_attempts=max_attempts,
+            backoff=backoff,
+        )
         if unavailable is not None:
             message_id, error = unavailable
             # No attempt counted: the event is not poison, the broker is down.
@@ -607,16 +692,19 @@ class _RelayMixin(OutboxStore):
                 )
             )
             due_again[message_id] = parked_until if result.rowcount else None
+        held_by_until: dict[datetime, list[uuid.UUID]] = {}
         for row_id, blocker in held or ():
             hold_until = due_again.get(blocker)
             if hold_until is None:
                 released.append(row_id)
                 continue
-            # Unpublished, no attempt counted: due again together with the row
-            # that blocks its channel. The claim orders by emitted_at, so the
-            # blocking (earlier) row is published first.
+            held_by_until.setdefault(hold_until, []).append(row_id)
+        # Unpublished, no attempt counted: due again together with the row
+        # that blocks its channel. The claim orders by emitted_at, so the
+        # blocking (earlier) row is published first.
+        for hold_until, row_ids in held_by_until.items():
             await session.execute(
-                owned(table.c.id == row_id).values(
+                owned(_any_id(session, table, row_ids)).values(
                     locked_until=None, locked_by=None, next_attempt_at=hold_until
                 )
             )

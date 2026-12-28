@@ -16,11 +16,13 @@ body).
 """
 
 import abc
+import asyncio
 import base64
 import hashlib
 import json
 import logging
 import secrets
+import weakref
 from typing import Any
 from urllib.parse import urlencode
 
@@ -35,6 +37,29 @@ logger = logging.getLogger("sandloom_identity.integrations")
 # Bound every outbound SSO call so a hung IdP token endpoint cannot pin a
 # request worker indefinitely (connect 5s, total 10s).
 _SSO_HTTP_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+_SSO_HTTP_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+# Pool one httpx.AsyncClient per running event loop so SSO callbacks (which
+# instantiate OAuthClient per request via OAuthClientFactory) reuse TLS
+# connections without leaking a client bound to a closed loop.
+_shared_http_clients: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, httpx.AsyncClient
+] = weakref.WeakKeyDictionary()
+
+
+def _get_shared_http_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    client = _shared_http_clients.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=_SSO_HTTP_TIMEOUT, limits=_SSO_HTTP_LIMITS)
+        _shared_http_clients[loop] = client
+    return client
+
+
+async def aclose_oauth_http_clients() -> None:
+    """Close the pooled OAuth HTTP client for the current event loop."""
+    client = _shared_http_clients.pop(asyncio.get_running_loop(), None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def make_pkce_pair() -> tuple[str, str]:
@@ -236,6 +261,10 @@ class OAuthClient(abc.ABC):
     #: rejected, so a configured-but-unfinished provider cannot strand a user.
     implemented: bool = True
 
+    def _http_client(self) -> httpx.AsyncClient:
+        """Return the loop-scoped pooled HTTP client for outbound IdP calls."""
+        return _get_shared_http_client()
+
     @abc.abstractmethod
     def get_auth_url(
         self,
@@ -313,38 +342,38 @@ class GoogleOAuthClient(OAuthClient):
         nonce: str | None = None,
     ) -> dict[str, Any]:
         """Exchange authorization code for tokens and user info."""
-        async with httpx.AsyncClient(timeout=_SSO_HTTP_TIMEOUT) as client:
-            token_data = {
-                "code": code,
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "redirect_uri": redirect_uri or self.redirect_uri,
-                "grant_type": "authorization_code",
-            }
-            if code_verifier:
-                token_data["code_verifier"] = code_verifier
+        client = self._http_client()
+        token_data = {
+            "code": code,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "redirect_uri": redirect_uri or self.redirect_uri,
+            "grant_type": "authorization_code",
+        }
+        if code_verifier:
+            token_data["code_verifier"] = code_verifier
 
-            token_response = await client.post(self.token_endpoint, data=token_data)
-            token_response.raise_for_status()
-            tokens = token_response.json()
+        token_response = await client.post(self.token_endpoint, data=token_data)
+        token_response.raise_for_status()
+        tokens = token_response.json()
 
-            userinfo_response = await client.get(
-                self.userinfo_endpoint,
-                headers={"Authorization": f"Bearer {tokens['access_token']}"},
-            )
-            userinfo_response.raise_for_status()
-            user_info = userinfo_response.json()
+        userinfo_response = await client.get(
+            self.userinfo_endpoint,
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        )
+        userinfo_response.raise_for_status()
+        user_info = userinfo_response.json()
 
-            # v2 userinfo uses ``verified_email``; OIDC userinfo ``email_verified``.
-            verified = _truthy(user_info.get("verified_email")) or _truthy(
-                user_info.get("email_verified")
-            )
-            return {
-                "id": str(user_info.get("id") or user_info["sub"]),
-                "email": user_info.get("email"),
-                "email_verified": verified,
-                "name": user_info.get("name"),
-            }
+        # v2 userinfo uses ``verified_email``; OIDC userinfo ``email_verified``.
+        verified = _truthy(user_info.get("verified_email")) or _truthy(
+            user_info.get("email_verified")
+        )
+        return {
+            "id": str(user_info.get("id") or user_info["sub"]),
+            "email": user_info.get("email"),
+            "email_verified": verified,
+            "name": user_info.get("name"),
+        }
 
 
 class GitHubOAuthClient(OAuthClient):
@@ -398,54 +427,52 @@ class GitHubOAuthClient(OAuthClient):
         Only the account's PRIMARY *and* VERIFIED address is used; the public
         profile email is never trusted. Without one, ``email`` is ``None``.
         """
-        async with httpx.AsyncClient(timeout=_SSO_HTTP_TIMEOUT) as client:
-            token_data = {
-                "code": code,
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "redirect_uri": redirect_uri or self.redirect_uri,
-            }
-            if code_verifier:
-                token_data["code_verifier"] = code_verifier
+        client = self._http_client()
+        token_data = {
+            "code": code,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "redirect_uri": redirect_uri or self.redirect_uri,
+        }
+        if code_verifier:
+            token_data["code_verifier"] = code_verifier
 
-            token_response = await client.post(
-                self.token_endpoint,
-                data=token_data,
-                headers={"Accept": "application/json"},
-            )
-            token_response.raise_for_status()
-            tokens = token_response.json()
-            if "access_token" not in tokens:
-                raise ValueError("GitHub token exchange returned no access_token")
+        token_response = await client.post(
+            self.token_endpoint,
+            data=token_data,
+            headers={"Accept": "application/json"},
+        )
+        token_response.raise_for_status()
+        tokens = token_response.json()
+        if "access_token" not in tokens:
+            raise ValueError("GitHub token exchange returned no access_token")
 
-            auth_headers = {
-                "Authorization": f"Bearer {tokens['access_token']}",
-                "Accept": "application/json",
-            }
-            userinfo_response = await client.get(
-                self.userinfo_endpoint, headers=auth_headers
-            )
-            userinfo_response.raise_for_status()
-            user_info = userinfo_response.json()
+        auth_headers = {
+            "Authorization": f"Bearer {tokens['access_token']}",
+            "Accept": "application/json",
+        }
+        userinfo_response = await client.get(
+            self.userinfo_endpoint, headers=auth_headers
+        )
+        userinfo_response.raise_for_status()
+        user_info = userinfo_response.json()
 
-            emails_response = await client.get(
-                self.emails_endpoint, headers=auth_headers
-            )
-            emails_response.raise_for_status()
-            emails = emails_response.json()
+        emails_response = await client.get(self.emails_endpoint, headers=auth_headers)
+        emails_response.raise_for_status()
+        emails = emails_response.json()
 
-            verified_primary: str | None = None
-            for entry in emails if isinstance(emails, list) else []:
-                if entry.get("primary") and entry.get("verified") is True:
-                    verified_primary = entry.get("email")
-                    break
+        verified_primary: str | None = None
+        for entry in emails if isinstance(emails, list) else []:
+            if entry.get("primary") and entry.get("verified") is True:
+                verified_primary = entry.get("email")
+                break
 
-            return {
-                "id": str(user_info["id"]),
-                "email": verified_primary,
-                "email_verified": verified_primary is not None,
-                "name": user_info.get("name"),
-            }
+        return {
+            "id": str(user_info["id"]),
+            "email": verified_primary,
+            "email_verified": verified_primary is not None,
+            "name": user_info.get("name"),
+        }
 
 
 class MicrosoftOAuthClient(OAuthClient):
@@ -510,20 +537,20 @@ class MicrosoftOAuthClient(OAuthClient):
         nonce: str | None = None,
     ) -> dict[str, Any]:
         """Exchange the code and read identity from the id_token."""
-        async with httpx.AsyncClient(timeout=_SSO_HTTP_TIMEOUT) as client:
-            token_data = {
-                "code": code,
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "redirect_uri": redirect_uri or self.redirect_uri,
-                "grant_type": "authorization_code",
-            }
-            if code_verifier:
-                token_data["code_verifier"] = code_verifier
+        client = self._http_client()
+        token_data = {
+            "code": code,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "redirect_uri": redirect_uri or self.redirect_uri,
+            "grant_type": "authorization_code",
+        }
+        if code_verifier:
+            token_data["code_verifier"] = code_verifier
 
-            token_response = await client.post(self.token_endpoint, data=token_data)
-            token_response.raise_for_status()
-            tokens = token_response.json()
+        token_response = await client.post(self.token_endpoint, data=token_data)
+        token_response.raise_for_status()
+        tokens = token_response.json()
 
         id_token = tokens.get("id_token")
         if not id_token:
@@ -593,43 +620,40 @@ class LinkedInOAuthClient(OAuthClient):
         nonce: str | None = None,
     ) -> dict[str, Any]:
         """Exchange authorization code for user info (OIDC userinfo)."""
-        async with httpx.AsyncClient(timeout=_SSO_HTTP_TIMEOUT) as client:
-            token_data = {
-                "code": code,
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "redirect_uri": redirect_uri or self.redirect_uri,
-                "grant_type": "authorization_code",
-            }
+        client = self._http_client()
+        token_data = {
+            "code": code,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "redirect_uri": redirect_uri or self.redirect_uri,
+            "grant_type": "authorization_code",
+        }
 
-            token_response = await client.post(
-                self.token_endpoint,
-                data=token_data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            token_response.raise_for_status()
-            tokens = token_response.json()
+        token_response = await client.post(
+            self.token_endpoint,
+            data=token_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        token_response.raise_for_status()
+        tokens = token_response.json()
 
-            userinfo_response = await client.get(
-                self.userinfo_endpoint,
-                headers={"Authorization": f"Bearer {tokens['access_token']}"},
-            )
-            userinfo_response.raise_for_status()
-            user_info = userinfo_response.json()
+        userinfo_response = await client.get(
+            self.userinfo_endpoint,
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        )
+        userinfo_response.raise_for_status()
+        user_info = userinfo_response.json()
 
-            name = user_info.get("name") or " ".join(
-                p
-                for p in (user_info.get("given_name"), user_info.get("family_name"))
-                if p
-            )
-            email = user_info.get("email")
-            return {
-                "id": str(user_info["sub"]),
-                "email": email,
-                "email_verified": bool(email)
-                and _truthy(user_info.get("email_verified")),
-                "name": name or None,
-            }
+        name = user_info.get("name") or " ".join(
+            p for p in (user_info.get("given_name"), user_info.get("family_name")) if p
+        )
+        email = user_info.get("email")
+        return {
+            "id": str(user_info["sub"]),
+            "email": email,
+            "email_verified": bool(email) and _truthy(user_info.get("email_verified")),
+            "name": name or None,
+        }
 
 
 class TelegramOAuthClient(OAuthClient):

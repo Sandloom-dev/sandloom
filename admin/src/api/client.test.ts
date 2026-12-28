@@ -154,3 +154,75 @@ it('uses a short-lived access-only token until its actual expiry', async () => {
     'Unsupported public API path',
   );
 });
+
+describe('snapshot stability, login profile cache and abort signal', () => {
+  it('returns the same frozen snapshot until session or epoch changes', async () => {
+    const client = identityClient(server());
+    await client.login({ email: 'owner@example.com', password: 'x' });
+    const first = client.snapshot;
+    const second = client.snapshot;
+    expect(first).toBeDefined();
+    expect(second).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first?.roles)).toBe(true);
+    client.clear();
+    expect(client.snapshot).toBeUndefined();
+    await client.login({ email: 'owner@example.com', password: 'x' });
+    expect(client.snapshot).not.toBe(first);
+  });
+
+  it('seeds profile from login, clears on logout, and expires after 60s', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = identityClient(server());
+      await client.login({ email: 'owner@example.com', password: 'x' });
+      const cached = client.peekMe('u1');
+      expect(cached?.data.email).toBe('owner@example.com');
+      expect(client.peekMe('other')).toBeUndefined();
+      vi.advanceTimersByTime(60_000);
+      expect(client.peekMe('u1')).toBeUndefined();
+
+      await client.login({ email: 'owner@example.com', password: 'x' });
+      expect(client.peekMe('u1')?.data.email).toBe('owner@example.com');
+      await client.logout();
+      expect(client.peekMe('u1')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('forwards AbortSignal in me(signal)', async () => {
+    let hold = false;
+    let seenSignal: AbortSignal | undefined;
+    let finish!: (res: Response) => void;
+    const fetcher = vi.fn((path: string, init?: RequestInit) => {
+      if (path === '/auth/login') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ access_token: token('u1'), refresh_token: 'r1', expires_in: 900 }),
+          ),
+        );
+      }
+      if (!hold) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: 'u1', email: 'owner@example.com' })),
+        );
+      }
+      seenSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    }) as unknown as typeof fetch;
+    const client = identityClient(fetcher);
+    await client.login({ email: 'owner@example.com', password: 'x' });
+    hold = true;
+    const controller = new AbortController();
+    const pending = client.me(controller.signal);
+    await Promise.resolve();
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    controller.abort();
+    expect(seenSignal?.aborted).toBe(true);
+    finish(new Response(JSON.stringify({ id: 'u1', email: 'owner@example.com' })));
+    await pending;
+  });
+});

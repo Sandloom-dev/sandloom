@@ -31,20 +31,26 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import json
 import re
 import sys
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sandloom.core.cli._operator import add_operator_arguments, operator_intent
-from sandloom.core.composition import load_composition_core
-from sandloom.core.descriptors import Saga
-from sandloom.core.sagas import ops, runtime_of
-from sandloom.core.sagas.outcomes import remediation
-from sandloom.core.sagas.runtime import SagaRuntime
-from sandloom.core.sql_alchemy.saga_store import InstanceRow, ListFilter
+
+if TYPE_CHECKING:
+    from sandloom.core.descriptors import Saga
+    from sandloom.core.sagas import ops
+    from sandloom.core.sagas.runtime import SagaRuntime
+    from sandloom.core.sql_alchemy.saga_store import InstanceRow
+
+
+def _ops() -> Any:
+    return importlib.import_module("sandloom.core.sagas.ops")
+
 
 _DURATION = re.compile(r"^(\d+)([smhd])$")
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
@@ -86,7 +92,7 @@ def _definition(runtime: SagaRuntime, row: InstanceRow) -> Saga[Any] | None:
 
 
 def _current_step(runtime: SagaRuntime, row: InstanceRow) -> str:
-    step, direction = ops.current_call(_definition(runtime, row), row)
+    step, direction = _ops().current_call(_definition(runtime, row), row)
     return f"{step}:{direction}" if step else "-"
 
 
@@ -106,9 +112,12 @@ def render_list(runtime: SagaRuntime, rows: list[InstanceRow], now: datetime) ->
     return "\n".join(lines)
 
 
-def _filter(args: argparse.Namespace, now: datetime) -> ListFilter:
+def _filter(args: argparse.Namespace, now: datetime) -> Any:
+    list_filter = importlib.import_module(
+        "sandloom.core.sql_alchemy.saga_store"
+    ).ListFilter
     older = parse_duration(args.older_than) if args.older_than else None
-    return ListFilter(
+    return list_filter(
         saga_type=args.type,
         status=tuple(args.status or ()),
         version=args.version,
@@ -120,12 +129,13 @@ def _filter(args: argparse.Namespace, now: datetime) -> ListFilter:
 
 
 async def _list(runtime: SagaRuntime, args: argparse.Namespace) -> list[InstanceRow]:
+    ops_mod = _ops()
     now = runtime.now()
     flt = _filter(args, now)
     databases = [args.database] if args.database else runtime.registry.databases()
     rows: list[InstanceRow] = []
     for database in databases:
-        rows += await ops.list_instances(
+        rows += await ops_mod.list_instances(
             runtime, database, flt, operator=args.operator or ""
         )
     return sorted(rows, key=lambda r: r.created_at)
@@ -172,6 +182,9 @@ def render_show(row: InstanceRow, steps: list[dict[str, Any]]) -> str:
     ]
     lines += [_step_line(s) for s in steps]
     if row.status == "parked":
+        remediation = importlib.import_module(
+            "sandloom.core.sagas.outcomes"
+        ).remediation
         lines.append(f"  why parked: {row.park_reason}")
         lines.append(f"  next:       {remediation(row.park_reason)}")
         lines.append(
@@ -192,10 +205,12 @@ def _json_row(row: InstanceRow) -> dict[str, Any]:
 # entry point
 # --------------------------------------------------------------------------- #
 def _intent(args: argparse.Namespace) -> ops.OperatorIntent:
+    ops_mod = _ops()
     intent = operator_intent(args)
-    return ops.OperatorIntent(
+    result: ops.OperatorIntent = ops_mod.OperatorIntent(
         apply=intent.apply, operator=intent.operator, reason=intent.reason
     )
+    return result
 
 
 def _print_result(result: ops.OperationResult) -> None:
@@ -207,6 +222,7 @@ def _print_result(result: ops.OperationResult) -> None:
 
 
 async def _dispatch(runtime: SagaRuntime, args: argparse.Namespace) -> int:
+    ops_mod = _ops()
     if args.command == "list":
         rows = await _list(runtime, args)
         if args.json:
@@ -215,7 +231,7 @@ async def _dispatch(runtime: SagaRuntime, args: argparse.Namespace) -> int:
             print(render_list(runtime, rows, runtime.now()))
         return 0
     if args.command == "show":
-        row, steps = await ops.show_instance(
+        row, steps = await ops_mod.show_instance(
             runtime, args.saga_type, args.saga_id, operator=args.operator or ""
         )
         if args.json:
@@ -229,11 +245,11 @@ async def _dispatch(runtime: SagaRuntime, args: argparse.Namespace) -> int:
         return 0
     intent = _intent(args)
     if args.command == "retry":
-        result = await ops.retry(runtime, args.saga_type, args.saga_id, intent)
+        result = await ops_mod.retry(runtime, args.saga_type, args.saga_id, intent)
     elif args.command == "park":
-        result = await ops.park(runtime, args.saga_type, args.saga_id, intent)
+        result = await ops_mod.park(runtime, args.saga_type, args.saga_id, intent)
     else:
-        result = await ops.resolve(
+        result = await ops_mod.resolve(
             runtime, args.saga_type, args.saga_id, args.step, args.as_, intent
         )
     _print_result(result)
@@ -283,9 +299,10 @@ def build_parser() -> argparse.ArgumentParser:
 async def run_command(argv: list[str], runtime: SagaRuntime) -> int:
     """Parse and run one command against ``runtime`` (exit code; tests)."""
     args = build_parser().parse_args(argv)
+    saga_op_error = _ops().SagaOperationError
     try:
         return await _dispatch(runtime, args)
-    except ops.SagaOperationError as exc:
+    except saga_op_error as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
@@ -293,6 +310,10 @@ async def run_command(argv: list[str], runtime: SagaRuntime) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     build_parser().parse_args(args)  # usage errors before the app is built
+    load_composition_core = importlib.import_module(
+        "sandloom.core.composition"
+    ).load_composition_core
+    runtime_of = importlib.import_module("sandloom.core.sagas").runtime_of
     return asyncio.run(run_command(args, runtime_of(load_composition_core())))
 
 

@@ -27,10 +27,12 @@ from sandloom.core.config.settings import settings
 _tracing_initialized = False
 _tracing_enabled = False
 _provider: Any = None
+_trace_mod: Any = None
+_tracer: Any = None
 
 
 def init_tracing() -> None:
-    global _tracing_initialized, _tracing_enabled, _provider
+    global _tracing_initialized, _tracing_enabled, _provider, _trace_mod, _tracer
     if _tracing_initialized:
         return
     _tracing_initialized = True
@@ -38,6 +40,8 @@ def init_tracing() -> None:
     endpoint = settings.tracing_url
     if not endpoint:
         _tracing_enabled = False
+        _trace_mod = None
+        _tracer = None
         return
     try:
         # Optional imports
@@ -70,19 +74,25 @@ def init_tracing() -> None:
         provider.add_span_processor(BatchSpanProcessor(span_exporter))
         trace.set_tracer_provider(provider)
         _provider = provider
+        _trace_mod = trace
+        _tracer = trace.get_tracer("sandloom.core")
         _tracing_enabled = True
     except Exception:
         logging.getLogger(__name__).warning(
             "Tracing initialization failed; tracing is disabled", exc_info=True
         )
         _tracing_enabled = False
+        _trace_mod = None
+        _tracer = None
 
 
 def shutdown_tracing() -> None:
     """Flush and close only the provider created by this integration, once."""
-    global _provider, _tracing_enabled
+    global _provider, _tracing_enabled, _trace_mod, _tracer
     provider, _provider = _provider, None
     _tracing_enabled = False
+    _trace_mod = None
+    _tracer = None
     if provider is not None:
         try:
             provider.shutdown()
@@ -104,12 +114,17 @@ def start_span(name: str) -> Iterator[object]:
         yield None
         return
     try:
-        from opentelemetry import trace  # noqa: PLC0415 - optional: optional dependency, imported only when present
+        tracer = _tracer
+        if tracer is None:
+            trace_mod = _trace_mod
+            if trace_mod is None:
+                from opentelemetry import trace  # noqa: PLC0415 - optional: optional dependency, imported only when present
+
+                trace_mod = trace
+            tracer = trace_mod.get_tracer("sandloom.core")
 
         stack = ExitStack()
-        span = stack.enter_context(
-            trace.get_tracer("sandloom.core").start_as_current_span(name)
-        )
+        span = stack.enter_context(tracer.start_as_current_span(name))
     except Exception:  # noqa: BLE001 - tracing must never break the caller
         yield None
         return
@@ -122,9 +137,13 @@ def get_current_trace_id() -> str | None:  # pragma: no cover - lightweight
     if not _tracing_enabled:
         return None
     try:
-        from opentelemetry import trace  # noqa: PLC0415 - optional: optional dependency, imported only when present
+        trace_mod = _trace_mod
+        if trace_mod is None:
+            from opentelemetry import trace  # noqa: PLC0415 - optional: optional dependency, imported only when present
 
-        span = trace.get_current_span()
+            trace_mod = trace
+
+        span = trace_mod.get_current_span()
         ctx = span.get_span_context()
         trace_val = getattr(ctx, "trace_id", 0)
         try:

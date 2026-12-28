@@ -103,6 +103,8 @@ def fake_otel(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
     monkeypatch.setattr(tracing, "_tracing_initialized", False)
     monkeypatch.setattr(tracing, "_tracing_enabled", False)
     monkeypatch.setattr(tracing, "_provider", None)
+    monkeypatch.setattr(tracing, "_trace_mod", None)
+    monkeypatch.setattr(tracing, "_tracer", None)
     monkeypatch.setattr(settings, "otel_exporter_otlp_protocol", "grpc")
     return rec
 
