@@ -207,8 +207,18 @@ export class ApiClient {
       });
       return;
     }
+    const rolesOwner = this.auth.roles_owner;
+    let roles: string[];
+    try {
+      roles = claims(restored.access, rolesOwner).roles;
+    } catch {
+      quietly(() => {
+        storage.removeItem(SESSION_KEY);
+      });
+      return;
+    }
     this.generation++;
-    this.session = { ...restored, roles: claims(restored.access, this.auth.roles_owner).roles };
+    this.session = { ...restored, roles };
     this.changed();
   }
   private persist() {

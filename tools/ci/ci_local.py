@@ -517,8 +517,8 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:admin-ui": "2381440aadc9830d",
     "ci.yml:dependency-review": "2b19360e2aa6b603",
     "ci.yml:ci-required": "2f64e441c11407a6",
-    "docs.yml:build": "339b44c753baded2",
-    "architecture-check.yml:check": "879b74a6461b16fe",
+    "docs.yml:build": "bb676cddff2387ef",
+    "architecture-check.yml:check": "db0bbdfb0a5e7463",
 }
 
 # `uses:` actions and how they map locally (action name without @version).
