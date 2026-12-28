@@ -117,7 +117,7 @@ def _env_for_url(url: str) -> dict[str, str]:
 )
 def test_a_url_that_can_connect_to_itself_is_found(url: str, risky: bool) -> None:
     found = session_checks.self_connecting_urls(_env_for_url(url))
-    assert (len(found) == 1) is risky, found
+    assert len(found) == (1 if risky else 0), found
 
 
 def test_an_infra_url_that_can_connect_to_itself_is_found_and_named() -> None:
