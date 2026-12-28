@@ -35,6 +35,7 @@ from sandloom.core.cli import add, generated
 from sandloom.core.cli.project import generate_project
 from sandloom.core.observability import log_level as _log_level
 from sandloom.core.sql_alchemy.base import Base as _Base
+from sandloom.core.sql_alchemy.base import base_mappers as _base_mappers
 from sandloom.core.testing.connections import apply_test_pool_profile
 from sandloom.core.testing.workers import apply_test_overrides
 from sandloom.core.tests._root_support import redis_free_infra_env
@@ -83,17 +84,17 @@ def set_redis_free_infra_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(key, value)
 
 
-def _snapshot_sqlalchemy_state() -> tuple[set[str], set[str], set[Any]]:
+def _snapshot_sqlalchemy_state() -> tuple[set[str], set[str], frozenset[Any]]:
     return (
         set(_Base.metadata.tables),
         set(_Base.registry._class_registry),
-        set(_Base.registry.mappers),
+        _base_mappers(_Base),
     )
 
 
-def _restore_sqlalchemy_state(saved: tuple[set[str], set[str], set[Any]]) -> None:
+def _restore_sqlalchemy_state(saved: tuple[set[str], set[str], frozenset[Any]]) -> None:
     saved_tables, saved_registry, saved_mappers = saved
-    for mapper in list(_Base.registry.mappers):
+    for mapper in _base_mappers(_Base):
         if mapper not in saved_mappers:
             _Base.registry._dispose_manager_and_mapper(mapper.class_manager)
     for name in list(_Base.metadata.tables):
