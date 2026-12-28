@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
@@ -77,11 +78,11 @@ async def run_startup(core: CoreFacade) -> None:  # noqa: C901
                 if _start_span is not None:
                     with _start_span(f"startup:{group_name}:{t_name}"):
                         res = task()
-                        if asyncio.iscoroutine(res):
+                        if inspect.isawaitable(res):
                             await asyncio.wait_for(res, timeout=timeout)
                 else:
                     res = task()
-                    if asyncio.iscoroutine(res):
+                    if inspect.isawaitable(res):
                         await asyncio.wait_for(res, timeout=timeout)
             except TimeoutError as exc:  # pragma: no cover
                 logger.error(
@@ -143,14 +144,14 @@ async def run_shutdown(core: CoreFacade, *, deadline: float | None = None) -> No
             if _start_span is not None:
                 with _start_span(f"shutdown:{t_name}"):
                     res = task()
-                    if asyncio.iscoroutine(res):
+                    if inspect.isawaitable(res):
                         await asyncio.wait_for(res, timeout=task_timeout)
             else:
                 res = task()
-                if asyncio.iscoroutine(res):
+                if inspect.isawaitable(res):
                     await asyncio.wait_for(res, timeout=task_timeout)
         except TimeoutError:  # pragma: no cover
-            logger.error("Shutdown task timeout (%s) > %ss", t_name, timeout)
+            logger.error("Shutdown task timeout (%s) > %ss", t_name, task_timeout)
             _inc_metric(core, "shutdown_task_timeouts")
         except asyncio.CancelledError:  # pragma: no cover
             logger.warning("Shutdown task cancelled (%s)", t_name)

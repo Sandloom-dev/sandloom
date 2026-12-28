@@ -257,3 +257,52 @@ def test_entry_point_enumeration_failure_during_name_resolution_fails_closed(
     core = CoreFacade(app=FastAPI())
     with pytest.raises(plugin_loader.ModuleLoadError, match="metadata unreadable"):
         plugin_loader._load_with_summary(core, [], enforce_bindings=False)
+
+
+class _CustomAwaitable:
+    def __init__(self, on_await: object) -> None:
+        self._on_await = on_await
+
+    def __await__(self):  # type: ignore[no-untyped-def]
+        async def _inner() -> None:
+            if callable(self._on_await):
+                self._on_await()
+
+        return _inner().__await__()
+
+
+@pytest.mark.asyncio
+async def test_startup_and_shutdown_await_custom_awaitables() -> None:
+    from sandloom.core.lifecycle import run_shutdown
+
+    events: list[str] = []
+    core = CoreFacade(app=FastAPI())
+    core.add_startup_task(lambda: _CustomAwaitable(lambda: events.append("up")))
+    core.add_shutdown_task(lambda: _CustomAwaitable(lambda: events.append("down")))
+    await run_startup(core)
+    await run_shutdown(core)
+    assert events == ["up", "down"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_timeout_logs_effective_task_timeout(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from sandloom.core.lifecycle import run_shutdown
+
+    monkeypatch.setattr(settings, "shutdown_task_timeout_seconds", 30.0, raising=False)
+    core = CoreFacade(app=FastAPI())
+
+    async def slow() -> None:
+        await asyncio.sleep(5)
+
+    core.add_shutdown_task(slow)
+    deadline = asyncio.get_running_loop().time() + 0.05
+    with caplog.at_level(logging.ERROR, logger="sandloom.core.lifecycle"):
+        await run_shutdown(core, deadline=deadline)
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1
+    assert "30.0s" not in messages[0]
+    assert "Shutdown task timeout (slow) >" in messages[0]

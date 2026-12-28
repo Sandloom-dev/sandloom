@@ -307,3 +307,83 @@ def test_deferred_sql_uses_its_own_runtime_scope(tmp_path: Path) -> None:
         "    return run\n"
     )
     assert analyzers.find_unsafe_tenant_sql(source) == []
+
+
+def _mini_rules(tmp_path: Path):
+    from sandloom.core.archcheck.manifest import ArchRules
+
+    src = tmp_path / "src"
+    mod = src / "acme" / "modules" / "orders"
+    mod.mkdir(parents=True)
+    (mod / "__init__.py").write_text("")
+    return (
+        ArchRules(
+            root=tmp_path,
+            source_root=src,
+            modules_path=src / "acme" / "modules",
+            modules_package="acme.modules",
+            public_api={"sandloom.sdk"},
+            shared_api=set(),
+        ),
+        mod,
+    )
+
+
+def test_syntax_errors_reported_in_schema_orm_imports_and_db_dependency_scope(
+    tmp_path: Path,
+) -> None:
+    from sandloom.core.archcheck.runner import run_checks
+
+    rules, mod = _mini_rules(tmp_path)
+    (mod / "schemas.py").write_text("def broken(:\n")
+    (mod / "api.py").write_text("async def handler(:\n")
+    found = run_checks(rules, only=["schema-orm-imports", "db-dependency-scope"])
+    by_rule = {v.rule: v.message for v in found}
+    assert "syntax error" in by_rule["schema-orm-imports"]
+    assert "syntax error" in by_rule["db-dependency-scope"]
+
+
+def test_duplicate_import_unwaived_line_not_hidden_by_later_waiver(
+    tmp_path: Path,
+) -> None:
+    from sandloom.core.archcheck.runner import run_checks
+
+    rules, mod = _mini_rules(tmp_path)
+    (mod / "svc.py").write_text(
+        "from sandloom.core.config import settings\n"
+        "from sandloom.core.config import settings  # sandloom: allow framework-imports reviewed\n"
+    )
+    found = run_checks(rules, only=["framework-imports"])
+    assert [v.line for v in found] == [1]
+
+
+def test_event_schema_channels_handles_syntax_error_in_events_file(
+    tmp_path: Path,
+) -> None:
+    from sandloom.core.archcheck.module_rules import (
+        _declared_schema_channels,
+        find_unregistered_event_channels,
+    )
+
+    mod = tmp_path / "orders"
+    mod.mkdir()
+    events = mod / "events.py"
+    events.write_text("EVENT_SCHEMAS = {\n")
+    assert _declared_schema_channels(mod) is None
+    assert find_unregistered_event_channels(mod, [events]) == []
+
+
+def test_beginner_tier_ignores_sandloom_sdk_prefix_lookalikes(
+    tmp_path: Path,
+) -> None:
+    from sandloom.core.archcheck.api10_rules import find_beginner_tier_problems
+
+    file_path = tmp_path / "svc.py"
+    file_path.write_text(
+        "from sandloom.sdk_extra import Helper\n"
+        "from sandloom.sdk.web import DbSession\n"
+    )
+    found = find_beginner_tier_problems(file_path, {"sandloom.sdk.web": set()})
+    assert len(found) == 1
+    assert "DbSession" in found[0]
+    assert "sandloom.sdk_extra" not in found[0]

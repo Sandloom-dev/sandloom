@@ -1089,10 +1089,11 @@ def find_beginner_tier_problems(
             continue
         module = ""
         advanced: list[str] = []
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
-            "sandloom.sdk"
+        if isinstance(node, ast.ImportFrom) and (
+            (mod_name := node.module or "") == "sandloom.sdk"
+            or mod_name.startswith("sandloom.sdk.")
         ):
-            module = node.module or ""
+            module = mod_name
             allowed = beginner.get(module, set()) | later_here(module)
             advanced = [a.name for a in node.names if a.name not in allowed]
         elif isinstance(node, ast.Import):

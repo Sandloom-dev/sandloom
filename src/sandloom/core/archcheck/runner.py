@@ -441,13 +441,14 @@ def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
                 Violation("framework-imports", file, f"syntax error: {exc}")
             )
             continue
-        import_lines = {
-            imported: line
-            for line, imported, _text in az.import_refs(
-                tree,
-                list(file.relative_to(rules.source_root).parts[:-1]),
-            )
-        }
+        import_lines: dict[str, list[int]] = {}
+        for line, imported, _text in az.import_refs(
+            tree,
+            list(file.relative_to(rules.source_root).parts[:-1]),
+        ):
+            lines = import_lines.setdefault(imported, [])
+            if line not in lines:
+                lines.append(line)
         if in_kernel:
             if rules.layers_enabled:
                 violations += _layer_violations(rules, file, rel, imports)
@@ -464,57 +465,59 @@ def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
         for line, module, _text in reads:
             if module not in imports:
                 imports.append(module)
-                import_lines[module] = line
+                import_lines[module] = [line]
                 read_only[module] = " via sys.modules"
+            elif module in read_only:
+                lines = import_lines.setdefault(module, [])
+                if line not in lines:
+                    lines.append(line)
         for imp in imports:
-            found = _installed_module_violation(
-                imp, installed, file, import_lines.get(imp, 1)
-            )
-            if found is not None and not _is_allowed(rel, imp, rules.allowlist):
-                violations.append(found)
             via = read_only.get(imp, "")
-            if imp == "sandloom.core" or imp.startswith("sandloom.core."):
-                if not _covered(imp, rules.public_api) and not _is_allowed(
-                    rel, imp, rules.allowlist
+            for line in import_lines.get(imp, [1]):
+                found = _installed_module_violation(imp, installed, file, line)
+                if found is not None and not _is_allowed(rel, imp, rules.allowlist):
+                    violations.append(found)
+                if imp == "sandloom.core" or imp.startswith("sandloom.core."):
+                    if not _covered(imp, rules.public_api) and not _is_allowed(
+                        rel, imp, rules.allowlist
+                    ):
+                        violations.append(
+                            Violation(
+                                "framework-imports",
+                                file,
+                                f"Line {line}: {imp}{via} "
+                                "(non_public_api: not in public_api)",
+                            )
+                        )
+                elif (
+                    not rules.is_framework_tree
+                    and imp.startswith("sandloom.")
+                    and not _covered(imp, rules.shared_api)
+                    and not _covered(imp, rules.public_api)
+                    and not (own_prefix and _covered(imp, [own_prefix]))
+                    and not _is_allowed(rel, imp, rules.allowlist)
                 ):
                     violations.append(
                         Violation(
                             "framework-imports",
                             file,
-                            f"Line {import_lines.get(imp, 1)}: {imp}{via} "
-                            "(non_public_api: not in public_api)",
+                            f"Line {line}: {imp}{via} "
+                            "(framework_module: only the public API and "
+                            f"{', '.join(sorted(rules.shared_api))} may be imported)",
                         )
                     )
-            elif (
-                not rules.is_framework_tree
-                and imp.startswith("sandloom.")
-                and not _covered(imp, rules.shared_api)
-                and not _covered(imp, rules.public_api)
-                and not (own_prefix and _covered(imp, [own_prefix]))
-                and not _is_allowed(rel, imp, rules.allowlist)
-            ):
-                violations.append(
-                    Violation(
-                        "framework-imports",
-                        file,
-                        f"Line {import_lines.get(imp, 1)}: {imp}{via} "
-                        "(framework_module: only the public API and "
-                        f"{', '.join(sorted(rules.shared_api))} may be imported)",
+                if (
+                    rules.forbidden_patterns
+                    and _matches_any(imp, rules.forbidden_patterns)
+                    and not _is_allowed(rel, imp, rules.allowlist)
+                ):
+                    violations.append(
+                        Violation(
+                            "framework-imports",
+                            file,
+                            f"Line {line}: {imp}{via} (forbidden_pattern)",
+                        )
                     )
-                )
-            if (
-                rules.forbidden_patterns
-                and _matches_any(imp, rules.forbidden_patterns)
-                and not _is_allowed(rel, imp, rules.allowlist)
-            ):
-                violations.append(
-                    Violation(
-                        "framework-imports",
-                        file,
-                        f"Line {import_lines.get(imp, 1)}: {imp}{via} "
-                        "(forbidden_pattern)",
-                    )
-                )
     return violations
 
 
@@ -664,10 +667,14 @@ def run_checks(  # noqa: C901
             violations += check_portable_sql(rules, module)
         if "schema-orm-imports" in selected:
             for py in iter_schema_files(rules, module):
-                violations += [
-                    Violation("schema-orm-imports", py, d)
-                    for d in az.find_schema_orm_imports(py)
-                ]
+                try:
+                    found = az.find_schema_orm_imports(py)
+                except SyntaxError as exc:
+                    violations.append(
+                        Violation("schema-orm-imports", py, f"syntax error: {exc}")
+                    )
+                    continue
+                violations += [Violation("schema-orm-imports", py, d) for d in found]
     return [_unwaivable_note(v) for v in violations if not _waived(v)]
 
 
@@ -745,7 +752,8 @@ def _module_level_checks(
         for py in files:
             try:
                 found = mr.find_unscoped_db_dependencies(py)
-            except SyntaxError:
+            except SyntaxError as exc:
+                out.append(Violation("db-dependency-scope", py, f"syntax error: {exc}"))
                 continue
             out += [Violation("db-dependency-scope", py, d) for d in found]
     return out

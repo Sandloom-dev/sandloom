@@ -50,3 +50,42 @@ def test_methods_union_required_or_and_the_declared_reason_kept(
     # a saga calling the whole contract (methods=()) widens to all methods
     out = _merge(monkeypatch, [declared], [Req("b.x.v1", required=False)])
     assert out == [Req("b.x.v1", required=False, reason="quota", methods=())]
+
+
+def test_entry_point_loader_merges_saga_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from sandloom.core.descriptors import ModuleDescriptor, ModuleLoadSummary
+    from sandloom.core.facade import CoreFacade
+
+    class _Module:
+        __name__ = "sandloom_ep_saga"
+
+        @staticmethod
+        def register(_api: Any) -> ModuleDescriptor:
+            return ModuleDescriptor(name="ep_saga", version="1.0.0")
+
+    class _EP:
+        name = "ep_saga"
+        value = "sandloom_ep_saga:register"
+
+        def load(self) -> object:
+            return _Module
+
+    class _EntryPoints:
+        def select(self, group: str) -> list[object]:
+            return [_EP()] if group == "sandloom.modules" else []
+
+    monkeypatch.setattr(loader.metadata, "entry_points", lambda: _EntryPoints())
+    monkeypatch.setattr(
+        loader,
+        "pending_saga_requirements",
+        lambda _api: [Req("billing.charge.v1", methods=("refund",))],
+    )
+    core = CoreFacade(app=FastAPI())
+    summary = ModuleLoadSummary(explicit=[])
+    loader._load_entry_points(core, summary)
+    assert [d.name for d in summary.loaded] == ["ep_saga"]
+    assert summary.loaded[0].consumes == [Req("billing.charge.v1", methods=("refund",))]

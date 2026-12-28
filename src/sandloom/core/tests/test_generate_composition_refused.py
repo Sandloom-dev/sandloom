@@ -92,3 +92,61 @@ def test_generate_on_the_lean_composition_refuses_a_driverless_instance_for_real
     assert "the composition cannot be built" in run.stdout
     assert "INFRA['cache']['default'] needs a 'driver'" in run.stdout
     assert "Traceback" not in run.stderr
+
+
+def test_generate_rolls_back_pre_written_files_on_config_or_name_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from types import SimpleNamespace
+
+    from sandloom.core.cli.project import generate_project
+
+    generate_project("probe", tmp_path, sample_module="gadgets")
+    root = tmp_path / "probe"
+    shared_dir = root / "probe" / "shared"
+    new_dir = shared_dir / "contracts" / "new_pkg"
+    shared_stub = new_dir / "sample_v1.py"
+    stub_item = SimpleNamespace(
+        path=shared_stub,
+        content='"""generated"""\n',
+        code="SANDLOOM-T007",
+        problems=[],
+        stale=True,
+        remove=False,
+    )
+    monkeypatch.setattr(generated, "_application_stubs", lambda _rules: [stub_item])
+
+    def refuse_infra(*, project_root: Path) -> object:
+        raise InfraConfigError("INFRA['cache']['default'] needs a 'driver'")
+
+    monkeypatch.setattr(generated, "load_composition_app", refuse_infra)
+    assert generated.main(["--root", str(root)]) == 2
+    out = capsys.readouterr().out
+    assert "the composition cannot be built" in out
+    assert "wrote " not in out
+    assert not shared_stub.exists()
+    assert not new_dir.exists()
+
+    # Existing stale file is restored on unknown-name refusal.
+    shared_stub.parent.mkdir(parents=True, exist_ok=True)
+    shared_stub.write_text("# original\n", encoding="utf-8")
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            app_manifest=SimpleNamespace(modules=[]), core=SimpleNamespace()
+        )
+    )
+    monkeypatch.setattr(
+        generated, "load_composition_app", lambda *, project_root: fake_app
+    )
+    monkeypatch.setattr(
+        generated,
+        "_unknown_names",
+        lambda _a, _m, _d: "--draft names no module, contract or event: ghost.v1",
+    )
+    assert generated.main(["--root", str(root), "--draft", "ghost.v1"]) == 2
+    out = capsys.readouterr().out
+    assert "ghost.v1" in out
+    assert "wrote " not in out
+    assert shared_stub.read_text(encoding="utf-8") == "# original\n"

@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime as _dt
 import decimal
 import importlib
@@ -1732,6 +1733,101 @@ def _unknown_names(app: Any, modules: list[str], drafts: list[str]) -> str | Non
     return None
 
 
+def _capture_pre(
+    items: Iterable[Generated], shared_dir: Path | None
+) -> tuple[dict[Path, bytes | None], list[Path]]:
+    """Snapshot files and missing parent directories touched by pre-generation
+    so a failed composition/validation leaves the working tree clean."""
+    saved: dict[Path, bytes | None] = {}
+    created_dirs: list[Path] = []
+    for item in items:
+        if not item.stale:
+            continue
+        parent = item.path.parent
+        ancestor = parent
+        missing: list[Path] = []
+        while not ancestor.exists():
+            missing.append(ancestor)
+            ancestor = ancestor.parent
+        for directory in reversed(missing):
+            if directory not in created_dirs:
+                created_dirs.append(directory)
+        if item.path not in saved:
+            saved[item.path] = item.path.read_bytes() if item.path.is_file() else None
+        if not item.remove and item.path.suffix == ".py":
+            for package in (parent,) if shared_dir is None else (shared_dir, parent):
+                init = package / "__init__.py"
+                if init not in saved and not init.exists():
+                    saved[init] = None
+    return saved, created_dirs
+
+
+def _restore_pre(
+    snapshot: tuple[dict[Path, bytes | None], list[Path]] | None,
+) -> None:
+    if snapshot is None:
+        return
+    saved, created_dirs = snapshot
+    for path, content in saved.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    for directory in reversed(created_dirs):
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+
+
+def _load_validated_app(
+    rules: ArchRules,
+    pre_stale: list[Generated],
+    *,
+    write_pre: bool,
+    modules: list[str],
+    drafts: list[str],
+) -> tuple[Any, bool] | None:
+    """Write ``pre_stale`` for composition (ADR-0013 decision 2), boot the
+    app and validate requested names; roll back ``pre_stale`` on any refusal
+    or exception so failed runs leave the tree clean."""
+    pre_snapshot: tuple[dict[Path, bytes | None], list[Path]] | None = None
+    if write_pre and pre_stale:
+        pre_snapshot = _capture_pre(pre_stale, rules.shared_dir)
+        for item in pre_stale:
+            if item.remove:
+                item.path.unlink()
+            else:
+                _write(item, rules.shared_dir)
+        importlib.invalidate_caches()  # the loader must see the new files
+    try:
+        app = load_composition_app(project_root=rules.root)
+    except InfraConfigError as exc:
+        # The composition cannot be built from this INFRA (an instance that
+        # names a url and no driver, the composition selecting none): a
+        # configuration to fix, not a crash.
+        _restore_pre(pre_snapshot)
+        importlib.invalidate_caches()
+        print(f"sandloom generate: the composition cannot be built: {exc}")
+        return None
+    except BaseException:
+        _restore_pre(pre_snapshot)
+        importlib.invalidate_caches()
+        raise
+    refusal = _unknown_names(app, modules, drafts)
+    if refusal:
+        _restore_pre(pre_snapshot)
+        importlib.invalidate_caches()
+        print(f"sandloom generate: {refusal}")
+        return None
+    if pre_snapshot is not None:
+        for item in pre_stale:
+            if item.remove:
+                print(f"removed {_shown(item.path, rules.root)} ({item.reason})")
+            else:
+                print(f"wrote {_shown(item.path, rules.root)}")
+    return app, pre_snapshot is not None
+
+
 def _after_new_major(code: int, name: str | None) -> int:
     """``--new-major`` copied ``name`` before the checks ran: when they refuse,
     say that the copy stays in the source and what comes next."""
@@ -1812,24 +1908,18 @@ def main(argv: list[str] | None = None) -> int:
         return apply(
             pre, write=not args.check, shared_dir=rules.shared_dir, root=rules.root
         )
-    if not args.check and any(f.stale for f in pre):
-        # Written before composition: a module may import a copy it has
-        # not generated yet (ADR-0013 decision 2).
-        apply(pre, write=True, shared_dir=rules.shared_dir, root=rules.root)
-        importlib.invalidate_caches()  # the loader must see the new files
+    loaded = _load_validated_app(
+        rules,
+        [f for f in pre if f.stale],
+        write_pre=not args.check,
+        modules=args.modules,
+        drafts=args.draft,
+    )
+    if loaded is None:
+        return 2
+    app, wrote_pre = loaded
+    if wrote_pre:
         before = _inspection_generation.capture(rules)
-    try:
-        app = load_composition_app(project_root=rules.root)
-    except InfraConfigError as exc:
-        # The composition cannot be built from this INFRA (an instance that
-        # names a url and no driver, the composition selecting none): a
-        # configuration to fix, not a crash.
-        print(f"sandloom generate: the composition cannot be built: {exc}")
-        return 2
-    refusal = _unknown_names(app, args.modules, args.draft)
-    if refusal:
-        print(f"sandloom generate: {refusal}")
-        return 2
     consumed_only = not rules.top_level_modules
     files = plan(
         app,
