@@ -559,6 +559,40 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          uv run --no-sync python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
+
       - name: Install the PostgreSQL 16 client (slow lanes)
         # The real pg_dump -> pg_restore round trip of `sandloom backup verify`
         # (test_backup_pg_dump_roundtrip.py::test_real_pg_dump_round_trip, slow) needs a
@@ -716,12 +750,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
-      redis:
-        image: redis:7
-        ports:
-          - 6380:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start Redis with enough databases for every xdist worker
+        working-directory: .
+        run: |
+          docker run -d --name redis -p 6380:6379 redis:7 \
+            redis-server --databases 256 --save "" --appendonly no
+          for _ in $(seq 1 30); do
+            docker exec redis redis-cli ping | grep -q PONG && break
+            sleep 1
+          done
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -739,6 +779,40 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen
+
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          uv run --no-sync python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
 
       - name: In-process suite, serial, shuffled
         # Child-process-only probes cannot leak runtime globals into this
@@ -842,6 +916,40 @@ jobs:
             -r "$RUNNER_TEMP/dev-requirements.txt"
           .venv-kernel/bin/python tools/ci/no_batteries.py install
           .venv-kernel/bin/python tools/ci/no_batteries.py check
+
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          .venv-kernel/bin/python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
 
       - name: Kernel suites and the replaceability fixtures
         # Deselected here, each run whole by a job that needs no kernel venv:
@@ -953,6 +1061,40 @@ jobs:
             -r "$RUNNER_TEMP/dev-requirements.txt"
           .venv-kernel/bin/python tools/ci/no_batteries.py install
           .venv-kernel/bin/python tools/ci/no_batteries.py check
+
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          .venv-kernel/bin/python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
 
       - name: The kernel without Redis (no client, no driver package) runs its suites
         # ADR-0016: the kernel wheel names no Redis. This step uninstalls the
@@ -1091,6 +1233,40 @@ jobs:
           uv sync --frozen --group packaging
           uv build packages/sandloom-redis --out-dir "$RUNNER_TEMP/redis-dist"
           uv pip install --reinstall --no-deps "$RUNNER_TEMP"/redis-dist/*.whl
+
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          uv run --no-sync python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
 
       - name: Driver package style
         run: |
@@ -1451,12 +1627,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
-      redis:
-        image: redis:7
-        ports:
-          - 6380:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start Redis with enough databases for every xdist worker
+        working-directory: .
+        run: |
+          docker run -d --name redis -p 6380:6379 redis:7 \
+            redis-server --databases 256 --save "" --appendonly no
+          for _ in $(seq 1 30); do
+            docker exec redis redis-cli ping | grep -q PONG && break
+            sleep 1
+          done
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1474,6 +1656,40 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen
+
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          uv run --no-sync python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
 
       - name: Benchmark lock and Cachegrind export
         run: uv run --frozen python tools/checks/check_benchmark_dependencies.py

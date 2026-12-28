@@ -205,6 +205,29 @@ def _is_worker_copy(name: str, base: str) -> bool:
     return name == base or name.startswith(f"{base}_gw")
 
 
+def _disable_sqlite_sync(dbapi_connection: Any, _connection_record: Any) -> None:
+    """Disable fsync waits on disposable file-backed SQLite test databases (S3)."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA synchronous = OFF")
+    finally:
+        cursor.close()
+
+
+def _build_test_engine(url: str) -> AsyncEngine:
+    engine = build_disposable_engine(
+        url, pool_size=TEST_ENGINE_POOL_SIZE, max_overflow=TEST_ENGINE_MAX_OVERFLOW
+    )
+    parsed = make_url(url)
+    if parsed.get_backend_name() == "sqlite" and parsed.database not in (
+        None,
+        "",
+        ":memory:",
+    ):
+        event.listen(engine.sync_engine, "connect", _disable_sqlite_sync)
+    return engine
+
+
 @asynccontextmanager
 async def open_test_engine(
     database_url: str | None = None, *, metadata: MetaData | None = None
@@ -232,9 +255,7 @@ async def open_test_engine(
         # rows, durable consumers claim inbox rows.
         metadata = Base.metadata
 
-    engine = build_disposable_engine(
-        url, pool_size=TEST_ENGINE_POOL_SIZE, max_overflow=TEST_ENGINE_MAX_OVERFLOW
-    )
+    engine = _build_test_engine(url)
     try:
         await reset_schema(engine, metadata)
         # a test's own sessions (SQLite: begun at their first write, so a
@@ -333,11 +354,7 @@ class LoopEngines:
         key = (url, id(metadata))
         engine = self._engines.get(key)
         if engine is None:
-            engine = build_disposable_engine(
-                url,
-                pool_size=TEST_ENGINE_POOL_SIZE,
-                max_overflow=TEST_ENGINE_MAX_OVERFLOW,
-            )
+            engine = _build_test_engine(url)
             self.watch(engine)
             self._engines[key] = engine
             self._callers[key] = schema_reset_for(engine).caller_engine(engine)
