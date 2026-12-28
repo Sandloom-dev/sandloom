@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, String
+from sqlalchemy import BigInteger, DateTime, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sandloom.core.sql_alchemy.base import Base
@@ -22,6 +22,7 @@ from sandloom.core.sql_alchemy.base import Base
 
 class InfraLease(Base):
     __tablename__ = "infra_lease"
+    __table_args__ = (Index("ix_infra_lease_fence", "fence"),)
 
     name: Mapped[str] = mapped_column(String(255), primary_key=True)
     #: A diagnostic label of the holder (``<host>:<pid>``).

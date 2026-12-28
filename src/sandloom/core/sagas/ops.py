@@ -184,6 +184,8 @@ async def _mutate_locked(
             raise _DryRun(result)
         row.version += 1
         row.updated_at = runtime.now()
+        row.claimed_until = None
+        row.claim_token = None
         await _store.update_instance(cts.session, row)
         write_audit(
             cts.session,
