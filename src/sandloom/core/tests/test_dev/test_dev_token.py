@@ -569,7 +569,25 @@ def test_the_user_is_the_one_asked_for(checkout: Path, environ: dict[str, str]) 
     assert UUID(_decode(ctx.out.getvalue())["sub"]) == user
 
 
-def test_quiet_prints_the_token_only(checkout: Path, environ: dict[str, str]) -> None:
+def test_quiet_prints_the_token_only(
+    checkout: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = jwt.encode(
+        {"sub": str(token.DEV_USER_ID), "token_type": "access"},
+        SECRET,
+        algorithm="HS256",
+    )
+    payload = json.dumps({"token": sample, "summary": "summary line", "notes": []})
+    monkeypatch.setattr(
+        token._process,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0] if args else [],
+            0,
+            f"{token.SENTINEL}{payload}\n",
+            "",
+        ),
+    )
     ctx = _ctx(checkout, environ)
     token.run(ctx, token.Request(quiet=True))
     assert _decode(ctx.out.getvalue())["token_type"] == "access"
@@ -780,9 +798,18 @@ def test_a_crashing_app_names_the_exit_code_and_echoes_nothing(
 
 
 def test_debug_shows_the_last_error_line_without_any_url(
-    checkout: Path, environ: dict[str, str]
+    checkout: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _app(checkout, _LEAKY)
+    monkeypatch.setattr(
+        token._process,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0] if args else [],
+            1,
+            "",
+            "RuntimeError: cannot reach redis://app:s3cretpw@cache.internal:6379/0\n",
+        ),
+    )
     with pytest.raises(commands.DevError) as refused:
         token.run(_ctx(checkout, environ, verbose=True), token.Request())
     message = str(refused.value)
@@ -793,7 +820,13 @@ def test_debug_shows_the_last_error_line_without_any_url(
 def test_a_child_that_answers_nothing_is_refused(
     checkout: Path, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(token, "SENTINEL", "OTHER:")
+    monkeypatch.setattr(
+        token._process,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0] if args else [], 0, "unrelated output\n", ""
+        ),
+    )
     with pytest.raises(commands.DevError, match="printed no answer"):
         token.run(_ctx(checkout, environ), token.Request())
 

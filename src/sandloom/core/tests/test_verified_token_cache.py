@@ -11,9 +11,11 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 import jwt
+import jwt.api_jwt
 import pytest
 
 from sandloom.core.auth import tokens
@@ -26,10 +28,12 @@ _KIT = {"cpv": TEST_CPV, "claims_sources": [TEST_AUTHORITY]}
 
 _SECRET = "9f3b7c1e5a2d4f6b8c0e1a3d5f7b9c2e4a6d8f0b1c3e5a7d9f2b4c6e8a0d1f3b"
 _OTHER = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+_FIXED_NOW = 1_760_000_000.0
 
 
 @pytest.fixture(autouse=True)
 def _hs256(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    _clock(monkeypatch, 0)
     monkeypatch.setattr(settings, "jwt_algorithm", "HS256")
     monkeypatch.setattr(settings, "jwt_secret", _SECRET)
     monkeypatch.setattr(settings, "jwt_previous_secrets", [])
@@ -43,7 +47,7 @@ def _hs256(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 def _token(secret: str = _SECRET, **claims: Any) -> str:
-    now = int(time.time())
+    now = int(_FIXED_NOW)
     body: dict[str, Any] = {
         "sub": str(uuid.uuid4()),
         "token_type": "access",
@@ -56,11 +60,16 @@ def _token(secret: str = _SECRET, **claims: Any) -> str:
     return jwt.encode({k: v for k, v in body.items() if v is not None}, secret)
 
 
-_REAL_TIME = time.time
-
-
 def _clock(monkeypatch: pytest.MonkeyPatch, offset: float) -> None:
-    monkeypatch.setattr(time, "time", lambda: _REAL_TIME() + offset)
+    instant = _FIXED_NOW + offset
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime.fromtimestamp(instant, tz=tz)
+
+    monkeypatch.setattr(time, "time", lambda: instant)
+    monkeypatch.setattr(jwt.api_jwt, "datetime", _FixedDateTime)
 
 
 def test_a_hit_skips_verification_and_returns_fresh_claims(

@@ -229,10 +229,21 @@ def test_concurrent_first_calls_agree_on_the_machine_id(
         spawn.Process(target=_first_machine_id, args=(str(home), str(out)))
         for out in outs
     ]
-    for proc in procs:
-        proc.start()
-    for proc in procs:
-        proc.join(30)
+    try:
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(30)
+            assert not proc.is_alive(), "machine_id worker hung"
+            assert proc.exitcode == 0
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(5)
     ids = {out.read_text() for out in outs}
     assert len(ids) == 1
     assert (home / "machine-id").read_text().strip() == ids.pop()
@@ -353,27 +364,56 @@ def test_up_reregisters_the_ports_after_an_adopted_move(
 # --------------------------------------------------------------------------- #
 
 
-def _hold(path: str, log: str, label: str, seconds: float) -> None:
+def _hold(
+    path: str, log: str, label: str, seconds: float, acquired: Any = None
+) -> None:
     with locks.FileLock(Path(path), out=io.StringIO(), poll=0.05):
         with open(log, "a") as handle:
             handle.write(f"{label} start\n")
+        if acquired is not None:
+            acquired.set()
         time.sleep(seconds)
         with open(log, "a") as handle:
             handle.write(f"{label} end\n")
 
 
+class _TriggerStream(io.StringIO):
+    """Signals ``event`` the moment ``needle`` is written."""
+
+    def __init__(self, needle: str, event: threading.Event) -> None:
+        super().__init__()
+        self._needle = needle
+        self._event = event
+
+    def write(self, text: str) -> int:
+        written = super().write(text)
+        if self._needle in self.getvalue():
+            self._event.set()
+        return written
+
+
 def test_two_processes_are_serialised_by_the_lock(tmp_path: Path) -> None:
     lock, log = tmp_path / "dev.lock", tmp_path / "log"
     spawn = multiprocessing.get_context("spawn")
-    first = spawn.Process(target=_hold, args=(str(lock), str(log), "a", 1.0))
-    first.start()
-    deadline = time.monotonic() + 30
-    while not log.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    second = spawn.Process(target=_hold, args=(str(lock), str(log), "b", 0.1))
-    second.start()
-    first.join(30)
-    second.join(30)
+    acquired = spawn.Event()
+    first = spawn.Process(target=_hold, args=(str(lock), str(log), "a", 0.5, acquired))
+    second = spawn.Process(target=_hold, args=(str(lock), str(log), "b", 0.05))
+    try:
+        first.start()
+        assert acquired.wait(30), "first lock holder did not acquire"
+        second.start()
+        first.join(30)
+        second.join(30)
+        assert not first.is_alive() and first.exitcode == 0
+        assert not second.is_alive() and second.exitcode == 0
+    finally:
+        for proc in (first, second):
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(5)
     assert log.read_text().splitlines() == ["a start", "a end", "b start", "b end"]
 
 
@@ -389,12 +429,14 @@ def test_a_waiter_names_the_holder_then_proceeds(tmp_path: Path) -> None:
 
     thread = threading.Thread(target=hold)
     thread.start()
-    holding.wait(10)
-    out = io.StringIO()
-    threading.Timer(0.5, release.set).start()
-    with locks.FileLock(lock, out=out, poll=0.05):
-        pass
-    thread.join(10)
+    try:
+        assert holding.wait(10)
+        out = _TriggerStream("waiting for", release)
+        with locks.FileLock(lock, out=out, poll=0.05):
+            pass
+    finally:
+        release.set()
+        thread.join(10)
     assert "sandloom dev up" in out.getvalue()
     assert str(os.getpid()) in out.getvalue()
 
@@ -475,10 +517,13 @@ def test_a_second_up_waits_for_the_first(
 
     thread = threading.Thread(target=first)
     thread.start()
-    holding.wait(10)
-    threading.Timer(0.5, release.set).start()
-    assert commands.up(ctx, commands.UpOptions(pull=False)) == 0
-    thread.join(10)
+    try:
+        assert holding.wait(10)
+        ctx.err = _TriggerStream("waiting for another `sandloom dev up`", release)
+        assert commands.up(ctx, commands.UpOptions(pull=False)) == 0
+    finally:
+        release.set()
+        thread.join(10)
     assert calls == ["first done", "finish"]
     assert "waiting for another `sandloom dev up`" in _text(ctx.err)
 
@@ -2107,6 +2152,7 @@ def test_dev_run_with_reload_says_that_only_the_web_process_reloads(
     assert "reloads the web process only" in reloading
 
 
+@pytest.mark.subprocess_probe
 def test_the_background_processes_are_the_sandloom_commands_of_this_interpreter(
     repo: Path,
 ) -> None:
