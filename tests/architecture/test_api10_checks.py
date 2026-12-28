@@ -7,6 +7,7 @@ pending-until-unplanned gate, the tree-wide view check).
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import textwrap
 from collections.abc import Iterator
@@ -194,6 +195,15 @@ def test_c022_hand_rolled_authority_routes(atoms_on_path: Path) -> None:
     assert all("Depends(sensitive(" not in h for h in hits)
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@functools.cache
+def _api10_tree_findings(manifest: str) -> tuple[object, ...]:
+    path = _REPO_ROOT / manifest
+    return tuple(run_checks(load_rules(path), only=set(API10_RULES), pending=True))
+
+
 @pytest.mark.parametrize(
     "manifest",
     [
@@ -208,20 +218,24 @@ def test_the_trees_pass_the_10_checks_once_unplanned(manifest: str) -> None:
     """Clearing ``planned`` for SANDLOOM-C021…C027 (a WS-A one-line change each)
     activates the rules in ``sandloom check``; the framework tree and the examples
     then report warnings and notes only, so un-planning breaks no gate."""
-    path = Path(__file__).resolve().parents[2] / manifest
+    path = _REPO_ROOT / manifest
     if not path.is_file():
         pytest.skip(f"{manifest} not in this checkout")
-    found = run_checks(load_rules(path), only=set(API10_RULES), pending=True)
-    errors = [f"{v.location()}: {v.message}" for v in found if v.severity == "error"]
+    found = _api10_tree_findings(manifest)
+    errors = [f"{v.location()}: {v.message}" for v in found if v.severity == "error"]  # type: ignore[attr-defined]
     assert errors == []
 
 
 def test_c022_bundled_operations_have_no_unreviewed_sensitive_effects() -> None:
     """Built-in authority operations declare risk; the shared revocation
     mechanism has one local, reasoned waiver rather than a blanket exclusion."""
-    rules = load_rules(Path(__file__).resolve().parents[2] / "architecture_rules.yml")
-    found = run_checks(rules, only=["untagged-sensitive"], pending=True)
-    assert not found, [f"{v.location()}: {v.message}" for v in found]
+    rules = load_rules(_REPO_ROOT / "architecture_rules.yml")
+    found = [
+        v
+        for v in _api10_tree_findings("architecture_rules.yml")
+        if v.rule == "untagged-sensitive"  # type: ignore[attr-defined]
+    ]
+    assert not found, [f"{v.location()}: {v.message}" for v in found]  # type: ignore[attr-defined]
     session_helper = rules.modules_path / "sandloom_identity" / "sessions.py"
     raw_hits = a10.find_untagged_sensitive(session_helper)
     assert len(raw_hits) == 1

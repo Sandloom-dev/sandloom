@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import io
 import json
@@ -534,7 +535,8 @@ def test_the_selected_steps_keep_the_order_of_the_table() -> None:
     assert names == [s.name for s in hook.STEPS if s.name in names]
 
 
-def _ci_filter(name: str) -> set[str]:
+@functools.cache
+def _ci_filters() -> dict[str, set[str]]:
     import yaml
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
@@ -545,7 +547,11 @@ def _ci_filter(name: str) -> set[str]:
         "DOCS_PATHS and BACKEND_PATHS of .claude/hooks/task_done_checks.py "
         "follow its filters, update them with the rename"
     )
-    return set(yaml.safe_load(filters[0])[name])
+    return {k: set(v) for k, v in yaml.safe_load(filters[0]).items()}
+
+
+def _ci_filter(name: str) -> set[str]:
+    return _ci_filters()[name]
 
 
 def test_the_docs_paths_are_the_docs_filter_of_ci() -> None:
@@ -800,10 +806,11 @@ def test_a_step_past_its_timeout_is_killed_with_its_children(tmp_path: Path) -> 
 
 
 def test_a_descendant_that_left_the_group_cannot_hold_the_timeout_hostage(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A setsid descendant keeps the output pipe open past the group kill: the
     timeout is still reported, after the short drain, not when it exits."""
+    monkeypatch.setattr(hook, "_DRAIN_SECONDS", 0.5)
     pid_file = tmp_path / "pid"
     escaped = (
         "import os, time; os.setsid(); "
@@ -813,7 +820,9 @@ def test_a_descendant_that_left_the_group_cannot_hold_the_timeout_hostage(
     started = time.monotonic()
     try:
         with pytest.raises(hook.subprocess.TimeoutExpired):
-            hook._run_bounded(["sh", "-c", script], str(tmp_path), dict(os.environ), 2)
+            hook._run_bounded(
+                ["sh", "-c", script], str(tmp_path), dict(os.environ), 1.0
+            )
         elapsed = time.monotonic() - started
         assert elapsed < 15
     finally:
