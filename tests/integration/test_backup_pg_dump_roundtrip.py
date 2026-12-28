@@ -7,12 +7,13 @@ PostgreSQL server and client binary (``SANDLOOM_TEST_PG_CLIENT`` and
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shlex
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
@@ -26,9 +27,9 @@ from sandloom.core.testing import reload_test_env
 from sandloom.core.testing.migrations import (
     migrate_module,
     run_sql,
-    temporary_database,
     upgrade_core_chain,
 )
+from sandloom.core.testing.template_db import cloned_database
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -61,6 +62,24 @@ def _server_url() -> str:
     return url
 
 
+def _sync_url(url: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit(parts._replace(scheme="postgresql", query=""))
+
+
+def _schema_key(identity_revision: str = "head") -> str:
+    digest = hashlib.sha256(f"identity:{identity_revision}\0".encode())
+    for label, location, _table in CHAINS:
+        root = Path(location)
+        digest.update(f"{label}\0".encode())
+        for path in sorted(root.rglob("*.py")):
+            digest.update(path.relative_to(root).as_posix().encode())
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def _migrate(url: str, identity_revision: str = "head") -> None:
     upgrade_core_chain(url)
     migrate_module(url, "sandloom_identity", identity_revision)
@@ -71,8 +90,13 @@ def test_real_pg_dump_round_trip(tmp_path: Path) -> None:
     client_url = os.getenv("SANDLOOM_TEST_PG_CLIENT_URL")
     if not client or not client_url:
         pytest.skip("SANDLOOM_TEST_PG_CLIENT / SANDLOOM_TEST_PG_CLIENT_URL not set")
-    with temporary_database(_server_url()) as source:
-        _migrate(source)
+    server_url = _server_url()
+    with cloned_database(
+        _sync_url(server_url),
+        schema_key=_schema_key(),
+        init_fn=_migrate,
+        prefix="sandloom_backup_tpl",
+    ) as source:
         run_sql(
             source,
             "INSERT INTO users (id, email, full_name, is_active, is_superuser, "
@@ -91,7 +115,7 @@ def test_real_pg_dump_round_trip(tmp_path: Path) -> None:
             )
     report = verify_dump(
         dump,
-        server_url=_server_url(),
+        server_url=server_url,
         chains=CHAINS,
         restorer=command_restorer(
             pg_restore=f"{client} pg_restore", restore_url=client_url

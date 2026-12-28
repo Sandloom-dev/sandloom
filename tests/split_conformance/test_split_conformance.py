@@ -17,7 +17,8 @@ non-empty subset ``S`` of the shipped modules ``{identity, tenancy, billing}``
 ``S = {identity, tenancy, billing}`` is the monolith itself. Deployments are
 shared across cases: a split ``{X} | rest`` serves variant (a) of both ``{X}``
 and its complement, so the matrix runs 15 deployments (21 uvicorn processes)
-once per session on databases cloned from one template (``reset_schema`` +
+once per session on databases cloned from one template
+(``sandloom.core.testing.template_db``: advisory-locked template +
 ``CREATE DATABASE ... TEMPLATE``) — in WAVES that each stay within
 :data:`CONNECTION_BUDGET` PostgreSQL connections (every pool of every process
 at its maximum + the script's own SQL), so one run never takes more than that
@@ -40,6 +41,7 @@ Skips without PostgreSQL / Redis — unless ``SANDLOOM_E2E_REQUIRED=1`` (CI).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -49,7 +51,8 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
@@ -60,6 +63,7 @@ import jwt
 import pytest
 
 from sandloom.core import rpc_binding
+from sandloom.core.migrations.migrations import core_chain_dir
 from sandloom.core.rpc import outbound as rpc_outbound
 from sandloom.core.rpc import wire as rpc_wire
 from sandloom.core.signing_keys import (
@@ -84,6 +88,11 @@ from sandloom.core.testing.served import (
     SpawnedServerError,
     probe,
     spawn_served,
+)
+from sandloom.core.testing.template_db import (
+    clone_from_template,
+    drop_database_safe,
+    ensure_template_database,
 )
 from sandloom.sdk.testing import resolved_cache_url
 
@@ -216,25 +225,58 @@ def _db_url(base: str, name: str) -> str:
     return urlparse(base)._replace(path=f"/{name}").geturl()
 
 
-async def _create_template(base_url: str, template: str) -> None:
+_EXTENSIONS = ("citext", "uuid-ossp")
+_SEED_STATEMENTS: tuple[tuple[str, dict[str, Any]], ...] = (
+    (
+        "INSERT INTO billing_products (id, name, type, is_active) "
+        "VALUES (1, 'Pro', 'subscription', true)",
+        {},
+    ),
+    (
+        "INSERT INTO billing_prices (id, product_id, amount, currency, "
+        "recurring_interval, stripe_price_id) "
+        "VALUES (1, 1, 1000, 'usd', 'month', 'price_conf_pro')",
+        {},
+    ),
+    (
+        "INSERT INTO billing_reconciler_runs (name, finished_at, runs) "
+        "VALUES ('reconcile_operation_intents', clock_timestamp(), 1)",
+        {},
+    ),
+)
+
+
+def _template_schema_key() -> str:
+    """Fingerprint of extensions, modules, migration files, and seed rows."""
+    digest = hashlib.sha256()
+    digest.update(json.dumps({"modules": ALL, "extensions": _EXTENSIONS}).encode())
+    digest.update(b"\0")
+    digest.update(json.dumps(_SEED_STATEMENTS).encode())
+    digest.update(b"\0")
+    chain_dirs: Sequence[Path] = [
+        core_chain_dir(),
+        *(BACKEND / "src" / mod / "migrations" for mod in ALL),
+    ]
+    for root in chain_dirs:
+        if not root.is_dir():
+            digest.update(f"missing:{root}\0".encode())
+            continue
+        for path in sorted(root.rglob("*.py")):
+            digest.update(path.relative_to(root).as_posix().encode())
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+async def _create_extensions(url: str) -> None:
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    admin = create_async_engine(
-        _db_url(base_url, "postgres"), isolation_level="AUTOCOMMIT"
-    )
-    try:
-        async with admin.connect() as conn:
-            await conn.execute(
-                text(f'DROP DATABASE IF EXISTS "{template}" WITH (FORCE)')
-            )
-            await conn.execute(text(f'CREATE DATABASE "{template}"'))
-    finally:
-        await admin.dispose()
-    engine = create_async_engine(_db_url(base_url, template))
+    engine = create_async_engine(url)
     try:
         async with engine.begin() as conn:
-            for ext in ("citext", "uuid-ossp"):
+            for ext in _EXTENSIONS:
                 await conn.execute(text(f'CREATE EXTENSION IF NOT EXISTS "{ext}"'))
     finally:
         await engine.dispose()
@@ -268,64 +310,26 @@ def _migrate_template(base: dict[str, str], url: str) -> None:
 
 async def _seed_template(url: str) -> None:
     """One subscription plan (price id 1) in every billing database."""
-    await _sql_many(
-        url,
-        [
-            (
-                "INSERT INTO billing_products (id, name, type, is_active) "
-                "VALUES (1, 'Pro', 'subscription', true)",
-                {},
-            ),
-            (
-                "INSERT INTO billing_prices (id, product_id, amount, currency, "
-                "recurring_interval, stripe_price_id) "
-                "VALUES (1, 1, 1000, 'usd', 'month', 'price_conf_pro')",
-                {},
-            ),
-            (
-                "INSERT INTO billing_reconciler_runs (name, finished_at, runs) "
-                "VALUES ('reconcile_operation_intents', clock_timestamp(), 1)",
-                {},
-            ),
-        ],
-    )
+    await _sql_many(url, list(_SEED_STATEMENTS))
 
 
-async def _clone_databases(base_url: str, template: str, names: list[str]) -> None:
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    admin = create_async_engine(
-        _db_url(base_url, "postgres"), isolation_level="AUTOCOMMIT"
-    )
+def _clone_databases(base_url: str, template: str, names: list[str]) -> None:
+    cloned: list[str] = []
     try:
-        async with admin.connect() as conn:
-            for name in names:
-                await conn.execute(
-                    text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-                )
-                await conn.execute(
-                    text(f'CREATE DATABASE "{name}" TEMPLATE "{template}"')
-                )
-    finally:
-        await admin.dispose()
+        for name in names:
+            drop_database_safe(base_url, name)
+            clone_from_template(base_url, template, name)
+            cloned.append(name)
+    except BaseException:
+        for name in cloned:
+            with suppress(Exception):
+                drop_database_safe(base_url, name)
+        raise
 
 
-async def _drop_databases(base_url: str, names: list[str]) -> None:
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    admin = create_async_engine(
-        _db_url(base_url, "postgres"), isolation_level="AUTOCOMMIT"
-    )
-    try:
-        async with admin.connect() as conn:
-            for name in names:
-                await conn.execute(
-                    text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-                )
-    finally:
-        await admin.dispose()
+def _drop_databases(base_url: str, names: list[str]) -> None:
+    for name in names:
+        drop_database_safe(base_url, name)
 
 
 async def _sql_many(url: str, statements: list[tuple[str, dict[str, Any]]]) -> None:
@@ -1445,7 +1449,7 @@ def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Matrix]:
         _unavailable(f"Redis unavailable at {urlparse(cache_url).netloc}")
 
     base_name = urlparse(db_url).path.lstrip("/") or "sandloom_test"
-    template = f"{base_name}_conf_tpl"
+    template_prefix = f"{base_name}_conf_tpl"
     deployments: dict[str, Deployment] = {}
     for i, (name, groups) in enumerate(_deployment_plan().items()):
         procs = [
@@ -1456,11 +1460,20 @@ def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Matrix]:
     for proc in deployments[FAULT_DEPLOYMENT].procs:
         proc.extra_env["CONF_FAULT_INJECTION"] = "1"
     db_names = [p.db_name for d in deployments.values() for p in d.procs]
+
+    def _init_template(template_url: str) -> None:
+        asyncio.run(_create_extensions(template_url))
+        _migrate_template(base, template_url)
+        asyncio.run(_seed_template(template_url))
+
     try:
-        asyncio.run(_create_template(db_url, template))
-        _migrate_template(base, _db_url(db_url, template))
-        asyncio.run(_seed_template(_db_url(db_url, template)))
-        asyncio.run(_clone_databases(db_url, template, db_names))
+        template = ensure_template_database(
+            db_url,
+            schema_key=_template_schema_key(),
+            init_fn=_init_template,
+            prefix=template_prefix,
+        )
+        _clone_databases(db_url, template, db_names)
     except Exception as exc:  # noqa: BLE001 - no CREATEDB privilege etc.
         _unavailable(f"cannot create conformance databases: {exc}")
 
@@ -1554,7 +1567,7 @@ def matrix(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Matrix]:
     finally:
         _stop_procs(all_procs)
         _cleanup_streams(cache_url, f"conf-{RUN}-")
-        asyncio.run(_drop_databases(db_url, [*db_names, template]))
+        _drop_databases(db_url, db_names)
 
 
 # ---------------------------------------------------------------------------
