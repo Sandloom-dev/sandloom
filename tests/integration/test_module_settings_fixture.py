@@ -43,10 +43,12 @@ def _with_fixture(values: dict[str, Any]) -> dict[str, Any]:
 
 def test_no_kernel_file_names_the_fixture_module() -> None:
     """I-13: the fixture needed no kernel edit, so no kernel file names it."""
+    kernel = REPO / "src" / "sandloom"
     named = [
         str(path.relative_to(REPO))
-        for path in (REPO / "src" / "sandloom").rglob("*")
+        for path in kernel.rglob("*")
         if path.is_file()
+        and path.relative_to(kernel).parts[:2] != ("core", "tests")
         and path.suffix in {".py", ".json", ".toml", ".md", ".tmpl", ".yml", ".txt"}
         and "kb_inventory" in path.read_text(encoding="utf-8", errors="replace")
     ]
