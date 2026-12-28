@@ -139,7 +139,10 @@ async def test_hashed_assets_come_precompressed(client: AsyncClient) -> None:
             f"/admin/{asset}", headers={"Accept-Encoding": f"{coding}, deflate"}
         )
         assert response.headers["content-encoding"] == coding
-        assert response.headers["vary"] == "Accept-Encoding"
+        # Starlette >=1.11 CORSMiddleware appends Origin to Vary alongside Accept-Encoding.
+        vary = {t.strip() for t in response.headers["vary"].split(",") if t.strip()}
+        assert "Accept-Encoding" in vary
+        assert vary <= {"Accept-Encoding", "Origin"}
         assert "javascript" in response.headers["content-type"]
         assert "immutable" in response.headers["cache-control"]
         assert int(response.headers["content-length"]) < len(plain.content) / 2
