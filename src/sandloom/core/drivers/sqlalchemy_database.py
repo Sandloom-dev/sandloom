@@ -327,6 +327,8 @@ class SQLAlchemyDatabaseProvider(DatabaseProvider):
         self._contract_read_factory: Callable[[], UnitOfWorkContract] | bool | None = (
             False
         )
+        #: Dedicated single-connection engine for readiness probes (lazy).
+        self._probe_engine: AsyncEngine | None = None
 
     @property
     def engine(self) -> AsyncEngine:
@@ -567,30 +569,56 @@ class SQLAlchemyDatabaseProvider(DatabaseProvider):
             ]
         return present, problems
 
-    async def health(self) -> HealthResult:
-        # Readiness must not queue behind saturated application requests.
-        # NullPool bounds this probe to one short-lived connection, separate
-        # from both request and contract pool capacity.
-        connect_args = dbapi_adapter_of(self._engine).connect_args(
-            connect_timeout=min(
+    def _get_probe_engine(self) -> AsyncEngine:
+        if self._probe_engine is None:
+            timeout = min(
                 settings.db_connect_timeout_seconds,
                 settings.health_check_timeout_seconds,
-            ),
-            server_settings={},
-        )
-        engine = create_async_engine(
-            self._engine.url, poolclass=NullPool, connect_args=connect_args
-        )
+            )
+            connect_args = dbapi_adapter_of(self._engine).connect_args(
+                connect_timeout=timeout,
+                server_settings={},
+            )
+            pool_kw: dict[str, Any] = {}
+            if dialect_name(self._engine) != "sqlite":
+                pool_kw = {
+                    "pool_size": 1,
+                    "max_overflow": 0,
+                    "pool_recycle": 1800,
+                    "pool_use_lifo": True,
+                    "pool_pre_ping": False,
+                    "pool_timeout": timeout,
+                }
+            engine = create_async_engine(
+                self._engine.url, connect_args=connect_args, **pool_kw
+            )
+            install_idle_ping(engine, -1.0)
+            self._probe_engine = engine
+        return self._probe_engine
+
+    async def health(self) -> HealthResult:
+        # Readiness must not queue behind saturated application requests.
+        # A dedicated cached pool_size=1 engine isolates probes from request
+        # and contract pools without paying TCP/TLS/SCRAM churn per probe.
         try:
+            engine = self._get_probe_engine()
             async with asyncio.timeout(settings.health_check_timeout_seconds):
-                async with engine.connect() as conn:
-                    await conn.execute(text("SELECT 1"))
+                for attempt in range(2):
+                    try:
+                        async with engine.connect() as conn:
+                            await conn.execute(text("SELECT 1"))
+                        break
+                    except exc.DBAPIError as err:
+                        if attempt == 0 and (
+                            isinstance(err, exc.DisconnectionError)
+                            or err.connection_invalidated
+                        ):
+                            continue
+                        raise
             return HealthResult(status="ok")
-        except Exception as exc:  # noqa: BLE001 - any failure is a failed probe
+        except Exception as exc_err:  # noqa: BLE001 - any failure is a failed probe
             # The type only: a driver error text can carry the URL (spec 2.4).
-            return HealthResult(status="fail", details=health_failure_details(exc))
-        finally:
-            await engine.dispose()
+            return HealthResult(status="fail", details=health_failure_details(exc_err))
 
     async def isolation_identity(self) -> str | None:
         """``sqlalchemy:<sha256 of the store the URL names, 16 hex>``: never
@@ -605,11 +633,14 @@ class SQLAlchemyDatabaseProvider(DatabaseProvider):
         """Return this provider's pooled connections, keeping its engines
         (test seam: pooled asyncpg connections belong to the loop that opened
         them, see :func:`release_default_pools`)."""
-        for engine in (self._engine, self._contract_engine):
+        for engine in (self._engine, self._contract_engine, self._probe_engine):
             if engine is not None:
                 await engine.dispose()
 
     async def aclose(self) -> None:
+        if self._probe_engine is not None:
+            probe_engine, self._probe_engine = self._probe_engine, None
+            await probe_engine.dispose()
         if self._owns_engine:
             await _dispose_system_engine(self.name)
             await self._engine.dispose()
@@ -945,6 +976,8 @@ def build_disposable_engine(
 #: off-limits to business modules — the ``infra-imports`` architecture rule).
 _system_urls: dict[str, str] = {}
 _system_engines: dict[str, AsyncEngine] = {}
+_system_sessionmakers: dict[str, async_sessionmaker[AsyncSession]] = {}
+_stale_system_engines: dict[str, list[AsyncEngine]] = {}
 
 
 class SystemChannelUnavailable(TenantRLSConfigError):
@@ -984,14 +1017,21 @@ def _validated_rls_options(
     return opts.model_copy(update={"system_url": system_url})
 
 
+def _stash_system_engine(name: str) -> None:
+    _system_sessionmakers.pop(name, None)
+    old = _system_engines.pop(name, None)
+    if old is not None:
+        _stale_system_engines.setdefault(name, []).append(old)
+
+
 def _register_system_channel(name: str, opts: SQLAlchemyDatabaseOptions) -> None:
     if opts.tenant_rls and opts.system_url:
         if _system_urls.get(name) != opts.system_url:
             _system_urls[name] = opts.system_url
-            _system_engines.pop(name, None)
+            _stash_system_engine(name)
     else:
         _system_urls.pop(name, None)
-        _system_engines.pop(name, None)
+        _stash_system_engine(name)
 
 
 def system_channel_configured(name: str = DEFAULT_INSTANCE) -> bool:
@@ -1019,37 +1059,26 @@ def get_system_engine(name: str = DEFAULT_INSTANCE) -> AsyncEngine:
         )
     engine = _system_engines.get(name)
     if engine is None:
-        engine = create_async_engine(
-            url,
-            future=True,
-            echo=False,
-            pool_pre_ping=True,
-            pool_recycle=1800,
-            pool_size=2,
-            max_overflow=2,
-            pool_timeout=settings.db_pool_timeout,
-            connect_args=_dbapi(url).connect_args(
-                connect_timeout=settings.db_connect_timeout_seconds,
-                server_settings={},
-            ),
-        )
-        install_reconnect_backoff(
-            engine,
-            base=settings.db_reconnect_base_seconds,
-            cap=settings.db_reconnect_max_seconds,
-            wait_timeout=settings.db_pool_timeout,
-        )
-        install_dead_connection_handling(engine)
-        install_write_admission(engine)
+        engine = _pooled_engine(url, pool_size=2, max_overflow=2)
         install_tenant_rls(engine, system=True)
         _system_engines[name] = engine
+        _system_sessionmakers[name] = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            sync_session_class=KernelSession,
+            expire_on_commit=False,
+        )
     return engine
 
 
 async def _dispose_system_engine(name: str) -> None:
+    _system_sessionmakers.pop(name, None)
+    engines: list[AsyncEngine] = _stale_system_engines.pop(name, [])
     engine = _system_engines.pop(name, None)
     if engine is not None:
-        await engine.dispose()
+        engines.append(engine)
+    for eng in engines:
+        await eng.dispose()
 
 
 def create_sqlalchemy_database(cfg: InstanceConfig) -> SQLAlchemyDatabaseProvider:

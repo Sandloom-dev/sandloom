@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -30,14 +31,15 @@ _AUDIT_FIELDS = (
     "request_id",
     "trace_id",
 )
+_AUDIT_COLUMNS = tuple(getattr(AuditLogEntry, name) for name in _AUDIT_FIELDS)
 
 
-def _audit_row(row: Any) -> dict[str, Any]:
+def _audit_row(row: Mapping[Any, Any]) -> dict[str, Any]:
     """Sanitized audit metadata; free-form ``data`` is never published."""
-    item = {name: getattr(row, name) for name in _AUDIT_FIELDS}
+    item = dict(row)
     # The legacy audit column stores naive UTC. Publish an explicit offset so an
     # operator's browser cannot interpret it as local time.
-    occurred = row.occurred_at
+    occurred = item["occurred_at"]
     if occurred.tzinfo is None:
         occurred = occurred.replace(tzinfo=UTC)
     item["occurred_at"] = occurred
@@ -57,18 +59,20 @@ class SQLAlchemyAuditStore(AuditStore):
         actor_id: uuid.UUID | None,
         resource_id: str | None,
     ) -> list[dict[str, Any]]:
-        stmt = select(AuditLogEntry)
+        stmt = select(*_AUDIT_COLUMNS)
         if action is not None:
             stmt = stmt.where(AuditLogEntry.action == action)
         if actor_id is not None:
             stmt = stmt.where(AuditLogEntry.actor_id == actor_id)
         if resource_id is not None:
             stmt = stmt.where(AuditLogEntry.resource_id == resource_id)
-        rows = await cast("AsyncSession", session).scalars(
-            stmt.order_by(AuditLogEntry.occurred_at.desc(), AuditLogEntry.id)
-            .offset(skip)
-            .limit(limit)
-        )
+        rows = (
+            await cast("AsyncSession", session).execute(
+                stmt.order_by(AuditLogEntry.occurred_at.desc(), AuditLogEntry.id)
+                .offset(skip)
+                .limit(limit)
+            )
+        ).mappings()
         return [_audit_row(row) for row in rows]
 
     async def query_page(
@@ -85,7 +89,7 @@ class SQLAlchemyAuditStore(AuditStore):
         resource_type: str | None = None,
         resource_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        stmt = select(AuditLogEntry)
+        stmt = select(*_AUDIT_COLUMNS)
         if action is not None:
             stmt = stmt.where(AuditLogEntry.action == action)
         if action_prefix:
@@ -115,9 +119,11 @@ class SQLAlchemyAuditStore(AuditStore):
                 )
             )
         newest_first = (AuditLogEntry.occurred_at.desc(), AuditLogEntry.id.desc())
-        rows = await cast("AsyncSession", session).scalars(
-            stmt.order_by(*newest_first).limit(limit)
-        )
+        rows = (
+            await cast("AsyncSession", session).execute(
+                stmt.order_by(*newest_first).limit(limit)
+            )
+        ).mappings()
         return [_audit_row(row) for row in rows]
 
     def record(

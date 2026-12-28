@@ -34,6 +34,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -572,23 +573,61 @@ async def steps_of(
     return [dict(r) for r in (await session.execute(stmt)).mappings().all()]
 
 
-async def purge_terminal(session: AsyncSession, *, before: datetime) -> int:
-    """Delete completed / compensated instances (and their steps) last updated
-    before ``before``. Parked instances are kept for an operator."""
-    ids = (
-        select(INSTANCES.c.id)
-        .where(
-            INSTANCES.c.status.in_(PURGEABLE_STATUSES),
-            INSTANCES.c.updated_at < before,
-        )
-        .scalar_subquery()
+_PURGE_TERMINAL_PG = text(
+    """
+    WITH doomed AS (
+        SELECT id FROM saga_instances
+        WHERE status IN :statuses AND updated_at < :before
+        ORDER BY updated_at
+        LIMIT :limit
+        FOR UPDATE SKIP LOCKED
+    ),
+    deleted_steps AS (
+        DELETE FROM saga_steps
+        WHERE instance_id IN (SELECT id FROM doomed)
     )
-    await session.execute(delete(STEPS).where(STEPS.c.instance_id.in_(ids)))
-    result = await session.execute(
-        delete(INSTANCES).where(
-            INSTANCES.c.status.in_(PURGEABLE_STATUSES),
-            INSTANCES.c.updated_at < before,
+    DELETE FROM saga_instances
+    WHERE id IN (SELECT id FROM doomed)
+    """
+).bindparams(bindparam("statuses", expanding=True))
+
+
+async def purge_terminal(
+    session: AsyncSession, *, before: datetime, limit: int = 1000
+) -> int:
+    """Delete up to ``limit`` completed / compensated instances (and their
+    steps) last updated before ``before``. Parked instances are kept for an
+    operator."""
+    if limit <= 0:
+        return 0
+    if dialect_name(session) == "postgresql":
+        result = await session.execute(
+            _PURGE_TERMINAL_PG,
+            {
+                "statuses": list(PURGEABLE_STATUSES),
+                "before": before,
+                "limit": limit,
+            },
         )
+        return int(getattr(result, "rowcount", 0) or 0)
+    doomed_ids = list(
+        (
+            await session.execute(
+                select(INSTANCES.c.id)
+                .where(
+                    INSTANCES.c.status.in_(PURGEABLE_STATUSES),
+                    INSTANCES.c.updated_at < before,
+                )
+                .order_by(INSTANCES.c.updated_at)
+                .limit(limit)
+            )
+        ).scalars()
+    )
+    if not doomed_ids:
+        return 0
+    await session.execute(delete(STEPS).where(STEPS.c.instance_id.in_(doomed_ids)))
+    result = await session.execute(
+        delete(INSTANCES).where(INSTANCES.c.id.in_(doomed_ids))
     )
     return int(getattr(result, "rowcount", 0) or 0)
 

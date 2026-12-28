@@ -131,32 +131,56 @@ def _untracked(opts: Any) -> bool:
     return not (opts.enable_tracking and opts.track_closure_variables)
 
 
-def _references_tenant_scoped(statement: Any) -> bool:
-    """Memoized :func:`_walk_references_tenant_scoped` (see guard caches)."""
+_UNSET: Any = object()
+
+
+def _verdict_key(statement: Any) -> tuple[bool, Any]:
+    """Return ``(cacheable, cache_key)`` once for ``statement``."""
     if not _verdict_cacheable(statement):
-        return _walk_references_tenant_scoped(statement)
+        return False, None
     try:
         cache_key = statement._generate_cache_key()
     except Exception:  # noqa: BLE001 - uncacheable: just walk
-        cache_key = None
+        return False, None
     if cache_key is None:
+        return False, None
+    return True, cache_key.key
+
+
+def _cache_get(cache: dict[Any, bool], key: Any) -> bool | None:
+    verdict = cache.get(key)
+    if verdict is not None:
+        # Promote to MRU inside the insertion-ordered dict.
+        cache[key] = cache.pop(key)
+    return verdict
+
+
+def _cache_put(cache: dict[Any, bool], key: Any, verdict: bool) -> None:
+    if key in cache:
+        cache.pop(key)
+    elif len(cache) >= _GUARD_CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = verdict
+
+
+def _references_tenant_scoped(statement: Any, *, _cache_info: Any = _UNSET) -> bool:
+    """Memoized :func:`_walk_references_tenant_scoped` (see guard caches)."""
+    cacheable, key = _verdict_key(statement) if _cache_info is _UNSET else _cache_info
+    if not cacheable or key is None:
         return _walk_references_tenant_scoped(statement)
-    key = cache_key.key
     try:
-        verdict = _reference_cache.get(key)
+        verdict = _cache_get(_reference_cache, key)
     except TypeError:  # unhashable structural key: never cache, just walk
         return _walk_references_tenant_scoped(statement)
     if verdict is not None:
         guard_cache_stats["hits"] += 1
         return verdict
     verdict = _walk_references_tenant_scoped(statement)
-    if len(_reference_cache) >= _GUARD_CACHE_MAX:
-        _reference_cache.clear()
-    _reference_cache[key] = verdict
+    _cache_put(_reference_cache, key, verdict)
     return verdict
 
 
-def _unsafe_core_reference(statement: Any) -> bool:
+def _unsafe_core_reference(statement: Any, *, _cache_info: Any = _UNSET) -> bool:
     """Reject raw tenant sources while preserving ORM aliases and subqueries.
 
     SQLAlchemy also exposes an implicit *raw* FROM table for a selected ORM
@@ -165,16 +189,17 @@ def _unsafe_core_reference(statement: Any) -> bool:
     SELECTs establish a fresh scope so an ORM source in a subquery cannot bless
     a raw tenant table in the outer query.
     """
-
-    key = None
-    if _verdict_cacheable(statement):
+    cacheable, key = _verdict_key(statement) if _cache_info is _UNSET else _cache_info
+    if cacheable and key is not None:
         try:
-            cache_key = statement._generate_cache_key()
-            key = cache_key.key if cache_key is not None else None
-            if key is not None and key in _unsafe_core_cache:
-                return _unsafe_core_cache[key]
-        except Exception:  # noqa: BLE001 - an uncacheable statement is still checked
+            cached = _cache_get(_unsafe_core_cache, key)
+        except TypeError:  # unhashable structural key: skip cache
             key = None
+        else:
+            if cached is not None:
+                return cached
+    else:
+        key = None
     walk = _UnsafeCoreWalk(_reach_names(), Alias, SelectBase)
 
     try:
@@ -182,9 +207,7 @@ def _unsafe_core_reference(statement: Any) -> bool:
     except Exception:  # noqa: BLE001 - fail closed for opaque tenant SQL
         verdict = True
     if key is not None:
-        if len(_unsafe_core_cache) >= _GUARD_CACHE_MAX:
-            _unsafe_core_cache.clear()
-        _unsafe_core_cache[key] = verdict
+        _cache_put(_unsafe_core_cache, key, verdict)
     return verdict
 
 
