@@ -6,23 +6,19 @@
 * ``verify`` restores into a throw-away database, checks every hosted
   migration chain is at its head plus basic integrity, and drops it;
 * a restore that fails, or a database behind its chain head, fails the
-  verification;
-* with ``SANDLOOM_TEST_PG_CLIENT`` (e.g. ``docker exec -i sandloom_postgres_test``) and
-  ``SANDLOOM_TEST_PG_CLIENT_URL`` (the server as that client reaches it) the real
-  ``pg_dump`` → ``pg_restore`` round trip runs too.
+  verification (the real ``pg_dump`` → ``pg_restore`` round trip lives in
+  ``tests/integration/test_backup_pg_dump_roundtrip.py``).
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import shlex
 import subprocess
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, ClassVar
-from urllib.parse import urlsplit
 
 import pytest
 from pydantic import BaseModel, Field
@@ -65,7 +61,6 @@ from sandloom.core.schema.registry import InMemorySchemaRegistry
 from sandloom.core.testing import reload_test_env
 from sandloom.core.testing.migrations import (
     MigrationChain,
-    migrate_module,
     run_sql,
     tables_created_by,
     temporary_database,
@@ -100,11 +95,6 @@ def _server_url() -> str:
     if not url:
         pytest.skip("DATABASE_URL not configured")
     return url
-
-
-def _migrate(url: str, identity_revision: str = "head") -> None:
-    upgrade_core_chain(url)
-    migrate_module(url, "sandloom_identity", identity_revision)
 
 
 class _KeyedModule(BaseModel):
@@ -589,41 +579,6 @@ def test_dump_format_detection(tmp_path: Path) -> None:
     assert dump_format(plain) == "plain"
     assert dump_format(tar) == "tar"
     assert dump_format(tmp_path) == "directory"
-
-
-@pytest.mark.slow
-def test_real_pg_dump_round_trip(tmp_path: Path) -> None:
-    client = os.getenv("SANDLOOM_TEST_PG_CLIENT")
-    client_url = os.getenv("SANDLOOM_TEST_PG_CLIENT_URL")
-    if not client or not client_url:
-        pytest.skip("SANDLOOM_TEST_PG_CLIENT / SANDLOOM_TEST_PG_CLIENT_URL not set")
-    with temporary_database(_server_url()) as source:
-        _migrate(source)
-        run_sql(
-            source,
-            "INSERT INTO users (id, email, full_name, is_active, is_superuser, "
-            "is_verified) VALUES (gen_random_uuid(), 'dump@example.com', 'D', "
-            "true, false, true)",
-        )
-        name = urlsplit(source).path.lstrip("/")
-        parts = urlsplit(client_url)
-        dsn = parts._replace(path=f"/{name}").geturl()
-        dump = tmp_path / "source.dump"
-        with dump.open("wb") as out:
-            subprocess.run(
-                [*shlex.split(client.replace(" -i", "")), "pg_dump", "-Fc", dsn],
-                stdout=out,
-                check=True,
-            )
-    report = verify_dump(
-        dump,
-        server_url=_server_url(),
-        chains=CHAINS,
-        restorer=command_restorer(
-            pg_restore=f"{client} pg_restore", restore_url=client_url
-        ),
-    )
-    assert report.ok, report.as_dict()
 
 
 # --------------------------------------------------------------------------- #

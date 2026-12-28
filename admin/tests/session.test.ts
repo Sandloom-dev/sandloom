@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { identityClient } from './auth';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 

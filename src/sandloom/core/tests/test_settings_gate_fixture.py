@@ -20,7 +20,7 @@ from sandloom.core.archcheck.manifest import load_rules
 from sandloom.core.cli import check
 from sandloom.core.testing import settings_gate, static_checks
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[4]
 FIXTURES = REPO / "tests" / "fixtures" / "settings_modules"
 MODULES = ("kb_inventory", "kb_inventory_dup", "kb_inventory_bad_import")
 

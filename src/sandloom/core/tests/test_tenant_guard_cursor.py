@@ -558,6 +558,7 @@ async def _env_schema(
 
 @pytest_asyncio.fixture
 async def env(_env_schema: AsyncEngine) -> AsyncGenerator[_Env, None]:
+    _env_schema.sync_engine.clear_compiled_cache()
     await _clear_rows(_env_schema)
     yield await _seed(_env_schema)
 

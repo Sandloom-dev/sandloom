@@ -14,7 +14,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -353,17 +353,21 @@ async def test_nested_and_concurrent_calls_fall_back_to_their_own_uow(
 
 
 @pytest.mark.asyncio
-async def test_idle_connection_is_returned_to_the_pool(core: CoreFacade) -> None:
+async def test_idle_connection_is_returned_to_the_pool(
+    core: CoreFacade, monkeypatch: pytest.MonkeyPatch
+) -> None:
     svc = core.get_service(SERVICE)
     async with contract_read_scope(memo=False, idle_ms=1) as scope:
         released = asyncio.Event()
-        real_on_idle = scope._on_idle
+        scope_cls = type(scope)
+        real_on_idle = scope_cls._on_idle
 
-        def on_idle(*args: object) -> None:
-            real_on_idle(*args)  # type: ignore[arg-type]
-            released.set()
+        def on_idle(self: Any, *args: Any) -> None:
+            real_on_idle(self, *args)
+            if self is scope:
+                released.set()
 
-        scope._on_idle = on_idle  # type: ignore[method-assign]
+        monkeypatch.setattr(scope_cls, "_on_idle", on_idle)
         await svc.backend_pid()
         await asyncio.wait_for(released.wait(), timeout=5.0)
         assert scope.stats["released_idle"] == 1

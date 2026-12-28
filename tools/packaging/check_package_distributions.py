@@ -832,7 +832,7 @@ def check_standard_install(temp: Path, wheels: dict[str, Path]) -> None:
         }
     )
     _run(
-        "uv", "pip", "install", "--compile-bytecode", "--python", str(_python(venv)),
+        "uv", "pip", "install", "--python", str(_python(venv)),
         f"sandloom[standard] @ {kernel.resolve().as_uri()}",
         *(str(wheels[p.name]) for p in members),
     )  # fmt: skip
@@ -941,7 +941,7 @@ def check_plain_module_install(
     venv = temp / f"plain-{package}"
     _run("uv", "venv", str(venv))
     _run(
-        "uv", "pip", "install", "--compile-bytecode", "--python", str(_python(venv)),
+        "uv", "pip", "install", "--python", str(_python(venv)),
         # The smoke environment names a PostgreSQL database: asyncpg is the
         # kernel's `postgres` extra (no Redis, no Celery).
         f"sandloom[postgres] @ {wheels[KERNEL].resolve().as_uri()}",
@@ -1013,7 +1013,7 @@ def check_sqlite_install(temp: Path, wheel: Path) -> None:
     venv = temp / "sqlite"
     _run("uv", "venv", str(venv))
     _run(
-        "uv", "pip", "install", "--compile-bytecode", "--python", str(_python(venv)),
+        "uv", "pip", "install", "--python", str(_python(venv)),
         f"sandloom[sqlite] @ {wheel.resolve().as_uri()}",
     )  # fmt: skip
     work = temp / "sqlite-work"
@@ -1058,7 +1058,6 @@ def check_console_install(
         "uv",
         "pip",
         "install",
-        "--compile-bytecode",
         "--python",
         str(_python(venv)),
         f"sandloom[{console['extra']}] @ {wheels[KERNEL].resolve().as_uri()}",
@@ -1136,22 +1135,22 @@ def main(argv: list[str] | None = None) -> int:
             with ThreadPoolExecutor(max_workers=len(PACKAGES) + 2) as pool:
                 checks = [
                     pool.submit(check_lean_install, temp, wheels[KERNEL]),
-                    pool.submit(check_lean_test_harness, temp, wheels[KERNEL]),
-                    pool.submit(check_sqlite_install, temp, wheels[KERNEL]),
-                    pool.submit(check_standard_install, temp, wheels),
                     pool.submit(check_scaffold_install, temp, wheels),
+                    pool.submit(check_standard_install, temp, wheels),
+                    pool.submit(check_lean_test_harness, temp, wheels[KERNEL]),
                     *(
                         pool.submit(check_console_install, temp, wheels, p)
                         for p in release_packages.PACKAGES
                         if p.console
                     ),
-                    *(
-                        pool.submit(check_driver_install, temp, wheels, p)
-                        for p in release_packages.of_kind("driver")
-                    ),
+                    pool.submit(check_sqlite_install, temp, wheels[KERNEL]),
                     *(
                         pool.submit(check_plain_module_install, temp, wheels, p)
                         for p in MODULES
+                    ),
+                    *(
+                        pool.submit(check_driver_install, temp, wheels, p)
+                        for p in release_packages.of_kind("driver")
                     ),
                 ]
             for check in checks:

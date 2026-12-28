@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from itertools import permutations
 from typing import Any
 
@@ -277,7 +278,6 @@ def test_migration_lock_serialises_concurrent_runs() -> None:
         order: list[str] = []
         acquired = threading.Event()
         release = threading.Event()
-        errors: list[BaseException] = []
 
         def first() -> None:
             try:
@@ -286,26 +286,27 @@ def test_migration_lock_serialises_concurrent_runs() -> None:
                     acquired.set()
                     release.wait(10)
                     order.append("first-released")
-            except Exception as exc:  # noqa: BLE001  # pragma: no cover - surfaced below
-                errors.append(exc)
+            finally:
                 acquired.set()
 
-        t = threading.Thread(target=first)
         timer = threading.Timer(0.3, release.set)
-        t.start()
-        try:
-            assert acquired.wait(10), "first runner never acquired the migration lock"
-            timer.start()
-            with migration_lock([url]):
-                order.append("second-acquired")
-        finally:
-            timer.cancel()
-            timer.join(timeout=10)
-            release.set()
-            t.join(timeout=10)
-            assert not timer.is_alive()
-            assert not t.is_alive()
-        assert not errors, errors
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            fut = executor.submit(first)
+            try:
+                assert acquired.wait(10), (
+                    "first runner never acquired the migration lock"
+                )
+                if fut.done():
+                    fut.result(timeout=10)
+                timer.start()
+                with migration_lock([url]):
+                    order.append("second-acquired")
+            finally:
+                timer.cancel()
+                timer.join(timeout=10)
+                release.set()
+                assert not timer.is_alive()
+            fut.result(timeout=10)
         assert order == ["first-acquired", "first-released", "second-acquired"]
     finally:
         probe.dispose()

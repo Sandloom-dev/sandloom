@@ -76,8 +76,8 @@ class Env:
 
     async def assert_no_idle_in_transaction(self, timeout: float = 5.0) -> None:
         deadline = asyncio.get_running_loop().time() + timeout
-        async with self.admin.connect() as conn:
-            while asyncio.get_running_loop().time() < deadline:
+        while asyncio.get_running_loop().time() < deadline:
+            async with self.admin.connect() as conn:
                 n = (
                     await conn.execute(
                         text(
@@ -87,15 +87,15 @@ class Env:
                         {"r": self.role},
                     )
                 ).scalar_one()
-                if n == 0:
-                    return
-                await asyncio.sleep(0.02)
+            if n == 0:
+                return
+            await asyncio.sleep(0.02)
         raise AssertionError("a backend of the app role is idle in transaction")
 
     async def wait_for_pg_sleep(self, timeout: float = 10.0) -> None:
         deadline = asyncio.get_running_loop().time() + timeout
-        async with self.admin.connect() as conn:
-            while asyncio.get_running_loop().time() < deadline:
+        while asyncio.get_running_loop().time() < deadline:
+            async with self.admin.connect() as conn:
                 n = (
                     await conn.execute(
                         text(
@@ -105,9 +105,9 @@ class Env:
                         {"r": self.role},
                     )
                 ).scalar_one()
-                if n > 0:
-                    return
-                await asyncio.sleep(0.01)
+            if n > 0:
+                return
+            await asyncio.sleep(0.01)
         raise AssertionError("app backend never entered pg_sleep")
 
 

@@ -553,7 +553,7 @@ jobs:
 
       - name: Install the PostgreSQL 16 client (slow lanes)
         # The real pg_dump -> pg_restore round trip of `sandloom backup verify`
-        # (test_backup_cli.py::test_real_pg_dump_round_trip, slow) needs a
+        # (test_backup_pg_dump_roundtrip.py::test_real_pg_dump_round_trip, slow) needs a
         # client of the service's major version. The GitHub runner image ships
         # one; the local CI runner's Debian job container gets it from PGDG.
         if: ${{ matrix.slow }}
