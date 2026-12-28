@@ -737,6 +737,15 @@ class _Transition:
         command once the dedupe record may be gone (G-SAGA-12).
 
         ``True`` when this call wrote the marker (none existed)."""
+        # NOTE: on non-serial-writer DBs (PostgreSQL) this opens a second
+        # connection while ``self.session`` holds FOR UPDATE on saga_instances,
+        # because the started marker must commit independently before _invoke
+        # (merging it into self.session loses the marker on rollback, breaking
+        # G-SAGA-07 / G-SAGA-12). Releasing the connection/lock around
+        # _claim_start and _invoke requires a schema migration adding lease
+        # columns (e.g. ``claimed_until``, ``claim_token``) to saga_instances
+        # so advance can commit the claim, run I/O unlocked, and CAS-update
+        # by ``(id, version, claim_token)``.
         row = self.row
         async with db_session(self.reg.database) as marker:
             existing = await _store.mark_step_started(
