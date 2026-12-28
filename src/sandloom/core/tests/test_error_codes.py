@@ -64,7 +64,8 @@ def test_a_clean_manifest_raises_no_manifest_refusal(tmp_path: Path) -> None:
     (tmp_path / "m").mkdir()
     manifest = tmp_path / "architecture_rules.yml"
     manifest.write_text("modules_path: m\npublic_api:\n  - sandloom.sdk\n")
-    load_rules(manifest)
+    rules = load_rules(manifest)
+    assert rules.public_api == {"sandloom.sdk"}
 
 
 _SPEC = (
@@ -157,7 +158,7 @@ def test_every_code_has_a_canonical_web_link_and_offline_help() -> None:
 
 
 def test_documentation_url_refuses_unknown_codes() -> None:
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError, match="untrusted.example"):
         error_codes.documentation_url("https://untrusted.example")
 
 

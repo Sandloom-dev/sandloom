@@ -212,13 +212,14 @@ async def test_ten_minutely_slots_create_one_lease_name_in_memory() -> None:
 
 
 class _Faulty(MemoryLeaseProvider):
-    def __init__(self, error: BaseException | None, delay: float = 0.0) -> None:
+    def __init__(self, error: BaseException | None, *, hang: bool = False) -> None:
         super().__init__(name="beat", driver="memory", options={})
         self.error = error
-        self.delay = delay
+        self.hang = hang
 
     async def acquire(self, name: str, *, ttl_seconds: int, owner: str) -> Lease | None:
-        await asyncio.sleep(self.delay)
+        if self.hang:
+            await asyncio.Event().wait()
         if self.error is not None:
             raise self.error
         return await super().acquire(name, ttl_seconds=ttl_seconds, owner=owner)
@@ -245,7 +246,7 @@ async def test_a_store_that_does_not_answer_lets_the_slot_through(
 async def test_a_store_that_takes_too_long_lets_the_slot_through() -> None:
     slot = _slot("* * * * *", "2026-11-15T12:00:10")
     claim = await claim_periodic_slot(
-        _Faulty(None, delay=1.0),
+        _Faulty(None, hang=True),
         "name",
         slot,
         holder="a:1",

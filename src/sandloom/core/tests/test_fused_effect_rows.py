@@ -13,7 +13,8 @@ from __future__ import annotations
 import gc
 import os
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ def _load_test_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(scope="module")
 async def engine() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
@@ -86,14 +87,18 @@ class _RecordingBus:
         self.published.append(payload)
 
 
-def _statements(engine: AsyncEngine) -> list[str]:
+@contextmanager
+def _statements(engine: AsyncEngine) -> Iterator[list[str]]:
     seen: list[str] = []
 
     def _record(_conn: Any, _cursor: Any, statement: str, *_a: Any) -> None:
         seen.append(statement)
 
     event.listen(engine.sync_engine, "before_cursor_execute", _record)
-    return seen
+    try:
+        yield seen
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _record)
 
 
 async def _run_uow(
@@ -152,7 +157,6 @@ async def test_outbox_and_audit_rows_are_one_statement(
     tag = uuid.uuid4().hex
     actor = uuid.uuid4()
     bus = _RecordingBus()
-    seen = _statements(engine)
 
     async def body(_session: AsyncSession) -> None:
         await di.publish_event(CHANNEL, {"tag": tag, "n": 1})
@@ -165,7 +169,8 @@ async def test_outbox_and_audit_rows_are_one_statement(
             data={"password": "s3cret", "k": [1, 2]},
         )
 
-    await _run_uow(session_factory, bus, body)
+    with _statements(engine) as seen:
+        await _run_uow(session_factory, bus, body)
     inserts = [s for s in seen if "INSERT INTO" in s]
     assert len(inserts) == 1, inserts
     assert inserts[0].startswith("WITH audit AS (INSERT INTO audit_log")
@@ -223,13 +228,13 @@ async def test_rows_of_one_table_are_one_single_table_insert(
     """Outbox-only rows: one prebuilt INSERT for any number of rows."""
     tag = uuid.uuid4().hex
     bus = _RecordingBus()
-    seen = _statements(engine)
 
     async def body(_session: AsyncSession) -> None:
         await di.publish_event(CHANNEL, {"tag": tag, "n": 1})
         await di.publish_event(CHANNEL, {"tag": tag, "n": 2})
 
-    await _run_uow(session_factory, bus, body)
+    with _statements(engine) as seen:
+        await _run_uow(session_factory, bus, body)
     inserts = [s for s in seen if "INSERT INTO" in s]
     assert len(inserts) == 1 and inserts[0].startswith("INSERT INTO outbox_messages")
     outbox, _audit = await _rows(session_factory, tag)
@@ -475,7 +480,6 @@ async def test_plain_rows_alone_dirty_the_session_for_autoflush(
 
     tag = uuid.uuid4().hex
     bus = _RecordingBus()
-    seen = _statements(engine)
 
     async def body(session: AsyncSession) -> None:
         await di.publish_event(CHANNEL, {"tag": tag, "n": 1})
@@ -496,7 +500,8 @@ async def test_plain_rows_alone_dirty_the_session_for_autoflush(
         assert count.scalar_one() == 1
         assert not session.new
 
-    await _run_uow(session_factory, bus, body)
+    with _statements(engine) as seen:
+        await _run_uow(session_factory, bus, body)
     inserts = [s for s in seen if "INSERT INTO" in s]
     assert [s.split(" (")[0] for s in inserts] == [
         "INSERT INTO outbox_messages",

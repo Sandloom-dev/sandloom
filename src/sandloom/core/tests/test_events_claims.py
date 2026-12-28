@@ -165,8 +165,8 @@ def _load_test_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+@pytest_asyncio.fixture(scope="module")
+async def _claims_engine() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.fail("DATABASE_URL not configured for tests")
@@ -175,8 +175,16 @@ async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], Non
         await conn.run_sync(
             lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
         )
+    yield engine
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def sessionmaker(
+    _claims_engine: AsyncEngine,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
     factory = async_sessionmaker(
-        bind=engine, class_=AsyncSession, expire_on_commit=False
+        bind=_claims_engine, class_=AsyncSession, expire_on_commit=False
     )
     yield factory
     async with factory() as session, session.begin():
@@ -185,7 +193,6 @@ async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], Non
                 ConsumerInboxEntry.consumer.like("evclaims%")
             )
         )
-    await engine.dispose()
 
 
 async def _inbox_rows(
