@@ -35,6 +35,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -47,7 +48,7 @@ from _module_subset_matrix import (
     check_run,
     expected_unstubbed,
     probe_environment,
-    run_matrix,
+    run_help,
     run_subset,
     subset_id,
 )
@@ -132,32 +133,6 @@ def _live_env(
 def _root(subset: tuple[str, ...]) -> str:
     # The lean root selects no driver (SANDLOOM-B037): the standard one does.
     return "sandloom_standard.main" if subset else "kernel"
-
-
-def _lane(
-    cwd: Path,
-    *,
-    subsets: tuple[tuple[str, ...], ...] = SUBSETS,
-    env: dict[str, str],
-    probe_config: dict[str, object] | None = None,
-) -> dict[tuple[str, ...], SubsetRun]:
-    python = Path(sys.executable)
-
-    def run(subset: tuple[str, ...]) -> SubsetRun:
-        extra = dict(env)
-        if subset:
-            extra["SANDLOOM_MODULES"] = json.dumps([MODULES[m][0] for m in subset])
-        return run_subset(
-            subset,
-            python=python,
-            sandloom=python.parent / "sandloom",
-            root=_root(subset),
-            cwd=cwd,
-            env=extra,
-            probe_config=probe_config or {"stub": []},
-        )
-
-    return run_matrix(run, subsets)
 
 
 #: The subsets the four failure lanes boot (the live lane boots all sixteen).
@@ -255,7 +230,23 @@ def _billing_runs_in_the_background(run: SubsetRun) -> None:
         assert check["details"]["state"] == "never_ran", check
 
 
-@pytest.fixture(scope="module", autouse=True)
+def _make_no_periodic_site(root: Path) -> tuple[Path, Path]:
+    site = root / "site"
+    dist = site / "sandloom_fakeq-0.0.0.dist-info"
+    dist.mkdir(parents=True)
+    (site / "fakeq_driver.py").write_text(FAKE_DRIVER_MODULE)
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: sandloom-fakeq\nVersion: 0.0.0\n"
+    )
+    (dist / "entry_points.txt").write_text(
+        f"[sandloom.drivers]\ntaskqueue.{FAKE_DRIVER} = fakeq_driver:NoPeriodicQueue\n"
+    )
+    work = root / "work"
+    work.mkdir()
+    return site, work
+
+
+@pytest.fixture(scope="module")
 def _operational_probe_schema() -> None:
     """Start with the normal test schema even when this matrix runs alone."""
     from sandloom_standard.main import core
@@ -270,84 +261,185 @@ def _operational_probe_schema() -> None:
 
 
 @pytest.fixture(scope="module")
-def live_runs(
+def _all_runs(
     tmp_path_factory: pytest.TempPathFactory,
+    _operational_probe_schema: None,
+) -> dict[str, dict[tuple[str, ...], SubsetRun]]:
+    """Run all six infrastructure lanes in one shared pool with two ``--help`` calls.
+
+    All 37 subset probes share the repository interpreter (``no_periodic`` adds
+    a fake driver directory to ``PYTHONPATH``). Pooling them eliminates five
+    tail-straggler waves between fixtures while keeping ``workers=4``, and
+    running ``sandloom --help`` once per distinct ``PYTHONPATH`` removes 35
+    redundant cold CLI subprocesses.
+    """
+    python = Path(sys.executable)
+    sandloom = python.parent / "sandloom"
+    no_periodic_site, no_periodic_work = _make_no_periodic_site(
+        tmp_path_factory.mktemp("subsets-no-periodic")
+    )
+    no_periodic_env = _live_env(
+        {"PYTHONPATH": os.pathsep.join([str(ADMIN_SOURCE), str(no_periodic_site)])},
+        taskqueue={"driver": FAKE_DRIVER},
+    )
+    repo_env = _live_env()
+    lane_specs: tuple[
+        tuple[
+            str,
+            Path,
+            tuple[tuple[str, ...], ...],
+            dict[str, str],
+            dict[str, object],
+            str,
+        ],
+        ...,
+    ] = (
+        (
+            "live",
+            tmp_path_factory.mktemp("subsets-live"),
+            SUBSETS,
+            repo_env,
+            {"stub": []},
+            "repo",
+        ),
+        (
+            "broker_down",
+            tmp_path_factory.mktemp("subsets-broker-down"),
+            FAILURE_SUBSETS,
+            _live_env(taskqueue={"broker": DEAD_BROKER}),
+            {"stub": []},
+            "repo",
+        ),
+        (
+            "no_redis",
+            tmp_path_factory.mktemp("subsets-no-redis"),
+            FAILURE_SUBSETS,
+            repo_env,
+            {"stub": [], "block": ["redis"]},
+            "repo",
+        ),
+        (
+            "no_celery",
+            tmp_path_factory.mktemp("subsets-no-celery"),
+            FAILURE_SUBSETS,
+            _live_env(state_taskqueue=False),
+            {"stub": [], "block": ["celery"]},
+            "repo",
+        ),
+        (
+            "no_periodic",
+            no_periodic_work,
+            FAILURE_SUBSETS,
+            no_periodic_env,
+            {"stub": []},
+            "no_periodic",
+        ),
+        (
+            "dev_billing",
+            tmp_path_factory.mktemp("subsets-dev"),
+            (("billing",),),
+            _live_env({"ENVIRONMENT": "dev"}),
+            {"stub": []},
+            "repo",
+        ),
+    )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        repo_help_future = pool.submit(
+            run_help, sandloom, cwd=lane_specs[0][1], env=repo_env
+        )
+        no_periodic_help_future = pool.submit(
+            run_help, sandloom, cwd=no_periodic_work, env=no_periodic_env
+        )
+        help_results = {
+            "repo": repo_help_future.result(),
+            "no_periodic": no_periodic_help_future.result(),
+        }
+        jobs = [
+            (lane, subset, cwd, env, probe_config, help_results[help_key])
+            for lane, cwd, subsets, env, probe_config, help_key in lane_specs
+            for subset in subsets
+        ]
+
+        def execute(
+            job: tuple[
+                str,
+                tuple[str, ...],
+                Path,
+                dict[str, str],
+                dict[str, object],
+                tuple[int, str],
+            ],
+        ) -> tuple[str, tuple[str, ...], SubsetRun]:
+            lane, subset, cwd, env, probe_config, help_result = job
+            extra = dict(env)
+            if subset:
+                extra["SANDLOOM_MODULES"] = json.dumps([MODULES[m][0] for m in subset])
+            return (
+                lane,
+                subset,
+                run_subset(
+                    subset,
+                    python=python,
+                    sandloom=sandloom,
+                    root=_root(subset),
+                    cwd=cwd,
+                    env=extra,
+                    probe_config=probe_config,
+                    help_result=help_result,
+                ),
+            )
+
+        results: dict[str, dict[tuple[str, ...], SubsetRun]] = {
+            lane: {} for lane, *_ in lane_specs
+        }
+        for lane, subset, run in pool.map(execute, jobs):
+            results[lane][subset] = run
+    return results
+
+
+@pytest.fixture(scope="module")
+def live_runs(
+    _all_runs: dict[str, dict[tuple[str, ...], SubsetRun]],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    return _lane(tmp_path_factory.mktemp("subsets-live"), env=_live_env())
+    return _all_runs["live"]
 
 
 @pytest.fixture(scope="module")
 def broker_down_runs(
-    tmp_path_factory: pytest.TempPathFactory,
+    _all_runs: dict[str, dict[tuple[str, ...], SubsetRun]],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    return _lane(
-        tmp_path_factory.mktemp("subsets-broker-down"),
-        subsets=FAILURE_SUBSETS,
-        env=_live_env(taskqueue={"broker": DEAD_BROKER}),
-    )
+    return _all_runs["broker_down"]
 
 
 @pytest.fixture(scope="module")
 def no_redis_runs(
-    tmp_path_factory: pytest.TempPathFactory,
+    _all_runs: dict[str, dict[tuple[str, ...], SubsetRun]],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    return _lane(
-        tmp_path_factory.mktemp("subsets-no-redis"),
-        subsets=FAILURE_SUBSETS,
-        env=_live_env(),
-        probe_config={"stub": [], "block": ["redis"]},
-    )
+    return _all_runs["no_redis"]
 
 
 @pytest.fixture(scope="module")
 def no_celery_runs(
-    tmp_path_factory: pytest.TempPathFactory,
+    _all_runs: dict[str, dict[tuple[str, ...], SubsetRun]],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    return _lane(
-        tmp_path_factory.mktemp("subsets-no-celery"),
-        subsets=FAILURE_SUBSETS,
-        env=_live_env(state_taskqueue=False),
-        probe_config={"stub": [], "block": ["celery"]},
-    )
+    return _all_runs["no_celery"]
 
 
 @pytest.fixture(scope="module")
 def no_periodic_runs(
-    tmp_path_factory: pytest.TempPathFactory,
+    _all_runs: dict[str, dict[tuple[str, ...], SubsetRun]],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    root = tmp_path_factory.mktemp("subsets-no-periodic")
-    site = root / "site"
-    dist = site / "sandloom_fakeq-0.0.0.dist-info"
-    dist.mkdir(parents=True)
-    (site / "fakeq_driver.py").write_text(FAKE_DRIVER_MODULE)
-    (dist / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: sandloom-fakeq\nVersion: 0.0.0\n"
-    )
-    (dist / "entry_points.txt").write_text(
-        f"[sandloom.drivers]\ntaskqueue.{FAKE_DRIVER} = fakeq_driver:NoPeriodicQueue\n"
-    )
-    work = root / "work"
-    work.mkdir()
-    return _lane(
-        work,
-        subsets=FAILURE_SUBSETS,
-        env=_live_env(
-            {"PYTHONPATH": os.pathsep.join([str(ADMIN_SOURCE), str(site)])},
-            taskqueue={"driver": FAKE_DRIVER},
-        ),
-    )
+    return _all_runs["no_periodic"]
 
 
 @pytest.fixture(scope="module")
-def dev_billing_run(tmp_path_factory: pytest.TempPathFactory) -> SubsetRun:
+def dev_billing_run(
+    _all_runs: dict[str, dict[tuple[str, ...], SubsetRun]],
+) -> SubsetRun:
     """Billing alone at the ``dev`` tier, as ``sandloom dev run`` serves it: no
     worker and no beat."""
-    runs = _lane(
-        tmp_path_factory.mktemp("subsets-dev"),
-        subsets=(("billing",),),
-        env=_live_env({"ENVIRONMENT": "dev"}),
-    )
-    return runs[("billing",)]
+    return _all_runs["dev_billing"][("billing",)]
 
 
 def test_in_development_a_billing_reconciler_that_never_ran_keeps_the_app_healthy(
