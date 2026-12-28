@@ -300,6 +300,20 @@ def probe_environment(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     return {**env, **PROBE_ENV, **(extra or {})}
 
 
+def run_help(sandloom: Path, *, cwd: Path, env: Mapping[str, str]) -> tuple[int, str]:
+    """Run ``sandloom --help`` once in ``sandloom``'s environment."""
+    cli = subprocess.run(
+        [str(sandloom), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+        cwd=cwd,
+        env=dict(env),
+    )
+    return cli.returncode, (cli.stdout + cli.stderr)[-3000:]
+
+
 def run_subset(
     subset: tuple[str, ...],
     *,
@@ -309,11 +323,15 @@ def run_subset(
     cwd: Path,
     env: Mapping[str, str],
     probe_config: Mapping[str, Any] | None = None,
+    help_result: tuple[int, str] | None = None,
 ) -> SubsetRun:
-    """Boot ``subset`` with ``python`` and run ``sandloom --help``, both fresh.
+    """Boot ``subset`` with ``python`` and check ``sandloom --help``.
 
     ``probe_config`` is :data:`BOOT_PROBE`'s argv[2]: which health checks to
     stub (all, by default) and which packages to make unimportable.
+    ``help_result`` reuses a ``sandloom --help`` invocation already run in the
+    same venv and environment (``sandloom --help`` is static argparse output
+    and never reads ``SANDLOOM_MODULES`` or ``INFRA``).
     """
     started = time.perf_counter()
     done = subprocess.run(
@@ -338,20 +356,15 @@ def run_subset(
         probe = {}
     if not probe:
         probe = {"outcome": "error", "message": f"exit {done.returncode}, no result"}
-    cli = subprocess.run(
-        [str(sandloom), "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=300,
-        cwd=cwd,
-        env=dict(env),
-    )
+    if help_result is None:
+        help_returncode, help_output = run_help(sandloom, cwd=cwd, env=env)
+    else:
+        help_returncode, help_output = help_result
     return SubsetRun(
         subset=subset,
         probe=probe,
-        help_returncode=cli.returncode,
-        help_output=(cli.stdout + cli.stderr)[-3000:],
+        help_returncode=help_returncode,
+        help_output=help_output,
         seconds=round(time.perf_counter() - started, 2),
         stderr=done.stderr[-3000:],
     )

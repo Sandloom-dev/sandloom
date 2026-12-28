@@ -29,6 +29,7 @@ from _module_subset_matrix import (
     check_run,
     expected,
     probe_environment,
+    run_help,
     run_matrix,
     run_subset,
     subset_id,
@@ -53,18 +54,24 @@ def repository_runs(
 ) -> dict[tuple[str, ...], SubsetRun]:
     cwd = tmp_path_factory.mktemp("subsets-repository")
     python = Path(sys.executable)
+    sandloom = python.parent / "sandloom"
+    base_extra = {"PYTHONPATH": str(ADMIN_SOURCE), "INFRA": REDIS_INFRA}
+    # ``sandloom --help`` is static argparse and ignores SANDLOOM_MODULES; run
+    # it once for the shared repository venv instead of 16 times.
+    help_result = run_help(sandloom, cwd=cwd, env=probe_environment(base_extra))
 
     def run(subset: tuple[str, ...]) -> SubsetRun:
-        extra = {"PYTHONPATH": str(ADMIN_SOURCE), "INFRA": REDIS_INFRA}
+        extra = dict(base_extra)
         if subset:
             extra["SANDLOOM_MODULES"] = json.dumps([MODULES[m][0] for m in subset])
         return run_subset(
             subset,
             python=python,
-            sandloom=python.parent / "sandloom",
+            sandloom=sandloom,
             root=_root(subset),
             cwd=cwd,
             env=probe_environment(extra),
+            help_result=help_result,
         )
 
     return run_matrix(run)

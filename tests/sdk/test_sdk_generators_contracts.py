@@ -34,6 +34,7 @@ from tests.sdk._generators_helpers import (
     isolate_probe_app,
     provider_app,
     run,
+    run_generate,
     set_redis_free_infra_env,
     snapshot,
 )
@@ -108,7 +109,7 @@ def test_add_contract_writes_the_generated_stub(tmp_path: Path) -> None:
     assert "class LookupStatus(BaseModel):" in (package / "schemas.py").read_text()
     assert "from .schemas import LookupStatus" in (package / "contracts.py").read_text()
     stub = root / "probe" / "shared" / "contracts" / "notes_lookup_v1.py"
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert "notes_lookup_v1" not in output  # bootstrapped exactly as generated
     text = stub.read_text()
@@ -139,7 +140,7 @@ def test_add_contract_writes_the_generated_stub(tmp_path: Path) -> None:
     contracts = (package / "contracts.py").read_text()
     assert "from .schemas import LedgerStatus, LookupStatus" in contracts
     assert contracts.count("from sandloom.sdk import command, contract") == 1
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     copy = (root / "probe" / "shared" / "contracts" / "notes_dto.py").read_text()
     assert "class LookupStatus(BaseModel):" in copy
@@ -184,7 +185,7 @@ def test_sandloom_add_runs_generate_at_the_end(tmp_path: Path) -> None:
     assert add.main(["--root", str(root), "contract", "notes", "lookup"]) == 0
     assert (root / "probe" / "shared" / "contracts" / "notes_lookup_v1.py").is_file()
     assert (root / "probe" / "shared" / "contracts" / "notes_dto.py").is_file()
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0 and "wrote" not in output, output  # nothing left to write
 
 
@@ -340,7 +341,7 @@ def test_generate_writes_the_stub_a_module_imports_before_it_exists(
     (shared / "stats_quota_v1.py").unlink()
     init = root / "probe" / "modules" / "reports" / "__init__.py"
     init.write_text(_STUB_IMPORT + init.read_text(), encoding="utf-8")
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert "No module named" not in output
     assert (shared / "stats_quota_v1.py").is_file()
@@ -356,7 +357,7 @@ def test_generate_refuses_an_import_no_provider_declares_naming_the_file(
         "from probe.shared.contracts.ghost_thing_v1 import GHOST\n" + init.read_text(),
         encoding="utf-8",
     )
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code != 0
     assert "SANDLOOM-T018" in output
     assert "reports/__init__.py:1" in output
@@ -386,7 +387,7 @@ def test_add_contract_use_declares_and_writes_the_stub_at_once(
     assert init.read_text(encoding="utf-8").count("stats.quota.v1") == 1
     # The module imports the stub at once, and generate passes.
     init.write_text(_STUB_IMPORT + init.read_text(), encoding="utf-8")
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
 
 
@@ -424,7 +425,7 @@ def test_a_module_that_imports_only_the_dto_copies_gets_them_written(
         + init.read_text(),
         encoding="utf-8",
     )
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert dto.is_file()
 
@@ -440,7 +441,7 @@ def test_two_modules_importing_each_others_stubs_are_told_why(
     add.add_module("beta", where)
     add.add_contract("alpha", "one", where)
     add.add_contract("beta", "two", where)
-    code, output = add.run_generate(root, *add.draft_options(add.own_modules(root)))
+    code, output = run_generate(root, *add.draft_options(add.own_modules(root)))
     assert code == 0, output
     shared = root / "probe" / "shared" / "contracts"
     for module, other in (("alpha", "beta_two_v1"), ("beta", "alpha_one_v1")):
@@ -451,16 +452,16 @@ def test_two_modules_importing_each_others_stubs_are_told_why(
             encoding="utf-8",
         )
         (shared / f"{other}.py").unlink()
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code != 0
     assert "wait on each other" in output, output
 
 
 def test_a_contract_added_after_a_release_is_a_draft(tmp_path: Path) -> None:
     root = provider_app(tmp_path)
-    assert add.run_generate(root, "--release")[0] == 0
+    assert run_generate(root, "--release")[0] == 0
     add.add_contract("stats", "limit", add.layout(root))
-    assert add.run_generate(root)[0] == 0
+    assert run_generate(root)[0] == 0
     released = snapshot(root, "stats", "contracts.snapshot.json")["released"]
     assert released == {"stats.quota.v1": 1}  # stats.limit.v1 is a draft
 
@@ -471,14 +472,14 @@ def test_a_released_contract_stays_protected_when_its_snapshot_file_is_gone(
     """A draft is explicit, never inferred from a missing file: the file written
     again records the current contract as released, so the next break is T004."""
     root = provider_app(tmp_path)
-    assert add.run_generate(root, "--release")[0] == 0
+    assert run_generate(root, "--release")[0] == 0
     (root / "probe" / "modules" / "stats" / "contracts.snapshot.json").unlink()
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     released = snapshot(root, "stats", "contracts.snapshot.json")["released"]
     assert released == {"stats.quota.v1": 1}
     edit(root / "probe" / "modules" / "stats" / "contracts.py", DROP_RECORD, "")
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 1 and "SANDLOOM-T004" in output, output
 
 
@@ -486,8 +487,8 @@ def test_new_major_copies_a_released_contract_beside_the_old_one(
     tmp_path: Path,
 ) -> None:
     root = provider_app(tmp_path)
-    assert add.run_generate(root, "--release")[0] == 0
-    code, output = add.run_generate(root, "--new-major", "stats.quota.v1")
+    assert run_generate(root, "--release")[0] == 0
+    code, output = run_generate(root, "--new-major", "stats.quota.v1")
     assert code == 0, output
     source = (root / "probe" / "modules" / "stats" / "contracts.py").read_text()
     assert '@contract("stats.quota.v1")' in source
@@ -498,6 +499,6 @@ def test_new_major_copies_a_released_contract_beside_the_old_one(
     # v1 stays released and untouched; the copy is a draft.
     assert snap["released"] == {"stats.quota.v1": 1}
     # The next major exists: a second request is refused and writes nothing.
-    code, output = add.run_generate(root, "--new-major", "stats.quota.v1")
+    code, output = run_generate(root, "--new-major", "stats.quota.v1")
     assert code == 2 and "stats.quota.v2 exists already" in output
     assert (root / "probe" / "modules" / "stats" / "contracts.py").read_text() == source

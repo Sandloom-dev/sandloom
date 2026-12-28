@@ -26,6 +26,7 @@ import functools
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -83,6 +84,71 @@ DATABASE_NAMES = (
 )
 #: Attributes that hold a PostgreSQL error code (asyncpg ``sqlstate``, psycopg ``pgcode``).
 ERROR_CODE_ATTRIBUTES = frozenset({"pgcode", "sqlstate"})
+#: Case-insensitive ASCII pre-filter tokens covering every branch of
+#: ``sites()`` and ``find_dialect_imports()``. Non-ASCII files bypass it.
+_LOWER_DB_TOKENS = (
+    "dialect",
+    "pg_",
+    "pgcode",
+    "sqlstate",
+    "with_for_update",
+    "clock_timestamp",
+    "array_agg",
+    "unnest",
+    "set_config",
+    "current_setting",
+    "hashtext",
+    "greatest",
+    *DATABASE_NAMES,
+)
+_LOWER_PG_SQL_TOKENS = (
+    "skip locked",
+    "row level security",
+    "create policy",
+    "any(",
+    "::",
+)
+_DIALECT_IMPORT_PREFIXES = (
+    "mariadb_",
+    "mssql_",
+    "mysql_",
+    "oracle_",
+    "postgresql_",
+    "sqlite_",
+)
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _has_nfkc_ascii_ident(source: str) -> bool:
+    """True if any non-ASCII char NFKC-normalizes to an ASCII letter or ``_``."""
+    if source.isascii():
+        return False
+    return any(
+        ch.isascii() and (ch.isalpha() or ch == "_")
+        for run in _NON_ASCII.findall(source)
+        for ch in unicodedata.normalize("NFKC", run)
+    )
+
+
+def _may_have_db_site(source: str) -> bool:
+    if _has_nfkc_ascii_ident(source):
+        return True
+    low = source.lower()
+    if any(tok in low for tok in _LOWER_DB_TOKENS):
+        return True
+    return ("text" in source or "exec_driver_sql" in source) and any(
+        tok in low for tok in _LOWER_PG_SQL_TOKENS
+    )
+
+
+def _may_have_dialect_import(source: str) -> bool:
+    return (
+        _has_nfkc_ascii_ident(source)
+        or "dialect" in source
+        or any(prefix in source for prefix in _DIALECT_IMPORT_PREFIXES)
+    )
 
 
 def _names_database(value: object) -> bool:
@@ -126,8 +192,11 @@ def _sql_text(node: ast.Call) -> str | None:
 
 def sites(path: Path) -> int:
     """How many places in ``path`` name a database."""
+    source = repo_scan.read_text(path)
+    if not _may_have_db_site(source):
+        return 0
     tree = repo_scan.parse(path)
-    count = len(find_dialect_imports(path))
+    count = len(find_dialect_imports(path)) if _may_have_dialect_import(source) else 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare) and any(
             _is_dialect_attribute(side) for side in (node.left, *node.comparators)
