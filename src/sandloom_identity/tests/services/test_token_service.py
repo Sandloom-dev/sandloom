@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sandloom_identity.models.refresh_token import RefreshToken
@@ -233,10 +234,10 @@ class TestTokenServiceComprehensive:
         # Setup mocks
         mock_create_access_token.return_value = "access_token"
         mock_token_urlsafe.return_value = "refresh_token"
-        mock_db.flush.side_effect = Exception("Database error")
+        mock_db.flush.side_effect = SQLAlchemyError("Database error")
 
         # Act & Assert
-        with pytest.raises(Exception, match="Database error"):
+        with pytest.raises(SQLAlchemyError, match="Database error"):
             await TokenService.create_tokens(sample_user, mock_db)
 
     @pytest.mark.asyncio
@@ -409,10 +410,10 @@ class TestTokenServiceCleanup:
     ) -> None:
         """Test cleanup handles database errors properly."""
         # Mock database error
-        mock_db.execute.side_effect = Exception("Database connection error")
+        mock_db.execute.side_effect = SQLAlchemyError("Database connection error")
 
         # Call method and expect exception to propagate
-        with pytest.raises(Exception, match="Database connection error"):
+        with pytest.raises(SQLAlchemyError, match="Database connection error"):
             await TokenService.cleanup_expired_tokens(mock_db)
 
         # Verify execute was called but commit was not
@@ -425,10 +426,10 @@ class TestTokenServiceCleanup:
     ) -> None:
         """Test revoked tokens cleanup handles database errors properly."""
         # Mock database error
-        mock_db.execute.side_effect = Exception("Database connection error")
+        mock_db.execute.side_effect = SQLAlchemyError("Database connection error")
 
         # Call method and expect exception to propagate
-        with pytest.raises(Exception, match="Database connection error"):
+        with pytest.raises(SQLAlchemyError, match="Database connection error"):
             await TokenService.cleanup_revoked_tokens_by_age(mock_db, days_old=10)
 
         # Verify execute was called but commit was not
