@@ -10,7 +10,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { DataTable, type Density } from '@/components/patterns/data-table';
+import { DataTable, type DataTableProps, type Density } from '@/components/patterns/data-table';
 import { FilterBar } from '@/components/patterns/filter-bar';
 import { PageHeader } from '@/components/patterns/page-header';
 import { SavedViews, type SavedView } from '@/components/patterns/saved-views';
@@ -84,11 +84,43 @@ export function ResourceListPage({ resource, scope }: { resource: AdminResource;
       })),
     [resource, scope],
   );
-  const bulkActions = resource.actions.filter(
-    (action) =>
-      !action.idempotency_field &&
-      session !== undefined &&
-      allowed(action.access ?? resource.access, session.roles),
+  const bulkActions = useMemo(
+    () =>
+      resource.actions.filter(
+        (action) =>
+          !action.idempotency_field &&
+          session !== undefined &&
+          allowed(action.access ?? resource.access, session.roles),
+      ),
+    [resource.actions, resource.access, session],
+  );
+  const invalidateKeys = useMemo(
+    () => [resourceKeys.resource(subject, resource.name)],
+    [subject, resource.name],
+  );
+  const tableSelection = useMemo<DataTableProps<ResourceRecord>['selection']>(
+    () =>
+      bulkActions.length > 0 && resource.detail
+        ? {
+            value: selection,
+            onChange: setSelection,
+            actions: (rows: ResourceRecord[]) =>
+              bulkActions.map((action) => (
+                <BulkActionDialog
+                  key={action.name}
+                  action={action}
+                  resource={resource}
+                  records={rows}
+                  scope={scope}
+                  invalidate={invalidateKeys}
+                  onDone={(failedIds) => {
+                    setSelection(Object.fromEntries(failedIds.map((id) => [id, true])));
+                  }}
+                />
+              )),
+          }
+        : undefined,
+    [bulkActions, resource, scope, selection, invalidateKeys],
   );
   const filtered = Object.keys(params.filters).length > 0;
 
@@ -224,28 +256,7 @@ export function ResourceListPage({ resource, scope }: { resource: AdminResource;
             update({ pageSize });
           },
         }}
-        {...(bulkActions.length > 0 && resource.detail
-          ? {
-              selection: {
-                value: selection,
-                onChange: setSelection,
-                actions: (rows: ResourceRecord[]) =>
-                  bulkActions.map((action) => (
-                    <BulkActionDialog
-                      key={action.name}
-                      action={action}
-                      resource={resource}
-                      records={rows}
-                      scope={scope}
-                      invalidate={[resourceKeys.resource(subject, resource.name)]}
-                      onDone={(failedIds) => {
-                        setSelection(Object.fromEntries(failedIds.map((id) => [id, true])));
-                      }}
-                    />
-                  )),
-              },
-            }
-          : {})}
+        {...(tableSelection ? { selection: tableSelection } : {})}
       />
     </div>
   );

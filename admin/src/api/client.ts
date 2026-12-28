@@ -140,7 +140,10 @@ function quietly(write: () => void) {
  * tab ends it. Never localStorage.
  */
 export class ApiClient {
+  private static readonly ME_CACHE_MS = 60_000;
   private session?: StoredSession;
+  private cachedSnapshot?: { epoch: number; session: StoredSession; value: Session };
+  private cachedProfile?: { subject: string; user: User; at: number };
   private storage?: Storage;
   private generation = 0;
   private refreshing?: Promise<void>;
@@ -158,9 +161,25 @@ export class ApiClient {
   constructor(private readonly fetcher: typeof fetch = (...args) => fetch(...args)) {}
 
   get snapshot(): Session | undefined {
-    if (!this.session) return undefined;
-    const { subject, roles, expiresAt } = this.session;
-    return { subject, roles: [...roles], expiresAt };
+    if (!this.session) {
+      this.cachedSnapshot = undefined;
+      return undefined;
+    }
+    if (
+      this.cachedSnapshot?.epoch === this.generation &&
+      this.cachedSnapshot.session === this.session
+    ) {
+      return this.cachedSnapshot.value;
+    }
+    const roles = [...this.session.roles];
+    Object.freeze(roles);
+    const value: Session = Object.freeze({
+      subject: this.session.subject,
+      roles,
+      expiresAt: this.session.expiresAt,
+    });
+    this.cachedSnapshot = { epoch: this.generation, session: this.session, value };
+    return value;
   }
   get epoch() {
     return this.generation;
@@ -233,6 +252,8 @@ export class ApiClient {
   clear() {
     this.generation++;
     this.session = undefined;
+    this.cachedSnapshot = undefined;
+    this.cachedProfile = undefined;
     this.persist();
     this.refreshing = undefined;
     for (const request of this.requests) request.abort();
@@ -293,7 +314,10 @@ export class ApiClient {
     }
     this.install(pair);
     try {
-      await this.me();
+      const profile = await this.me();
+      if (profile && epoch === this.generation && this.session) {
+        this.cachedProfile = { subject: this.session.subject, user: profile, at: Date.now() };
+      }
     } catch (error) {
       this.clear();
       throw error;
@@ -420,8 +444,20 @@ export class ApiClient {
       options.signal?.removeEventListener('abort', abort);
     }
   }
-  me() {
-    return this.auth.me ? this.request<User>(this.auth.me) : Promise.resolve(undefined);
+  /** Returns the profile fetched during login while fresh for this subject. */
+  peekMe(subject?: string): { data: User; updatedAt: number } | undefined {
+    const cached = this.cachedProfile;
+    if (!cached || !subject || cached.subject !== subject) return undefined;
+    if (Date.now() - cached.at >= ApiClient.ME_CACHE_MS) {
+      this.cachedProfile = undefined;
+      return undefined;
+    }
+    return { data: cached.user, updatedAt: cached.at };
+  }
+  me(signal?: AbortSignal) {
+    return this.auth.me
+      ? this.request<User>(this.auth.me, signal ? { signal } : {})
+      : Promise.resolve(undefined);
   }
 }
 

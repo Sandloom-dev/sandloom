@@ -16,13 +16,17 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: (id) =>
-          id.includes('node_modules/react') || id.includes('node_modules/scheduler')
+          id.includes('node_modules/react/') ||
+          id.includes('node_modules/react-dom/') ||
+          id.includes('node_modules/scheduler/')
             ? 'react'
-            : id.includes('node_modules/@tanstack')
-              ? 'tanstack'
-              : id.includes('node_modules/radix-ui') || id.includes('node_modules/@radix-ui')
-                ? 'radix'
-                : undefined,
+            : id.includes('node_modules/@tanstack/react-query/')
+              ? 'react-query'
+              : id.includes('node_modules/@tanstack/react-table/')
+                ? 'react-table'
+                : id.includes('node_modules/radix-ui/') || id.includes('node_modules/@radix-ui/')
+                  ? 'radix'
+                  : undefined,
       },
     },
   },

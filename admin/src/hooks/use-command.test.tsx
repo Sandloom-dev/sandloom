@@ -248,3 +248,29 @@ it('completes local selection/dialog state before refreshed results remove its s
   });
   expect(onSuccess).toHaveBeenCalledOnce();
 });
+
+it('skips broad ["audit"] invalidation when the caller passes an audit key', async () => {
+  const client = new QueryClient();
+  const invalidate = vi.spyOn(client, 'invalidateQueries');
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const hook = renderHook(
+    () =>
+      useCommand<null, string>({
+        run: async () => 'ok',
+        success: 'Done',
+        invalidate: [['things'], ['audit', 'u1']],
+      }),
+    { wrapper },
+  );
+  act(() => {
+    hook.result.current.submit(null);
+  });
+  await waitFor(() => {
+    expect(hook.result.current.state).toBe('success');
+  });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['things'] });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['audit', 'u1'] });
+  expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['audit'] });
+});

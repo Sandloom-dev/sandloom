@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Plus, X } from 'lucide-react';
 import { api } from '@/api/client';
@@ -71,9 +71,10 @@ export function GrantEditor({
       setSelected('');
     },
   });
-  const available = (options.data ?? []).filter(
-    (option) => !assigned.data?.some((grant) => grant.id === option.id),
-  );
+  const available = useMemo(() => {
+    const assignedIds = new Set(assigned.data?.map((grant) => grant.id));
+    return (options.data ?? []).filter((option) => !assignedIds.has(option.id));
+  }, [options.data, assigned.data]);
   return (
     <Card>
       <CardHeader>

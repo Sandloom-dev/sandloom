@@ -77,9 +77,10 @@ export function DataTable<T>({
   density = 'comfortable',
   selection,
 }: DataTableProps<T>) {
+  const hasSelection = Boolean(selection);
   const allColumns = useMemo<ColumnDef<T>[]>(
     () =>
-      selection
+      hasSelection
         ? [
             {
               id: '__select',
@@ -111,7 +112,7 @@ export function DataTable<T>({
             ...columns,
           ]
         : columns,
-    [columns, selection],
+    [columns, hasSelection],
   );
   // TanStack Table v8 returns fresh functions each render, so React Compiler skips
   // memoizing this component; the table is cheap (one server page at a time).
