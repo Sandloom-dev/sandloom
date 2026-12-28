@@ -34,7 +34,6 @@ from sqlalchemy import (
     func,
     or_,
     select,
-    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -573,25 +572,6 @@ async def steps_of(
     return [dict(r) for r in (await session.execute(stmt)).mappings().all()]
 
 
-_PURGE_TERMINAL_PG = text(
-    """
-    WITH doomed AS (
-        SELECT id FROM saga_instances
-        WHERE status IN :statuses AND updated_at < :before
-        ORDER BY updated_at
-        LIMIT :limit
-        FOR UPDATE SKIP LOCKED
-    ),
-    deleted_steps AS (
-        DELETE FROM saga_steps
-        WHERE instance_id IN (SELECT id FROM doomed)
-    )
-    DELETE FROM saga_instances
-    WHERE id IN (SELECT id FROM doomed)
-    """
-).bindparams(bindparam("statuses", expanding=True))
-
-
 async def purge_terminal(
     session: AsyncSession, *, before: datetime, limit: int = 1000
 ) -> int:
@@ -600,29 +580,18 @@ async def purge_terminal(
     operator."""
     if limit <= 0:
         return 0
-    if dialect_name(session) == "postgresql":
-        result = await session.execute(
-            _PURGE_TERMINAL_PG,
-            {
-                "statuses": list(PURGEABLE_STATUSES),
-                "before": before,
-                "limit": limit,
-            },
+    candidates = (
+        select(INSTANCES.c.id)
+        .where(
+            INSTANCES.c.status.in_(PURGEABLE_STATUSES),
+            INSTANCES.c.updated_at < before,
         )
-        return int(getattr(result, "rowcount", 0) or 0)
-    doomed_ids = list(
-        (
-            await session.execute(
-                select(INSTANCES.c.id)
-                .where(
-                    INSTANCES.c.status.in_(PURGEABLE_STATUSES),
-                    INSTANCES.c.updated_at < before,
-                )
-                .order_by(INSTANCES.c.updated_at)
-                .limit(limit)
-            )
-        ).scalars()
+        .order_by(INSTANCES.c.updated_at)
+        .limit(limit)
     )
+    if skips_locked_rows(session):
+        candidates = for_update_for(session, candidates, skip_locked=True)
+    doomed_ids = list((await session.execute(candidates)).scalars())
     if not doomed_ids:
         return 0
     await session.execute(delete(STEPS).where(STEPS.c.instance_id.in_(doomed_ids)))
