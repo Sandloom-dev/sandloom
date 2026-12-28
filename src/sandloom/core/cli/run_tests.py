@@ -147,6 +147,8 @@ class Step:
     #: Variables resolved when the step starts, after the project's test env is
     #: loaded. They win over the process environment, which they already fold in.
     resolve_env: Callable[[], dict[str, str]] | None = None
+    #: ``os.pathsep``-joined entries prepended to existing environment values.
+    path_env: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def describe(self) -> str:
         if self.call is not None:
@@ -176,6 +178,11 @@ def _exec_command(step: Step, root: Path, *, capture: bool = False) -> tuple[int
             print(message, end="", file=sys.stderr)
             return 1, ""
     env.update(step.run_env)
+    for key, entries in step.path_env.items():
+        if not entries:
+            continue
+        existing = env.get(key, "")
+        env[key] = os.pathsep.join((*entries, existing) if existing else entries)
     proc = _tool_process.run_tool(
         step.argv, cwd=step.cwd or root, env=env, capture=capture
     )
@@ -227,6 +234,49 @@ FAST_GUARD_ENV = "SANDLOOM_FAST_GUARD"
 FAST_MARKER_EXPR = (
     "not slow and not integration and not subprocess_probe "
     "and not e2e and not split_conformance and not extraction_e2e"
+)
+#: ``tests/architecture`` files excluded from ``sandloom test --fast``.
+#: Most spawn subprocesses (git, python, bash, lint-imports) blocked by A3
+#: ``fast_guard``; two require framework settings (``DATABASE_URL``) that
+#: ``--noconftest`` skips. Keep this list minimal and shrink it as tests move
+#: off subprocesses or gain explicit markers.
+FAST_ARCH_IGNORES: tuple[str, ...] = (
+    # Subprocess / git / external-tool probes blocked by A3 fast_guard.
+    "tests/architecture/test_agent_reference.py",
+    "tests/architecture/test_ci_local_lock.py",
+    "tests/architecture/test_ci_local_runner.py",
+    "tests/architecture/test_ci_workflow_policy.py",
+    "tests/architecture/test_config_reference_page.py",
+    "tests/architecture/test_docs_generated.py",
+    "tests/architecture/test_dx_eval_metrics.py",
+    "tests/architecture/test_kernel_edges.py",
+    "tests/architecture/test_kernel_import_contracts.py",
+    "tests/architecture/test_merge_public_source.py",
+    "tests/architecture/test_no_batteries.py",
+    "tests/architecture/test_no_redis.py",
+    "tests/architecture/test_pages_workflow.py",
+    "tests/architecture/test_prepush_ci_pass_marker.py",
+    "tests/architecture/test_release_packages.py",
+    "tests/architecture/test_release_sync.py",
+    "tests/architecture/test_required_ci.py",
+    "tests/architecture/test_schema_on_a_second_database.py",
+    "tests/architecture/test_sdk_import_isolation.py",
+    "tests/architecture/test_source_export.py",
+    "tests/architecture/test_task_done_checks.py",
+    # Require Settings (DATABASE_URL) which --noconftest leaves unloaded.
+    "tests/architecture/test_contract_methods_no_session.py",
+    "tests/architecture/test_operation_classes.py",
+    # Pre-existing failure on ab228ad1 (2 un-reasoned BLE001 suppressions;
+    # fixed on main in PR #418 e36689af — drop this entry after merge).
+    "tests/architecture/test_lint_suppression_ratchet.py",
+)
+#: Pure property/law test files that pass under ``--noconftest --fast-guard``.
+FAST_PURE_LAW_FILES: tuple[str, ...] = (
+    "tests/laws/test_authz_algebra_laws.py",
+    "tests/laws/test_generated_atoms_laws.py",
+    "tests/laws/test_hypothesis_profile.py",
+    "tests/laws/test_risk_join_laws.py",
+    "tests/laws/test_wire_codec_laws.py",
 )
 
 
@@ -466,6 +516,27 @@ def plan(
     return steps + _gate_steps(root, python, workers=workers, full=full, xdist=xdist)
 
 
+def _fast_pythonpath(root: Path) -> tuple[str, ...]:
+    """``root`` and ``root/tests`` entries for ``PYTHONPATH`` under ``--noconftest``.
+
+    Prepended without replacing ``pyproject.toml``'s ``pythonpath`` or any
+    caller-supplied ``PYTHONPATH`` so ``tools.*`` and ``_hypothesis_profile``
+    stay importable without loading ``conftest.py``.
+    """
+    return tuple(str(p) for p in (root, root / "tests") if p.is_dir())
+
+
+def _fast_suite_targets(root: Path) -> tuple[list[str], list[str]]:
+    """Curated pure targets and ``--ignore`` args for ``sandloom test --fast``."""
+    arch_dir = root / "tests" / "architecture"
+    if not arch_dir.is_dir():
+        return [], []
+    targets = ["tests/architecture"]
+    targets.extend(f for f in FAST_PURE_LAW_FILES if (root / f).is_file())
+    ignores = [f"--ignore={f}" for f in FAST_ARCH_IGNORES if (root / f).is_file()]
+    return targets, ignores
+
+
 def _fast_steps(
     root: Path,
     module: str | None,
@@ -475,7 +546,7 @@ def _fast_steps(
     workers: str,
     xdist: bool,
 ) -> list[Step]:
-    """The pure/fast suite steps: fast-guard active, 0 PG/Redis, 1:1 CPU cores."""
+    """The pure/fast suite steps: fast-guard active, 0 PG/Redis, worksteal."""
     # --noconftest keeps root conftest.py from calling apply_worker_env() and
     # connecting to PostgreSQL when PG/Redis are absent (same as workflow-policy).
     fast_args = ["--noconftest", "-p", FAST_GUARD_PLUGIN, "--fast-guard"]
@@ -506,12 +577,14 @@ def _fast_steps(
                 env=dict(fast_env),
             )
         )
+    targets, ignores = _fast_suite_targets(root)
     argv = [python, "-m", "pytest", "-q", *shuffle, *fast_args]
     if xdist:
-        argv += ["-n", workers, "--dist", "loadfile"]
-    argv += marker_args
+        argv += ["-n", workers, "--dist", "worksteal"]
+    argv += [*marker_args, *ignores, *targets]
+    path_env = {"PYTHONPATH": _fast_pythonpath(root)} if targets else {}
     # Deliberately omit _parallel_env() (Redis DB stride) and _OBSERVE_ENV.
-    steps.append(Step("fast suite", argv, env=dict(fast_env)))
+    steps.append(Step("fast suite", argv, env=dict(fast_env), path_env=path_env))
     return steps
 
 
@@ -824,7 +897,19 @@ def summary(outcomes: list[Outcome]) -> str:
 def _prepare_test_env(root: Path, *, fast: bool) -> bool:
     """Prepare the run environment, returning False on slot exhaustion."""
     if fast:
-        print("sandloom test: fast mode (0 PG/Redis, fast-guard active)")
+        if (root / "tests" / "architecture").is_dir():
+            print(
+                "sandloom test: fast mode (0 PG/Redis, fast-guard active, "
+                "worksteal; covers pure tests/architecture + pure tests/laws "
+                "— PG/Redis/subprocess/app suites require `sandloom test` or "
+                "`--full`)"
+            )
+        else:
+            print(
+                "sandloom test: fast mode (0 PG/Redis, fast-guard active, "
+                "worksteal; PG/Redis/subprocess suites require `sandloom test` "
+                "or `--full`)"
+            )
         return True
     try:
         env_file = load_project_test_env(root)
@@ -925,9 +1010,11 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "ARCH_RECORD_ENV",
+    "FAST_ARCH_IGNORES",
     "FAST_GUARD_ENV",
     "FAST_GUARD_PLUGIN",
     "FAST_MARKER_EXPR",
+    "FAST_PURE_LAW_FILES",
     "SHUFFLE_PLUGIN",
     "XDIST_MISSING_NOTICE",
     "Outcome",

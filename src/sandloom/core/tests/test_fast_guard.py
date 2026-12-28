@@ -257,7 +257,9 @@ def test_fast_guard_is_off_by_default(tmp_path: Path) -> None:
 
 
 def test_run_tests_fast_plan_sets_guard_no_db_and_excludes_real_io(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     steps = run_tests.plan(
         tmp_path, None, full=False, gates=True, workers="auto", xdist=True, fast=True
@@ -268,7 +270,7 @@ def test_run_tests_fast_plan_sets_guard_no_db_and_excludes_real_io(
     assert "-p" in suite.argv
     assert run_tests.FAST_GUARD_PLUGIN in suite.argv
     assert "--fast-guard" in suite.argv
-    assert ["-n", "auto", "--dist", "loadfile"] == suite.argv[
+    assert ["-n", "auto", "--dist", "worksteal"] == suite.argv[
         suite.argv.index("-n") : suite.argv.index("-n") + 4
     ]
     assert suite.argv[-2:] == ["-m", run_tests.FAST_MARKER_EXPR]
@@ -281,6 +283,43 @@ def test_run_tests_fast_plan_sets_guard_no_db_and_excludes_real_io(
     }
     assert "SANDLOOM_TEST_REDIS_DB_STRIDE" not in suite.env
     assert "SANDLOOM_TEST_OBSERVE_EFFECTS" not in suite.env
+    assert suite.path_env == {}
+
+    # Framework root selects curated pure architecture + laws suites and ignores
+    # subprocess/settings files while preserving caller PYTHONPATH.
+    repo_root = Path(__file__).resolve().parents[4]
+    fw_steps = run_tests.plan(
+        repo_root, None, full=False, gates=True, workers="auto", xdist=True, fast=True
+    )
+    assert [s.name for s in fw_steps] == ["fast suite"]
+    fw_suite = fw_steps[0]
+    assert ["-n", "auto", "--dist", "worksteal"] == fw_suite.argv[
+        fw_suite.argv.index("-n") : fw_suite.argv.index("-n") + 4
+    ]
+    assert "tests/architecture" in fw_suite.argv
+    for law_file in run_tests.FAST_PURE_LAW_FILES:
+        assert law_file in fw_suite.argv
+    for ignored in run_tests.FAST_ARCH_IGNORES:
+        assert f"--ignore={ignored}" in fw_suite.argv
+    assert fw_suite.path_env == {
+        "PYTHONPATH": (str(repo_root), str(repo_root / "tests"))
+    }
+    captured_env: dict[str, str] = {}
+
+    def _capture_tool(
+        argv: list[str], *, cwd: Path, env: dict[str, str], capture: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        captured_env.update(env)
+        return subprocess.CompletedProcess(argv, 0, "")
+
+    monkeypatch.setenv("PYTHONPATH", "/custom/path")
+    monkeypatch.setattr(run_tests._tool_process, "run_tool", _capture_tool)
+    assert run_tests._run_command(fw_suite, repo_root) == 0
+    assert captured_env["PYTHONPATH"].split(os.pathsep) == [
+        str(repo_root),
+        str(repo_root / "tests"),
+        "/custom/path",
+    ]
 
     with pytest.raises(ValueError, match="cannot be combined"):
         run_tests.plan(tmp_path, None, full=True, gates=False, workers="2", fast=True)
@@ -289,4 +328,5 @@ def test_run_tests_fast_plan_sets_guard_no_db_and_excludes_real_io(
     out = capsys.readouterr().out
     assert "fast suite" in out
     assert "--fast-guard" in out
+    assert "--dist worksteal" in out
     assert "SANDLOOM_TEST_NO_DB=1" in out
