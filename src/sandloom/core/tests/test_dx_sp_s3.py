@@ -417,26 +417,51 @@ def passes_the_idempotency_key(c: SagaContext[Enroll]) -> SdkgenLedgerV1ChargeAr
 """
 
 
+#: Heavy third-party packages pulled in transitively through ``sandloom.sdk``
+#: that ``Contract``, ``SagaContext``, ``step``, ``BaseModel``, and the
+#: generated ``TypedDict`` stub do not depend on for type checking. Skipping
+#: them cuts cold mypy analysis from ~1,280 modules to ~565 while keeping all
+#: ``sandloom.*`` modules and ``pydantic.mypy`` strictly checked.
+_MYPY_SKIP_UNUSED_DEPS = (
+    "sqlalchemy.*,fastapi.*,starlette.*,rich.*,pydantic_settings.*,idna.*,"
+    "celery.*,uvicorn.*,opentelemetry.*,httpx.*,httpcore.*,anyio.*,"
+    "click.*,yaml.*,cryptography.*,jwt.*,redis.*,psycopg2.*,asyncpg.*,"
+    "alembic.*,watchfiles.*,websockets.*,email_validator.*,argon2.*,"
+    "pygments.*,markdown_it.*,urllib3.*,certifi.*,charset_normalizer.*,"
+    "requests.*,prometheus_client.*,sentry_sdk.*,structlog.*,jinja2.*,"
+    "packaging.*,dotenv.*,tomllib.*,multipart.*,sniffio.*,h11.*"
+)
+
+
 @pytest.mark.slow
-def test_mypy_checks_the_keys_and_types_of_an_args_function(tmp_path: Path) -> None:
+def test_mypy_checks_the_keys_and_types_of_an_args_function(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The generated stub, as mypy reads it: a correct args function (named,
     optional key, compensation, a lambda) passes ``--strict``; a misspelled key,
     a wrong type, a missing key and the idempotency key each fail, on their
     own line."""
+    from mypy import api as mypy_api
+
     stub_path = tmp_path / "sdkgen_ledger_v1.py"
     stub_path.write_text(render_stub(CONTRACT, Ledger))
     (tmp_path / "good.py").write_text(_GOOD)
     (tmp_path / "bad.py").write_text(_BAD)
-    config = REPO / "tests" / "typing" / "mypy.ini"
-    assert config.is_file(), config
-    proc = subprocess.run(
+    base_config = REPO / "tests" / "typing" / "mypy.ini"
+    assert base_config.is_file(), base_config
+    config = tmp_path / "mypy.ini"
+    config.write_text(
+        base_config.read_text()
+        + f"\n[mypy-{_MYPY_SKIP_UNUSED_DEPS}]\nfollow_imports = skip\n"
+    )
+    monkeypatch.setenv("MYPYPATH", f"{REPO / 'src'}{os.pathsep}{tmp_path}")
+    stdout, stderr, _rc = mypy_api.run(
         [
-            sys.executable,
-            "-m",
-            "mypy",
             "--config-file",
             str(config),
             "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / "mypy-cache"),
             "--no-error-summary",
             # Check the generated stub, good.py, and bad.py strictly without
             # emitting diagnostics for already-checked transitive imports.
@@ -444,15 +469,9 @@ def test_mypy_checks_the_keys_and_types_of_an_args_function(tmp_path: Path) -> N
             str(stub_path),
             str(tmp_path / "good.py"),
             str(tmp_path / "bad.py"),
-        ],
-        cwd=REPO,
-        env={**os.environ, "MYPYPATH": str(tmp_path)},
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=600,
+        ]
     )
-    out = proc.stdout + proc.stderr
+    out = stdout + stderr
     errors = [line for line in out.splitlines() if ": error:" in line]
     assert not [e for e in errors if "good.py" in e or "sdkgen_ledger_v1.py" in e], out
     bad = {

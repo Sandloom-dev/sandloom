@@ -310,14 +310,15 @@ def test_explain_diff_tells_a_generator_change_from_a_contract_change() -> None:
 
 
 _DIGEST = """
-import hashlib, json, sys
+import hashlib, json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from sandloom.core.cli import consumer_copies as cc, generated
+src = pathlib.Path(sys.argv[1])
 modules = json.loads(sys.argv[2])
-items = dict(reversed(list(modules.items()))) if sys.argv[3] == "rev" else modules
-files, _ = cc.plan_static({k: __import__("pathlib").Path(v) for k, v in items.items()}, __import__("pathlib").Path(sys.argv[1]), generated.STUBS)
-blob = "".join(f"{f.path.name}\\0{f.content}\\0" for f in sorted(files, key=lambda f: str(f.path)))
-print(hashlib.sha256(blob.encode()).hexdigest()[:16])
+for items in (modules, dict(reversed(list(modules.items())))):
+    files, _ = cc.plan_static({k: pathlib.Path(v) for k, v in items.items()}, src, generated.STUBS)
+    blob = "".join(f"{f.path.name}\\0{f.content}\\0" for f in sorted(files, key=lambda f: str(f.path)))
+    print(hashlib.sha256(blob.encode()).hexdigest()[:16])
 """
 
 
@@ -333,27 +334,40 @@ def test_generation_is_byte_identical_across_seeds_orders_and_formatters(
         (tree["src"] / tree["shop"] / "__init__.py").read_text()
     )
     modules = {tree["shop"]: str(tree["src"] / tree["shop"]), second.name: str(second)}
-    digests = set()
-    for seed in ("0", "12345", "random"):
-        for order in ("fwd", "rev"):
+    digests: set[str] = set()
+    procs: list[tuple[str, subprocess.Popen[str]]] = []
+    try:
+        for seed in ("0", "12345", "random"):
             env = {**os.environ, "PYTHONHASHSEED": seed}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    _DIGEST,
-                    str(tree["src"]),
-                    json.dumps(modules),
-                    order,
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                check=False,
-                timeout=60,
+            procs.append(
+                (
+                    seed,
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            _DIGEST,
+                            str(tree["src"]),
+                            json.dumps(modules),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                    ),
+                )
             )
-            assert proc.returncode == 0, proc.stderr
-            digests.add(proc.stdout.strip())
+        for seed, proc in procs:
+            stdout, stderr = proc.communicate(timeout=60)
+            assert proc.returncode == 0, f"seed={seed}: {stderr}"
+            lines = stdout.strip().splitlines()
+            assert len(lines) == 2, f"seed={seed}: expected 2 digests, got {lines!r}"
+            digests.update(lines)
+    finally:
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     assert len(digests) == 1
     (tree["src"].parent / "pyproject.toml").write_text(
         "[tool.ruff]\nline-length = 60\n"

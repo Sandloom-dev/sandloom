@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -64,6 +65,11 @@ def _a_fresh_probe_app() -> Iterator[None]:
 
 def _read(root: Path, rel: str) -> str:
     return (root / rel).read_text()
+
+
+def _ruff_cmd() -> list[str]:
+    ruff = shutil.which("ruff")
+    return [ruff] if ruff else [sys.executable, "-m", "ruff"]
 
 
 _TEMPLATE_CACHE: dict[tuple[str, str, tuple[str, ...]], Path] = {}
@@ -205,10 +211,8 @@ def test_the_app_writes_its_claim_authorities(tmp_path: Path, app: str) -> None:
         in asgi
     )
     assert "claim_authorities=CLAIM_AUTHORITIES" in asgi
-    ruff = shutil.which("ruff")
-    cmd = [ruff] if ruff else [sys.executable, "-m", "ruff"]
     formatted = subprocess.run(
-        [*cmd, "format", "--diff", "-"],
+        [*_ruff_cmd(), "format", "--diff", "-"],
         input=asgi,
         capture_output=True,
         text=True,
@@ -238,8 +242,8 @@ def test_the_console_brings_identity_and_stays_off_in_production(
     assert "ADMIN_CONSOLE_ENABLED: ${ADMIN_CONSOLE_ENABLED:-false}" in compose
     assert "TWOFA_ENCRYPTION_KEY" in compose
     # The switch is the console's declared setting: no console, no switch.
-    generate_project("plain", tmp_path)
-    assert "ADMIN_CONSOLE" not in _read(tmp_path / "plain", "deploy/docker-compose.yml")
+    _copy_project("probe", tmp_path)
+    assert "ADMIN_CONSOLE" not in _read(tmp_path / "probe", "deploy/docker-compose.yml")
 
 
 def test_apps_depend_on_sandloom_and_each_chosen_module_package(
@@ -248,7 +252,7 @@ def test_apps_depend_on_sandloom_and_each_chosen_module_package(
     import tomllib
 
     # Each --with module is its own ecosystem package, a compatible range.
-    generate_project("shop", tmp_path, with_batteries=["identity"])
+    _copy_project("shop", tmp_path, with_batteries=["identity"])
     shop = tomllib.loads(_read(tmp_path / "shop", "pyproject.toml"))
     assert shop["project"]["dependencies"] == [
         "sandloom[postgres,redis,celery]>=0.7.0a20,<0.8",
@@ -691,7 +695,7 @@ def test_compose_has_framework_worker_and_beat(tmp_path: Path) -> None:
 
 
 def test_identity_apps_require_twofa_key(tmp_path: Path) -> None:
-    generate_project("shop", tmp_path, with_batteries=["identity"])
+    _copy_project("shop", tmp_path, with_batteries=["identity"])
     env = _compose(tmp_path / "shop")["services"]["worker"]["environment"]
     with pytest.raises(AssertionError, match="TWOFA_ENCRYPTION_KEY"):
         _interpolate(env["TWOFA_ENCRYPTION_KEY"], {})
@@ -725,8 +729,7 @@ def test_the_env_files_write_no_flat_storage_default(tmp_path: Path) -> None:
     """``STORAGE_TYPE=local`` is the default, so a fresh app does not write it
     (a flat setting replaces the composition's driver and warns); the path the
     local store needs stays."""
-    generate_project("probe_flat", tmp_path)
-    root = tmp_path / "probe_flat"
+    root = _copy_project("probe", tmp_path)
     for name in (".env", ".env.test"):
         lines = _read(root, name).splitlines()
         assert not any(line.startswith("STORAGE_TYPE=") for line in lines), name
@@ -876,13 +879,12 @@ def test_no_project_level_alembic_chain(tmp_path: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.parametrize("tenant_rls", [False, True])
 def test_upgrade_all_on_freshly_generated_project(
-    tmp_path: Path, tenant_rls: bool
+    tmp_path: Path, tenant_rls: bool, _project_worker: _ProjectWorker
 ) -> None:
     """`sandloom new` + `sandloom add module` + `sandloom migrate upgrade-all --apply` on a
     brand-new database: the core chain (packaged with the framework) and both
     module chains apply, and a second run is an idempotent no-op."""
     import os
-    import subprocess
     import uuid
 
     import psycopg2
@@ -919,8 +921,7 @@ def test_upgrade_all_on_freshly_generated_project(
     conn.close()
 
     try:
-        generate_project("probe", tmp_path, sample_module="gadgets")
-        root = tmp_path / "probe"
+        root = _copy_project("probe", tmp_path, sample_module="gadgets")
         add.add_module("widgets", add.layout(root))
         async_url = base.set(
             database=dbname, drivername="postgresql+asyncpg"
@@ -948,17 +949,11 @@ def test_upgrade_all_on_freshly_generated_project(
                 },
             }
         )
-        cli = [sys.executable, "-m", "sandloom.core.cli.migrate"]
         for _ in range(2):  # the second run must be a no-op
-            proc = subprocess.run(
-                [*cli, "upgrade-all", "--apply"],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=180,
+            code, out = _project_worker.run_migrate(
+                root, env, ["upgrade-all", "--apply"], timeout=180
             )
-            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert code == 0, out
 
         conn = psycopg2.connect(**{**admin, "dbname": dbname})
         with conn.cursor() as cur:
@@ -1030,7 +1025,7 @@ def test_generated_project_passes_its_own_lint(tmp_path: Path, module: str) -> N
         "shop", tmp_path, with_batteries=["identity", "billing"], sample_module=module
     )
     proc = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", "--no-fix", "--no-cache", "."],
+        [*_ruff_cmd(), "check", "--no-fix", "--no-cache", "."],
         cwd=tmp_path / "shop",
         capture_output=True,
         text=True,
@@ -1052,7 +1047,7 @@ def test_generated_project_limits_function_complexity(tmp_path: Path) -> None:
     (module / "tangled.py").write_text(tangled)
     (module / "tests" / "test_tangled.py").write_text(tangled)
     proc = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", "--no-fix", "--no-cache", "."],
+        [*_ruff_cmd(), "check", "--no-fix", "--no-cache", "."],
         cwd=root,
         capture_output=True,
         text=True,
@@ -1084,7 +1079,9 @@ def test_generated_app_fails_on_deprecation_warnings(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 @pytest.mark.slow
-def test_generated_project_passes_its_own_tests(tmp_path: Path) -> None:
+def test_generated_project_passes_its_own_tests(
+    tmp_path: Path, _project_worker: _ProjectWorker
+) -> None:
     """`sandloom new` + `sandloom add module` -> the generated tests pass as generated.
 
     No conftest anywhere: the app's pytest addopts load the framework plugin,
@@ -1096,7 +1093,6 @@ def test_generated_project_passes_its_own_tests(tmp_path: Path) -> None:
     the suite is green as generated.
     """
     import os
-    import subprocess
     import uuid
 
     import psycopg2
@@ -1131,8 +1127,7 @@ def test_generated_project_passes_its_own_tests(tmp_path: Path) -> None:
     conn.close()
 
     try:
-        generate_project("probe", tmp_path, sample_module="gadgets")
-        root = tmp_path / "probe"
+        root = _copy_project("probe", tmp_path, sample_module="gadgets")
         add.add_module("widgets", add.layout(root))
         async_url = base.set(
             database=dbname, drivername="postgresql+asyncpg"
@@ -1161,23 +1156,12 @@ def test_generated_project_passes_its_own_tests(tmp_path: Path) -> None:
         env[OWNER_ENV] = current_owner()
         env.update(redis_free_infra_env())
         report = tmp_path / "report.xml"
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-q",
-                "-p",
-                "no:cacheprovider",
-                f"--junitxml={report}",
-            ],
-            cwd=root,
-            env=env,
-            capture_output=True,
-            text=True,
+        _code, out = _project_worker.run_pytest(
+            root,
+            env,
+            ["-q", "-p", "no:cacheprovider", f"--junitxml={report}"],
             timeout=300,
         )
-        out = proc.stdout + proc.stderr
         # The junit report, read with a regex (it is our own pytest's output).
         cases = re.findall(
             r"<testcase (.*?)(?:/>|>(.*?)</testcase>)", report.read_text(), re.S
@@ -1227,7 +1211,9 @@ async def test_a_dev_token_reaches_the_generated_route(client) -> None:
 
 @pytest.mark.integration
 @pytest.mark.slow
-def test_a_dev_token_reaches_the_route_of_a_no_batteries_app(tmp_path: Path) -> None:
+def test_a_dev_token_reaches_the_route_of_a_no_batteries_app(
+    tmp_path: Path, _project_worker: _ProjectWorker
+) -> None:
     """The acceptance of ``sandloom new --no-batteries``: the app as generated
     (its ``.env`` binds one tenant) and the token ``sandloom dev token`` mints
     for it (the mint of ``sandloom.core.auth.dev_token`` on the app's own claim
@@ -1270,8 +1256,7 @@ def test_a_dev_token_reaches_the_route_of_a_no_batteries_app(tmp_path: Path) -> 
     conn.close()
 
     try:
-        generate_project("probe", tmp_path, sample_module="gadgets")
-        root = tmp_path / "probe"
+        root = _copy_project("probe", tmp_path, sample_module="gadgets")
         live = _live_lines(_read(root, ".env"))
         async_url = base.set(
             database=dbname, drivername="postgresql+asyncpg"
@@ -1296,24 +1281,13 @@ def test_a_dev_token_reaches_the_route_of_a_no_batteries_app(tmp_path: Path) -> 
         # What the app's own `.env` says, as the app would read it.
         env["TENANCY_MODE"] = live["TENANCY_MODE"]
         env["SINGLE_TENANT_ID"] = live["SINGLE_TENANT_ID"]
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-q",
-                "-p",
-                "no:cacheprovider",
-                "tests/test_dev_token_route.py",
-            ],
-            cwd=root,
-            env=env,
-            capture_output=True,
-            text=True,
+        code, out = _project_worker.run_pytest(
+            root,
+            env,
+            ["-q", "-p", "no:cacheprovider", "tests/test_dev_token_route.py"],
             timeout=300,
         )
-        out = proc.stdout + proc.stderr
-        assert proc.returncode == 0, out
+        assert code == 0, out
         assert "1 passed" in out, out
     finally:
         conn = psycopg2.connect(**admin)
@@ -1550,6 +1524,148 @@ class GadgetsTag(Base):
 '''
 
 
+_PROJECT_WORKER = """\
+import contextlib, importlib, io, json, os, signal, sys, traceback
+
+# Pre-import heavy side-effect-free dependencies once (no settings, composition,
+# testing plugin, sockets, or threads).
+for _mod in (
+    "sqlalchemy",
+    "sqlalchemy.orm",
+    "sqlalchemy.ext.asyncio",
+    "alembic",
+    "alembic.command",
+    "alembic.config",
+    "pydantic",
+    "pydantic_settings",
+    "fastapi",
+    "starlette",
+    "httpx",
+    "psycopg2",
+    "pytest",
+    "click",
+    "yaml",
+    "cryptography",
+    "itsdangerous",
+    "sandloom.core.archcheck",
+    "sandloom.core.observability.log_level",
+):
+    with contextlib.suppress(ImportError):
+        importlib.import_module(_mod)
+
+for _forbidden in (
+    "sandloom.core.config.settings",
+    "sandloom.core.composition",
+    "sandloom.core.testing.plugin",
+):
+    assert _forbidden not in sys.modules, f"{_forbidden} leaked into fork server"
+
+
+def _run_commands(commands):
+    results = []
+    for mod_name, *args in commands:
+        mod = importlib.import_module(mod_name)
+        buf = io.StringIO()
+        code = 0
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                ret = mod.main(args)
+            if isinstance(ret, int):
+                code = ret
+        except SystemExit as exc:
+            if isinstance(exc.code, int):
+                code = exc.code
+            elif exc.code is not None:
+                buf.write(str(exc.code))
+                code = 1
+        results.append([code, buf.getvalue()])
+    return results
+
+
+def _run_migrate(args):
+    from sandloom.core.observability import log_level
+
+    log_level.request_default("WARNING")
+    mod = importlib.import_module("sandloom.core.cli.migrate")
+    buf = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ret = mod.main(args)
+        if isinstance(ret, int):
+            code = ret
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            code = exc.code
+        elif exc.code is not None:
+            buf.write(str(exc.code))
+            code = 1
+    return [code, buf.getvalue()]
+
+
+def _run_pytest(args):
+    import pytest
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        code = int(pytest.main(args))
+    return [code, buf.getvalue()]
+
+
+_HANDLERS = {
+    "commands": lambda req: _run_commands(req["commands"]),
+    "migrate": lambda req: _run_migrate(req["args"]),
+    "pytest": lambda req: _run_pytest(req["args"]),
+}
+
+for _line in sys.stdin:
+    req = json.loads(_line)
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        try:
+            timeout = int(req.get("timeout") or 0)
+            if timeout > 0 and hasattr(signal, "alarm"):
+                signal.alarm(timeout)
+            os.environ.clear()
+            os.environ.update(req["env"])
+            root = req["cwd"]
+            os.chdir(root)
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            payload = {"ok": True, "result": _HANDLERS[req["kind"]](req)}
+        except BaseException:
+            payload = {"ok": False, "error": traceback.format_exc()}
+        data = json.dumps(payload).encode()
+        view = memoryview(data)
+        while view:
+            written = os.write(w_fd, view)
+            view = view[written:]
+        os.close(w_fd)
+        os._exit(0)
+    os.close(w_fd)
+    chunks = []
+    while True:
+        chunk = os.read(r_fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(r_fd)
+    _, status = os.waitpid(pid, 0)
+    raw = b"".join(chunks)
+    if not raw:
+        resp = {
+            "ok": False,
+            "error": f"forked child exited without response (status={status})",
+        }
+    else:
+        resp = json.loads(raw)
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+
+
 _BATCH_RUNNER = """\
 import contextlib, importlib, io, json, sys
 commands = json.loads(sys.argv[1])
@@ -1574,15 +1690,162 @@ print("__BATCH__" + json.dumps(results))
 """
 
 
+class _ProjectWorker:
+    """Lazily spawned helper subprocess that pre-imports heavy libraries once
+    and executes each isolated app CLI/pytest invocation in a forked child
+    (falling back to ``subprocess.run`` where ``os.fork`` is unavailable)."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                [sys.executable, "-c", _PROJECT_WORKER],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        return self._proc
+
+    def _call(self, req: dict[str, Any]) -> Any:
+        proc = self._ensure_started()
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+            self.close()
+            raise RuntimeError(f"project worker exited unexpectedly:\n{stderr}")
+        resp = json.loads(line)
+        if not resp["ok"]:
+            raise AssertionError(resp["error"])
+        return resp["result"]
+
+    def run_commands(
+        self,
+        root: Path,
+        env: dict[str, str],
+        commands: list[tuple[str, ...]],
+        *,
+        timeout: int = 120,
+    ) -> list[tuple[int, str]]:
+        if not hasattr(os, "fork"):
+            proc = subprocess.run(
+                [sys.executable, "-c", _BATCH_RUNNER, json.dumps(commands)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            assert "__BATCH__" in proc.stdout, proc.stdout + proc.stderr
+            payload = proc.stdout.rsplit("__BATCH__", 1)[1]
+            return [(int(code), str(out)) for code, out in json.loads(payload)]
+        raw = self._call(
+            {
+                "kind": "commands",
+                "cwd": str(root),
+                "env": env,
+                "commands": commands,
+                "timeout": timeout,
+            }
+        )
+        return [(int(code), str(out)) for code, out in raw]
+
+    def run_migrate(
+        self,
+        root: Path,
+        env: dict[str, str],
+        args: list[str],
+        *,
+        timeout: int = 180,
+    ) -> tuple[int, str]:
+        if not hasattr(os, "fork"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "sandloom.core.cli.migrate", *args],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return proc.returncode, proc.stdout + proc.stderr
+        code, out = self._call(
+            {
+                "kind": "migrate",
+                "cwd": str(root),
+                "env": env,
+                "args": args,
+                "timeout": timeout,
+            }
+        )
+        return int(code), str(out)
+
+    def run_pytest(
+        self,
+        root: Path,
+        env: dict[str, str],
+        args: list[str],
+        *,
+        timeout: int = 300,
+    ) -> tuple[int, str]:
+        if not hasattr(os, "fork"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", *args],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return proc.returncode, proc.stdout + proc.stderr
+        code, out = self._call(
+            {
+                "kind": "pytest",
+                "cwd": str(root),
+                "env": env,
+                "args": args,
+                "timeout": timeout,
+            }
+        )
+        return int(code), str(out)
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+@pytest.fixture(scope="module")
+def _project_worker() -> Iterator[_ProjectWorker]:
+    """Module-scoped fork server shared by tests that run CLI/pytest against
+    generated apps."""
+    worker = _ProjectWorker()
+    try:
+        yield worker
+    finally:
+        worker.close()
+
+
 def _app_commands(
-    root: Path, database_url: str, commands: list[tuple[str, ...]]
+    worker: _ProjectWorker,
+    root: Path,
+    database_url: str,
+    commands: list[tuple[str, ...]],
 ) -> list[tuple[int, str]]:
-    """Run multiple ``<module>.main(args)`` calls in one child Python process
+    """Run multiple ``<module>.main(args)`` calls in one isolated child process
     on ``database_url`` (no database or Redis is reached: the static steps
     only read the URL)."""
-    import os
-    import subprocess
-
     from sandloom.core.cli.stack_files import infra_json
 
     env = {
@@ -1603,21 +1866,11 @@ def _app_commands(
             }
         ),
     }
-    proc = subprocess.run(
-        [sys.executable, "-c", _BATCH_RUNNER, json.dumps(commands)],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert "__BATCH__" in proc.stdout, proc.stdout + proc.stderr
-    payload = proc.stdout.rsplit("__BATCH__", 1)[1]
-    return [(int(code), str(out)) for code, out in json.loads(payload)]
+    return worker.run_commands(root, env, commands, timeout=120)
 
 
 def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
-    tmp_path: Path,
+    tmp_path: Path, _project_worker: _ProjectWorker
 ) -> None:
     """An app on SQLite cannot write a revision (``sandloom migrate new``
     refuses, SANDLOOM-B028): its ``sandloom test`` chain steps skip, saying
@@ -1633,7 +1886,7 @@ def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
     migrate = "sandloom.core.cli.migrate"
 
     (code, out), (drift_code, drift_out) = _app_commands(
-        root, sqlite, [static, (migrate, "drift")]
+        _project_worker, root, sqlite, [static, (migrate, "drift")]
     )
     assert code == 0, out
     assert "migration chains (SANDLOOM-T002): coverage and ownership skipped" in out
@@ -1647,6 +1900,7 @@ def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
     )
 
     pg_results = _app_commands(
+        _project_worker,
         root,
         postgresql,
         [
@@ -1676,6 +1930,6 @@ def test_a_model_change_on_sqlite_passes_the_chain_checks_with_a_skip(
     assert "SANDLOOM-T002" not in out and "cannot reach" in out, out
     (models / "tag.py").unlink()
     ((code, out),) = _app_commands(
-        root, postgresql, [(migrate, "upgrade-all", "--apply")]
+        _project_worker, root, postgresql, [(migrate, "upgrade-all", "--apply")]
     )
     assert "SANDLOOM-T002" not in out and "cannot reach" in out, out
