@@ -176,6 +176,7 @@ class And(Requirement):
 
     def __init__(self, *parts: Requirement) -> None:
         self.parts = _flatten(And, parts)
+        self._sorted = tuple(sorted(self.parts, key=lambda r: r.tier))
         self.tier = max((p.tier for p in self.parts), default=TIER_CLAIM)
 
     async def evaluate(self, ctx: AuthzContext) -> bool:
@@ -183,7 +184,7 @@ class And(Requirement):
 
     async def decide(self, ctx: AuthzContext) -> AccessDecision:
         # Cheapest-tier first; the first non-allowing operand decides.
-        for part in sorted(self.parts, key=lambda r: r.tier):
+        for part in self._sorted:
             decision = await part.decide(ctx)
             if not decision.allowed:
                 return decision
@@ -224,6 +225,7 @@ class Or(Requirement):
 
     def __init__(self, *parts: Requirement) -> None:
         self.parts = _flatten(Or, parts)
+        self._sorted = tuple(sorted(self.parts, key=lambda r: r.tier))
         self.tier = max((p.tier for p in self.parts), default=TIER_CLAIM)
 
     async def evaluate(self, ctx: AuthzContext) -> bool:
@@ -231,7 +233,7 @@ class Or(Requirement):
 
     async def decide(self, ctx: AuthzContext) -> AccessDecision:
         denials: list[AccessDecision] = []
-        for part in sorted(self.parts, key=lambda r: r.tier):
+        for part in self._sorted:
             decision = await part.decide(ctx)
             if decision.allowed:
                 return decision

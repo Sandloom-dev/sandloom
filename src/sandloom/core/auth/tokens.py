@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -360,34 +361,92 @@ def _verification_keys(token: str) -> list[Any]:
 
 #: Verified-token cache bound: the newest tokens this process verified.
 VERIFIED_TOKEN_CACHE_SIZE = 2048
-#: token -> (verification settings + claim policy marker, trusted view as
-#: JSON, iat, nbf | None, exp): ONLY tokens whose signature and claims
-#: verified. A hit re-checks the time claims exactly as PyJWT does;
-#: everything else about a token is immutable, and its trusted view
-#: (ADR-0014 decision 3) only changes with the policy (in the key).
-#: Claims are kept serialized so every hit returns fresh objects.
-_verified_tokens: dict[
-    str, tuple[tuple[Any, ...], bytes, int | float, int | float | None, int | float]
-] = {}
+#: token -> (settings/policy epoch, trusted view as JSON, iat, nbf | None,
+#: exp): ONLY tokens whose signature and claims verified. A hit re-checks the
+#: time claims exactly as PyJWT does; everything else about a token is
+#: immutable, and its trusted view (ADR-0014 decision 3) only changes with the
+#: policy (included in the epoch). Claims are kept serialized so every hit
+#: returns fresh objects. LRU-ordered so hot tokens never thrash.
+_verified_tokens: OrderedDict[
+    str, tuple[int, bytes, int | float, int | float | None, int | float]
+] = OrderedDict()
+
+_settings_epoch: int = 0
+_settings_snapshot: tuple[Any, ...] | None = None
+_settings_prev_secrets: tuple[Any, ...] = ()
+_settings_public_keys: Any = None
+_settings_public_keys_len: int = 0
 
 
-def _verification_settings() -> tuple[Any, ...]:
-    """Every setting a verification verdict depends on (compared on each hit)."""
+def _verification_epoch(policy_marker: Any) -> int:
+    """Monotonic epoch for the current verification settings + claim policy.
+
+    Avoids rebuilding tuples or comparing ``jwt_public_keys`` dicts on every
+    cache hit, while immediately invalidating cached entries whenever any
+    verification setting (or ``settings`` itself or ``policy_marker``) changes.
+    """
+    global _settings_epoch, _settings_snapshot, _settings_prev_secrets
+    global _settings_public_keys, _settings_public_keys_len
     s = settings
-    return (
+    prev = s.jwt_previous_secrets
+    pubkeys = s.jwt_public_keys
+    pub_len = len(pubkeys)
+    snap = _settings_snapshot
+    if snap is not None:
+        (
+            c_settings,
+            c_alg,
+            c_secret,
+            c_kid,
+            c_aud,
+            c_iss,
+            c_leeway,
+            c_env,
+            c_env_explicit,
+            c_marker,
+        ) = snap
+        if (
+            s is c_settings
+            and pubkeys is _settings_public_keys
+            and pub_len == _settings_public_keys_len
+            and s.jwt_algorithm == c_alg
+            and s.jwt_secret == c_secret
+            and s.jwt_kid == c_kid
+            and s.jwt_audience == c_aud
+            and s.jwt_issuer == c_iss
+            and s.jwt_leeway_seconds == c_leeway
+            and s.environment == c_env
+            and s.environment_explicit == c_env_explicit
+            and policy_marker == c_marker
+            and (
+                (not prev and not _settings_prev_secrets)
+                or (
+                    len(prev) == len(_settings_prev_secrets)
+                    and all(
+                        a == b
+                        for a, b in zip(prev, _settings_prev_secrets, strict=True)
+                    )
+                )
+            )
+        ):
+            return _settings_epoch
+    _settings_epoch += 1
+    _settings_snapshot = (
+        s,
         s.jwt_algorithm,
         s.jwt_secret,
-        tuple(s.jwt_previous_secrets),
         s.jwt_kid,
-        s.jwt_public_keys,
         s.jwt_audience,
         s.jwt_issuer,
         s.jwt_leeway_seconds,
-        # A development token verifies only where this is dev or test, and
-        # was set (dev_environment_problem).
         s.environment,
         s.environment_explicit,
+        policy_marker,
     )
+    _settings_prev_secrets = tuple(prev) if prev else ()
+    _settings_public_keys = pubkeys
+    _settings_public_keys_len = pub_len
+    return _settings_epoch
 
 
 def _numeric_time_claim(value: Any) -> int | float:
@@ -398,7 +457,9 @@ def _numeric_time_claim(value: Any) -> int | float:
     return value
 
 
-def _remember_verified(token: str, config: tuple[Any, ...], claims: Any) -> None:
+def _remember_verified(token: str, epoch: int, claims: Any) -> None:
+    if VERIFIED_TOKEN_CACHE_SIZE <= 0:
+        return
     try:
         iat = _numeric_time_claim(claims["iat"])
         exp = _numeric_time_claim(claims["exp"])
@@ -407,9 +468,11 @@ def _remember_verified(token: str, config: tuple[Any, ...], claims: Any) -> None
         raw = meteorjson.dumps(claims)
     except (KeyError, TypeError, ValueError, OverflowError, meteorjson.JSONEncodeError):
         return
-    if len(_verified_tokens) >= VERIFIED_TOKEN_CACHE_SIZE:
-        _verified_tokens.pop(next(iter(_verified_tokens)), None)
-    _verified_tokens[token] = (config, raw, iat, nbf, exp)
+    if token not in _verified_tokens:
+        while len(_verified_tokens) >= VERIFIED_TOKEN_CACHE_SIZE:
+            _verified_tokens.popitem(last=False)
+    _verified_tokens[token] = (epoch, raw, iat, nbf, exp)
+    _verified_tokens.move_to_end(token)
 
 
 def _claim_policy() -> ClaimAuthorities:
@@ -443,10 +506,10 @@ def decode_token(token: str) -> dict[str, Any] | None:
     verified token and cached with it, the policy's marker in the key.
     """
     policy = _claim_policy()
-    config = (*_verification_settings(), policy.marker)
+    epoch = _verification_epoch(policy.marker)
     cached = _verified_tokens.get(token)
-    if cached is not None and cached[0] == config:
-        _config, raw, iat, nbf, exp = cached
+    if cached is not None and cached[0] == epoch:
+        _epoch, raw, iat, nbf, exp = cached
         now = time.time()
         leeway = settings.jwt_leeway_seconds
         if iat > now + leeway or (nbf is not None and nbf > now + leeway):
@@ -454,11 +517,12 @@ def decode_token(token: str) -> dict[str, Any] | None:
         if exp <= now - leeway:
             _verified_tokens.pop(token, None)
             return None
+        _verified_tokens.move_to_end(token)
         return cast(dict[str, Any], meteorjson.loads(raw))
     claims = _decode_token_uncached(token)
     if claims is not None:
         _claims_view.apply_view(claims, policy)
-        _remember_verified(token, config, claims)
+        _remember_verified(token, epoch, claims)
     return claims
 
 
