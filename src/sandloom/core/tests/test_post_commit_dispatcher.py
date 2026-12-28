@@ -52,20 +52,41 @@ def _load_test_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def engine() -> AsyncGenerator[AsyncEngine, None]:
+async def _clear_outbox(eng: AsyncEngine) -> None:
+    """Empty ``outbox_messages`` without dropping the table."""
+    async with eng.begin() as conn:
+        if eng.dialect.name == "postgresql":
+            await conn.execute(
+                text("TRUNCATE TABLE outbox_messages RESTART IDENTITY CASCADE")
+            )
+        else:
+            await conn.execute(text("DELETE FROM outbox_messages"))
+
+
+@pytest_asyncio.fixture(scope="module")
+async def _engine_schema() -> AsyncGenerator[AsyncEngine, None]:
     url = os.getenv("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not configured for tests")
     eng = create_async_engine(url, echo=False)
-    async with eng.begin() as conn:
-        await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
-        await conn.run_sync(OutboxMessage.metadata.create_all)
-    yield eng
-    await uow_mod_dispatch.drain_post_commit()
-    async with eng.begin() as conn:
-        await conn.execute(text("DELETE FROM outbox_messages"))
-    await eng.dispose()
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(
+                lambda c: OutboxMessage.__table__.drop(c, checkfirst=True)
+            )
+            await conn.run_sync(OutboxMessage.metadata.create_all)
+        yield eng
+    finally:
+        await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def engine(_engine_schema: AsyncEngine) -> AsyncGenerator[AsyncEngine, None]:
+    try:
+        yield _engine_schema
+    finally:
+        await uow_mod_dispatch.drain_post_commit()
+        await _clear_outbox(_engine_schema)
 
 
 @pytest.fixture
