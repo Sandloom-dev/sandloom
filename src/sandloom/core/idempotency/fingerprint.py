@@ -86,24 +86,56 @@ def _canonical_tenant_id(value: object) -> str | None:
         return raw
 
 
+def _authorized_tenants(claims: dict[str, Any]) -> tuple[frozenset[str], str | None]:
+    """Canonical tenant IDs authorized by a verified access token."""
+    preferred: str | None = None
+    allowed: set[str] = set()
+    for key in ("tenant_id", "org_id"):
+        raw = claims.get(key)
+        if raw is None:
+            continue
+        val = _canonical_tenant_id(raw)
+        if val is not None:
+            allowed.add(val)
+            if preferred is None:
+                preferred = val
+    raw_ids = claims.get("tenant_ids")
+    if isinstance(raw_ids, (list, tuple, set)):
+        for item in raw_ids:
+            if item is None:
+                continue
+            val = _canonical_tenant_id(item)
+            if val is not None:
+                allowed.add(val)
+    return frozenset(allowed), preferred
+
+
 def _tenant_identity(request: Request) -> str:
-    """Resolve the effective tenant using the same precedence as TenantScope."""
+    """Resolve the effective tenant using the same precedence as TenantScope.
+
+    When a verified access token is present and ``TenantScope`` has not bound a
+    tenant, ``X-Tenant-Id`` is honoured only if the token authorizes it; an
+    unverified header cannot mint new idempotency namespaces to bypass dedupe.
+    """
 
     bound = _tenant.current_tenant_id_optional()
     if bound is not None:
         return f"t:{bound}"
 
     header_tenant = _canonical_tenant_id(request.headers.get("X-Tenant-Id", ""))
+    claims = _bearer.bearer_claims(request)
+    if claims is not None:
+        allowed, preferred = _authorized_tenants(claims)
+        if header_tenant is not None and header_tenant in allowed:
+            return f"t:{header_tenant}"
+        if preferred is not None:
+            return f"t:{preferred}"
+        if len(allowed) == 1:
+            return f"t:{next(iter(allowed))}"
+        return "t:none"
+
     if header_tenant is not None:
         return f"t:{header_tenant}"
-
-    claims = _bearer.bearer_claims(request)
-    if claims:
-        claim_tenant = _canonical_tenant_id(
-            claims.get("tenant_id") or claims.get("org_id") or ""
-        )
-        if claim_tenant is not None:
-            return f"t:{claim_tenant}"
     return "t:none"
 
 

@@ -3,6 +3,7 @@ during a rotation, the signing-role check and the verified-token cache."""
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from collections.abc import Mapping
@@ -365,7 +366,9 @@ VERIFIED_TOKEN_CACHE_SIZE = 2048
 #: everything else about a token is immutable, and its trusted view
 #: (ADR-0014 decision 3) only changes with the policy (in the key).
 #: Claims are kept serialized so every hit returns fresh objects.
-_verified_tokens: dict[str, tuple[tuple[Any, ...], bytes, int, Any, int]] = {}
+_verified_tokens: dict[
+    str, tuple[tuple[Any, ...], bytes, int | float, int | float | None, int | float]
+] = {}
 
 
 def _verification_settings() -> tuple[Any, ...]:
@@ -387,11 +390,20 @@ def _verification_settings() -> tuple[Any, ...]:
     )
 
 
+def _numeric_time_claim(value: Any) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("time claim must be numeric")
+    if not math.isfinite(value):
+        raise ValueError("time claim must be finite")
+    return value
+
+
 def _remember_verified(token: str, config: tuple[Any, ...], claims: Any) -> None:
     try:
-        iat = int(claims["iat"])
-        exp = int(claims["exp"])
-        nbf = int(claims["nbf"]) if claims.get("nbf") is not None else None
+        iat = _numeric_time_claim(claims["iat"])
+        exp = _numeric_time_claim(claims["exp"])
+        raw_nbf = claims.get("nbf")
+        nbf = _numeric_time_claim(raw_nbf) if raw_nbf is not None else None
         raw = meteorjson.dumps(claims)
     except (KeyError, TypeError, ValueError, OverflowError, meteorjson.JSONEncodeError):
         return

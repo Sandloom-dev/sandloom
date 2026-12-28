@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -191,6 +192,11 @@ async def read_revocations(
                 mark = float(str(valid_after))
             except ValueError:
                 logger.warning("tokens_revoked row %s without valid_after", row["id"])
+                continue
+            if not math.isfinite(mark):
+                logger.warning(
+                    "tokens_revoked row %s with non-finite valid_after", row["id"]
+                )
                 continue
             if user and mark > marks.get(str(user), 0.0):
                 marks[str(user)] = mark
