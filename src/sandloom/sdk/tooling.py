@@ -9,12 +9,24 @@ docs: docs/reference/sdk/tooling.md; signatures: sandloom docs <name>
 .. end sandloom-reference
 """
 
-from sandloom.core.cli.contracts import (
-    main,
-)
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING
+
 from sandloom.sdk._prim.docs import (
     docs_main,
 )
+
+if TYPE_CHECKING:
+    from sandloom.core.cli.contracts import main as main
+
+
+def __getattr__(name: str) -> object:
+    if name == "main":
+        return importlib.import_module("sandloom.core.cli.contracts").main
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "docs_main",

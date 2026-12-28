@@ -189,7 +189,105 @@ def iter_module_test_files(rules: ArchRules, module: str) -> Iterator[Path]:
             yield py
 
 
-def check_test_imports(rules: ArchRules, module: str) -> list[Violation]:
+@dataclass(frozen=True, slots=True)
+class _ModuleFiles:
+    """Single-walk file slices for one business module within one run."""
+
+    all_module: tuple[Path, ...]
+    non_migration: tuple[Path, ...]
+    tests: tuple[Path, ...]
+    tests_non_migration: tuple[Path, ...]
+    schemas: tuple[Path, ...]
+
+
+def _slice_module_files(
+    rules: ArchRules, module: str, raw_files: Iterable[Path]
+) -> _ModuleFiles:
+    base = rules.modules_path / module
+    mod_parts = base.relative_to(rules.modules_path).parts
+    mod_len = len(mod_parts)
+    all_module: list[Path] = []
+    non_migration: list[Path] = []
+    tests: list[Path] = []
+    tests_non_migration: list[Path] = []
+    schema_head: list[Path] = []
+    schema_dir: list[Path] = []
+    for py in raw_files:
+        rel_mod = py.relative_to(rules.modules_path)
+        parts = rel_mod.parts
+        sub = parts[mod_len:]
+        if sub == ("schemas.py",):
+            schema_head.append(py)
+        elif sub and sub[0] == "schemas":
+            schema_dir.append(py)
+        if any(p.startswith(".") for p in parts) or "__pycache__" in parts:
+            continue
+        if "tests" in parts:
+            tests.append(py)
+            if "migrations" not in parts:
+                tests_non_migration.append(py)
+            continue
+        all_module.append(py)
+        if "migrations" not in parts:
+            non_migration.append(py)
+    return _ModuleFiles(
+        all_module=tuple(all_module),
+        non_migration=tuple(non_migration),
+        tests=tuple(tests),
+        tests_non_migration=tuple(tests_non_migration),
+        schemas=tuple(schema_head + schema_dir),
+    )
+
+
+def _index_modules(
+    rules: ArchRules,
+    modules: list[str],
+    *,
+    walk_root: bool,
+) -> tuple[list[Path] | None, dict[str, _ModuleFiles]]:
+    """Walk ``rules.modules_path`` (when ``walk_root``) or each module dir once."""
+    all_files: list[Path] | None = None
+    index: dict[str, _ModuleFiles] = {}
+    if walk_root:
+        all_files = sorted(rules.modules_path.rglob("*.py"))
+        by_first: dict[str, list[Path]] = {}
+        for py in all_files:
+            rel_mod = py.relative_to(rules.modules_path)
+            if rel_mod.parts:
+                by_first.setdefault(rel_mod.parts[0], []).append(py)
+        for module in modules:
+            base = rules.modules_path / module
+            if base.is_symlink():
+                raw = sorted(base.rglob("*.py"))
+            else:
+                mod_parts = base.relative_to(rules.modules_path).parts
+                candidates = by_first.get(mod_parts[0], []) if mod_parts else []
+                raw = (
+                    candidates
+                    if len(mod_parts) == 1
+                    else [
+                        py
+                        for py in candidates
+                        if py.relative_to(rules.modules_path).parts[: len(mod_parts)]
+                        == mod_parts
+                    ]
+                )
+            index[module] = _slice_module_files(rules, module, raw)
+    else:
+        for module in modules:
+            raw = sorted((rules.modules_path / module).rglob("*.py"))
+            index[module] = _slice_module_files(rules, module, raw)
+    return all_files, index
+
+
+def check_test_imports(
+    rules: ArchRules,
+    module: str,
+    *,
+    _test_files: Iterable[Path] | None = None,
+    _business_modules: list[str] | None = None,
+    _installed_packages: list[str] | None = None,
+) -> list[Violation]:
     """``test-imports``: module tests import only their whitelist.
 
     The whitelist is ``public_api`` + ``shared_api`` + ``test_api`` + the
@@ -200,14 +298,23 @@ def check_test_imports(rules: ArchRules, module: str) -> list[Violation]:
     """
     own = rules.module_package(module)
     allowed = (*rules.public_api, *rules.shared_api, *rules.test_api)
+    biz = rules.business_modules() if _business_modules is None else _business_modules
+    installed = (
+        installed_module_packages(rules)
+        if _installed_packages is None
+        else _installed_packages
+    )
     namespaces = (
         "sandloom",
         *([rules.modules_package] if rules.modules_package else []),
-        *(rules.module_package(m) for m in rules.business_modules()),
-        *installed_module_packages(rules),
+        *(rules.module_package(m) for m in biz),
+        *installed,
     )
     violations: list[Violation] = []
-    for py in iter_module_test_files(rules, module):
+    test_files = (
+        iter_module_test_files(rules, module) if _test_files is None else _test_files
+    )
+    for py in test_files:
         rel = py.relative_to(rules.root) if rules.root in py.parents else py
         try:
             hits = az.module_test_import_hits(
@@ -229,7 +336,12 @@ def check_test_imports(rules: ArchRules, module: str) -> list[Violation]:
     return violations
 
 
-def check_portable_sql(rules: ArchRules, module: str) -> list[Violation]:
+def check_portable_sql(
+    rules: ArchRules,
+    module: str,
+    *,
+    _files: _ModuleFiles | None = None,
+) -> list[Violation]:
     """``portable-sql``: the module's code and its tests call only the SQL
     functions every database runs alike and mark their raw SQL.
 
@@ -238,14 +350,23 @@ def check_portable_sql(rules: ArchRules, module: str) -> list[Violation]:
     SQL ran only on PostgreSQL until SQLite came. Migrations are exempt (one
     database's DDL history).
     """
-    files = [
-        *((py, False) for py in iter_module_files(rules, module, skip_migrations=True)),
-        *(
-            (py, True)
-            for py in iter_module_test_files(rules, module)
-            if "migrations" not in py.relative_to(rules.modules_path).parts
-        ),
-    ]
+    if _files is not None:
+        files = [
+            *((py, False) for py in _files.non_migration),
+            *((py, True) for py in _files.tests_non_migration),
+        ]
+    else:
+        files = [
+            *(
+                (py, False)
+                for py in iter_module_files(rules, module, skip_migrations=True)
+            ),
+            *(
+                (py, True)
+                for py in iter_module_test_files(rules, module)
+                if "migrations" not in py.relative_to(rules.modules_path).parts
+            ),
+        ]
     violations: list[Violation] = []
     for py, test_file in files:
         try:
@@ -259,7 +380,12 @@ def check_portable_sql(rules: ArchRules, module: str) -> list[Violation]:
     return violations
 
 
-def check_tenant_scoped_models(rules: ArchRules) -> list[Violation]:
+def check_tenant_scoped_models(
+    rules: ArchRules,
+    *,
+    _module_files: dict[str, _ModuleFiles] | None = None,
+    _business_modules: list[str] | None = None,
+) -> list[Violation]:
     """``tenant-scoped-models``: a table with ``tenant_id`` is ``TenantScoped``.
 
     Scans every non-test, non-migration file of every business module. A hit
@@ -269,8 +395,14 @@ def check_tenant_scoped_models(rules: ArchRules) -> list[Violation]:
     """
     violations: list[Violation] = []
     used: set[str] = set()
-    for module in rules.business_modules():
-        for py in iter_module_files(rules, module, skip_migrations=True):
+    biz = rules.business_modules() if _business_modules is None else _business_modules
+    for module in biz:
+        source_files: Iterable[Path] = (
+            _module_files[module].non_migration
+            if _module_files is not None
+            else iter_module_files(rules, module, skip_migrations=True)
+        )
+        for py in source_files:
             try:
                 hits = az.tenant_column_hits(py)
             except SyntaxError as exc:
@@ -410,7 +542,19 @@ def driver_import_violations(
     ]
 
 
-def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
+def _precompute_layer_allowed(rules: ArchRules) -> dict[str, set[str]]:
+    allowed: dict[str, set[str]] = {}
+    for frm, to in rules.layer_rules:
+        allowed.setdefault(frm, set()).update(to)
+    return allowed
+
+
+def check_manifest_imports(  # noqa: C901
+    rules: ArchRules,
+    *,
+    _all_files: Iterable[Path] | None = None,
+    _installed_packages: list[str] | None = None,
+) -> list[Violation]:
     """Public-API, forbidden-pattern and (optional) kernel layering checks.
 
     Scans every non-test, non-migration file under ``modules_path`` (the
@@ -421,8 +565,16 @@ def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
     """
     violations: list[Violation] = []
     own_prefix = rules.modules_package
-    installed = installed_module_packages(rules)
-    for file in sorted(rules.modules_path.rglob("*.py")):
+    installed = (
+        installed_module_packages(rules)
+        if _installed_packages is None
+        else _installed_packages
+    )
+    layer_allowed = _precompute_layer_allowed(rules) if rules.layers_enabled else {}
+    all_files = (
+        sorted(rules.modules_path.rglob("*.py")) if _all_files is None else _all_files
+    )
+    for file in all_files:
         rel_mod = file.relative_to(rules.modules_path)
         if any(p.startswith(".") for p in rel_mod.parts):
             continue
@@ -452,7 +604,9 @@ def check_manifest_imports(rules: ArchRules) -> list[Violation]:  # noqa: C901
         )
         imports = list(dict.fromkeys(imported for _line, imported, _text in refs))
         if in_kernel:
-            violations += _layer_violations(rules, file, rel, imports)
+            violations += _layer_violations(
+                rules, file, rel, imports, layer_allowed=layer_allowed
+            )
             continue
         import_lines: dict[str, list[int]] = {}
         for line, imported, _text in refs:
@@ -531,20 +685,27 @@ def _layer_of(module: str, defs: dict[str, set[str]]) -> str | None:
 
 
 def _layer_violations(
-    rules: ArchRules, file: Path, rel: Path, imports: list[str]
+    rules: ArchRules,
+    file: Path,
+    rel: Path,
+    imports: list[str],
+    *,
+    layer_allowed: dict[str, set[str]] | None = None,
 ) -> list[Violation]:
     out: list[Violation] = []
     rel_src = file.relative_to(rules.source_root).with_suffix("")
     mod_name = ".".join(rel_src.parts)
     own = _layer_of(mod_name, rules.layers_defs)
+    if own is None:
+        return out
+    allowed_map = (
+        _precompute_layer_allowed(rules) if layer_allowed is None else layer_allowed
+    )
+    allowed = allowed_map.get(own, set())
     for imp in imports:
         target = _layer_of(imp, rules.layers_defs)
-        if not (own and target):
+        if not target:
             continue
-        allowed: set[str] = set()
-        for frm, to in rules.layer_rules:
-            if frm == own:
-                allowed |= to
         if target not in allowed:
             out.append(
                 Violation("framework-imports", file, f"{imp} (layer {own} -> {target})")
@@ -560,14 +721,16 @@ def _per_module_rules(
     module: str,
     *,
     tenant_tables: frozenset[str] | None = None,
+    modules: list[str] | None = None,
+    drivers: list[str] | None = None,
 ) -> dict[str, PerFile]:
-    modules = rules.business_modules()
+    biz = rules.business_modules() if modules is None else modules
     package = rules.modules_package
     roots = rules.model_roots
-    drivers = installed_driver_modules()
+    driver_list = installed_driver_modules() if drivers is None else drivers
     return {
         "module-boundaries": lambda p: az.find_cross_module_imports(
-            p, module, modules, modules_package=package
+            p, module, biz, modules_package=package
         ),
         "raw-provider": az.find_raw_provider_calls,
         "unsafe-tenant-sql": lambda p: (
@@ -582,7 +745,7 @@ def _per_module_rules(
         "cursor-listener": az.find_cursor_listeners,
         "infra-imports": lambda p: (
             az.find_legacy_infra_imports(p)
-            + driver_import_violations(p, rules, drivers)
+            + driver_import_violations(p, rules, driver_list)
         ),
         # A migration is one database's DDL history: dialect types belong there.
         "dialect-imports": lambda p: (
@@ -633,42 +796,68 @@ def run_checks(  # noqa: C901
         raise ValueError(
             f"unknown rule(s) {sorted(unknown)}; choose from {sorted(known)}"
         )
+    modules = rules.business_modules()
+    all_files, module_files = _index_modules(
+        rules, modules, walk_root="framework-imports" in selected
+    )
+    installed_pkgs = (
+        installed_module_packages(rules)
+        if {"framework-imports", "test-imports"} & selected
+        else []
+    )
+    drivers = installed_driver_modules() if "infra-imports" in selected else []
     violations: list[Violation] = []
     if "framework-imports" in selected:
-        violations += check_manifest_imports(rules)
+        violations += check_manifest_imports(
+            rules, _all_files=all_files, _installed_packages=installed_pkgs
+        )
     if "tenant-scoped-models" in selected:
-        violations += check_tenant_scoped_models(rules)
-    violations += _api10_tree_checks(rules, selected)
+        violations += check_tenant_scoped_models(
+            rules, _module_files=module_files, _business_modules=modules
+        )
+    violations += _api10_tree_checks(
+        rules, selected, _module_files=module_files, _business_modules=modules
+    )
     tenant_tables: frozenset[str] | None = None
     if "unsafe-tenant-sql" in selected:
         tenant_tables = az.collect_tenant_tables(
-            py
-            for mod in rules.business_modules()
-            for py in iter_module_files(rules, mod, skip_migrations=True)
+            py for mod in modules for py in module_files[mod].non_migration
         )
-    for module in rules.business_modules():
-        violations += _module_level_checks(rules, module, selected)
+    for module in modules:
+        sliced = module_files[module]
+        violations += _module_level_checks(rules, module, selected, _files=sliced)
         per_file = {
             k: v
             for k, v in _per_module_rules(
-                rules, module, tenant_tables=tenant_tables
+                rules,
+                module,
+                tenant_tables=tenant_tables,
+                modules=modules,
+                drivers=drivers,
             ).items()
             if k in selected
         }
-        for py in iter_module_files(rules, module):
-            for rule, analyzer in per_file.items():
-                try:
-                    found = analyzer(py)
-                except SyntaxError as exc:
-                    violations.append(Violation(rule, py, f"syntax error: {exc}"))
-                    continue
-                violations += [Violation(rule, py, d) for d in found]
+        if per_file:
+            for py in sliced.all_module:
+                for rule, analyzer in per_file.items():
+                    try:
+                        found = analyzer(py)
+                    except SyntaxError as exc:
+                        violations.append(Violation(rule, py, f"syntax error: {exc}"))
+                        continue
+                    violations += [Violation(rule, py, d) for d in found]
         if "test-imports" in selected:
-            violations += check_test_imports(rules, module)
+            violations += check_test_imports(
+                rules,
+                module,
+                _test_files=sliced.tests,
+                _business_modules=modules,
+                _installed_packages=installed_pkgs,
+            )
         if "portable-sql" in selected:
-            violations += check_portable_sql(rules, module)
+            violations += check_portable_sql(rules, module, _files=sliced)
         if "schema-orm-imports" in selected:
-            for py in iter_schema_files(rules, module):
+            for py in sliced.schemas:
                 try:
                     found = az.find_schema_orm_imports(py)
                 except SyntaxError as exc:
@@ -677,16 +866,40 @@ def run_checks(  # noqa: C901
                     )
                     continue
                 violations += [Violation("schema-orm-imports", py, d) for d in found]
-    return [_unwaivable_note(v) for v in violations if not _waived(v)]
+    kept: list[Violation] = []
+    for v in violations:
+        named = _waiver_comment(v)
+        waives_this = named is not None and named in {v.rule, v.code}
+        if waives_this and v.rule not in NON_WAIVABLE_RULES:
+            continue
+        if waives_this and v.rule in NON_WAIVABLE_RULES:
+            v = replace(
+                v,
+                detail=f"{v.detail} (the `# sandloom: allow` comment on this "
+                "line does not apply: this rule cannot be waived)",
+            )
+        kept.append(v)
+    return kept
 
 
-def _api10_tree_checks(rules: ArchRules, selected: set[str]) -> list[Violation]:
+def _api10_tree_checks(
+    rules: ArchRules,
+    selected: set[str],
+    *,
+    _module_files: dict[str, _ModuleFiles] | None = None,
+    _business_modules: list[str] | None = None,
+) -> list[Violation]:
     """The Public API 1.0 checks over every business module (spec §5, §7.3)."""
     out: list[Violation] = []
     analyzers = {k: v for k, v in a10.per_file_rules().items() if k in selected}
     modules: dict[str, list[Path]] = {}
-    for module in rules.business_modules():
-        files = list(iter_module_files(rules, module, skip_migrations=True))
+    biz = rules.business_modules() if _business_modules is None else _business_modules
+    for module in biz:
+        files = (
+            list(_module_files[module].non_migration)
+            if _module_files is not None
+            else list(iter_module_files(rules, module, skip_migrations=True))
+        )
         modules[module] = files
         for py in files:
             for rule, analyzer in analyzers.items():
@@ -714,10 +927,21 @@ def _api10_tree_checks(rules: ArchRules, selected: set[str]) -> list[Violation]:
 
 
 def _module_level_checks(
-    rules: ArchRules, module: str, selected: set[str]
+    rules: ArchRules,
+    module: str,
+    selected: set[str],
+    *,
+    _files: _ModuleFiles | None = None,
 ) -> list[Violation]:
     """The rules of :mod:`sandloom.core.archcheck.module_rules` for one module."""
-    files = list(iter_module_files(rules, module, skip_migrations=True))
+    files = (
+        list(_files.non_migration)
+        if _files is not None
+        else list(iter_module_files(rules, module, skip_migrations=True))
+    )
+    test_files: Iterable[Path] = (
+        _files.tests if _files is not None else iter_module_test_files(rules, module)
+    )
     module_dir = rules.modules_path / module
     out: list[Violation] = []
     checks: dict[str, Callable[[], list[tuple[Path, str]]]] = {
@@ -735,7 +959,7 @@ def _module_level_checks(
         "generated-reserved": lambda: gr.find_reserved_generated_problems(
             module_dir,
             rules.module_package(module),
-            [*files, *iter_module_test_files(rules, module)],
+            [*files, *test_files],
         ),
     }
     for rule, check in checks.items():
