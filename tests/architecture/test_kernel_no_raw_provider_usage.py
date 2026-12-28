@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import ast
 import functools
+import re
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -150,7 +152,24 @@ def kernel_files() -> list[Path]:
 # -- rule 1: escape hatches ----------------------------------------------------
 
 
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _has_nfkc_ascii_ident(source: str) -> bool:
+    """True if any non-ASCII char NFKC-normalizes to an ASCII letter or ``_``."""
+    if source.isascii():
+        return False
+    return any(
+        ch.isascii() and (ch.isalpha() or ch == "_")
+        for run in _NON_ASCII.findall(source)
+        for ch in unicodedata.normalize("NFKC", run)
+    )
+
+
 def find_native_calls(path: Path) -> list[str]:
+    source = repo_scan.read_text(path)
+    if not _has_nfkc_ascii_ident(source) and "native" not in source:
+        return []
     tree = repo_scan.parse(path)
     return [
         f"Line {node.lineno}: .{node.func.attr}(...)"
@@ -161,9 +180,23 @@ def find_native_calls(path: Path) -> list[str]:
     ]
 
 
+_RAW_TOKENS = ("raw_client", "raw_backend", "redis_client", ".raw", "'raw'", '"raw"')
+
+
 def escape_hatch_sites(path: Path) -> Counter[str]:
+    source = repo_scan.read_text(path)
+    if not _has_nfkc_ascii_ident(source):
+        has_raw = any(tok in source for tok in _RAW_TOKENS)
+        has_native = "native" in source
+        if not has_raw and not has_native:
+            return Counter()
+        raw_hits = find_raw_provider_calls(path) if has_raw else []
+        native_hits = find_native_calls(path) if has_native else []
+    else:
+        raw_hits = find_raw_provider_calls(path)
+        native_hits = find_native_calls(path)
     sites: Counter[str] = Counter()
-    for hit in [*find_raw_provider_calls(path), *find_native_calls(path)]:
+    for hit in [*raw_hits, *native_hits]:
         name = next(
             (
                 m
@@ -226,6 +259,9 @@ def driver_only_members() -> frozenset[str]:
     """
     names: set[str] = set()
     for path in driver_sources():
+        source = repo_scan.read_text(path)
+        if not _has_nfkc_ascii_ident(source) and "Provider" not in source:
+            continue
         for node in ast.walk(repo_scan.parse(path)):
             if not (isinstance(node, ast.ClassDef) and node.name.endswith("Provider")):
                 continue
@@ -254,6 +290,13 @@ def probe_sites(
     declared: frozenset[str],
     driver_only: frozenset[str] = frozenset(),
 ) -> Counter[str]:
+    source = repo_scan.read_text(path)
+    if (
+        not _has_nfkc_ascii_ident(source)
+        and "getattr" not in source
+        and "hasattr" not in source
+    ):
+        return Counter()
     sites: Counter[str] = Counter()
     for node in ast.walk(repo_scan.parse(path)):
         if not (

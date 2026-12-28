@@ -496,7 +496,7 @@ CHECKED_WORKFLOWS = ("ci.yml", "docs.yml", "architecture-check.yml")
 FINGERPRINTS: dict[str, str] = {
     "ci.yml:workflow-policy": "bd6288e4afd2fbf4",
     "ci.yml:changes": "1777994394060a98",
-    "ci.yml:backend-static": "bacf83bda70d1ea9",
+    "ci.yml:backend-static": "2f47056d1f3355f3",
     "ci.yml:supply-chain": "f97313a67b7eacd0",
     "ci.yml:backend-tests": "64b0a7375d6d759c",
     "ci.yml:backend-coverage": "08dd2621cb73c68b",

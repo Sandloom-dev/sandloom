@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -72,6 +74,23 @@ def _called_name(call: ast.Call) -> str:
     return func.attr if isinstance(func, ast.Attribute) else ""
 
 
+#: Substrings covering every entry of :data:`REDIS_STACK` (``sandloom_redis``
+#: holds ``redis`` and ``sandloom_celery`` holds ``celery``).
+_REDIS_TOKENS = ("redis", "hiredis", "celery", "kombu")
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _has_nfkc_ascii_ident(source: str) -> bool:
+    """True if any non-ASCII char NFKC-normalizes to an ASCII letter or ``_``."""
+    if source.isascii():
+        return False
+    return any(
+        ch.isascii() and (ch.isalpha() or ch == "_")
+        for run in _NON_ASCII.findall(source)
+        for ch in unicodedata.normalize("NFKC", run)
+    )
+
+
 def redis_stack_importers(files: list[Path], root: Path = REPO) -> dict[str, list[str]]:
     """``{path: names}`` of the files that import a name of :data:`REDIS_STACK`
     anywhere (module level or inside a function body: the latter only fails
@@ -81,6 +100,11 @@ def redis_stack_importers(files: list[Path], root: Path = REPO) -> dict[str, lis
     nothing and is not counted)."""
     found: dict[str, list[str]] = {}
     for path in files:
+        source = repo_scan.read_text(path)
+        if not _has_nfkc_ascii_ident(source) and not any(
+            tok in source for tok in _REDIS_TOKENS
+        ):
+            continue
         names = set()
         for node in ast.walk(repo_scan.parse(path)):
             if isinstance(node, ast.Import):
