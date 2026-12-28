@@ -428,20 +428,41 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
-async def env(
-    request: pytest.FixtureRequest, tmp_path: Path
-) -> AsyncGenerator[_Env, None]:
+async def _clear_rows(engine: AsyncEngine, metadata: MetaData) -> None:
+    """Empty every table of ``metadata`` without dropping the schema."""
+    tables = list(reversed(metadata.sorted_tables))
+    with unscoped():
+        async with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                names = ", ".join(
+                    conn.dialect.identifier_preparer.quote(t.name) for t in tables
+                )
+                await conn.execute(
+                    text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE")
+                )
+            else:
+                for table_obj in tables:
+                    await conn.execute(delete(table_obj))
+
+
+@pytest_asyncio.fixture(scope="module", params=["sqlite", "postgresql"])
+async def _env_schema(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> AsyncGenerator[AsyncEngine, None]:
     if request.param == "sqlite":
-        url = f"sqlite+aiosqlite:///{tmp_path / 'upsert.db'}"
+        url = f"sqlite+aiosqlite:///{tmp_path_factory.mktemp('tups') / 'upsert.db'}"
     else:
         url = settings.database_url
         if not url.startswith("postgresql"):
             pytest.fail(f"the guard test needs a PostgreSQL URL, got {url[:12]!r}")
     engine = create_async_engine(url)
-    try:  # the engine is released whether setup, the test or the drop fails
-        state = await _seed(engine)
-        yield state
+    install_write_admission(engine)  # the cursor rule every kernel engine carries
+    try:  # the engine is released whether setup, tests or teardown fail
+        with unscoped():  # schema DDL names every table: system work (ADR-0018)
+            async with engine.begin() as conn:
+                await conn.run_sync(_Base.metadata.drop_all)
+                await conn.run_sync(_Base.metadata.create_all)
+        yield engine
     finally:
         try:
             with unscoped():
@@ -451,12 +472,14 @@ async def env(
             await engine.dispose()
 
 
+@pytest_asyncio.fixture
+async def env(_env_schema: AsyncEngine) -> AsyncGenerator[_Env, None]:
+    _env_schema.sync_engine.clear_compiled_cache()
+    await _clear_rows(_env_schema, _Base.metadata)
+    yield await _seed(_env_schema)
+
+
 async def _seed(engine: AsyncEngine) -> _Env:
-    install_write_admission(engine)  # the cursor rule every kernel engine carries
-    with unscoped():  # schema DDL names every table: system work (ADR-0018)
-        async with engine.begin() as conn:
-            await conn.run_sync(_Base.metadata.drop_all)
-            await conn.run_sync(_Base.metadata.create_all)
     state = _Env(
         engine=engine,
         maker=async_sessionmaker(engine, expire_on_commit=False),
@@ -2297,10 +2320,11 @@ async def test_a_deferrable_key_is_not_a_candidate() -> None:
     assert "by attribute: tenant_id, slug)" in str(error)
 
 
-@pytest_asyncio.fixture
-async def pg_tables() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
-    """The PostgreSQL-only tables (``DEFERRABLE`` key, foreign keys), on the
-    PostgreSQL the lane runs: a missing database is a failure, never a skip."""
+@pytest_asyncio.fixture(scope="module")
+async def _pg_tables_schema() -> AsyncGenerator[AsyncEngine, None]:
+    """The PostgreSQL-only tables (``DEFERRABLE`` key, foreign keys), built once
+    per module on the PostgreSQL the lane runs: a missing database is a failure,
+    never a skip."""
     url = settings.database_url
     if not url.startswith("postgresql"):
         pytest.fail(f"these tests need a PostgreSQL URL, got {url[:12]!r}")
@@ -2311,7 +2335,7 @@ async def pg_tables() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
             async with engine.begin() as conn:
                 await conn.run_sync(_PgBase.metadata.drop_all)
                 await conn.run_sync(_PgBase.metadata.create_all)
-        yield async_sessionmaker(engine, expire_on_commit=False)
+        yield engine
     finally:
         try:
             with unscoped():
@@ -2319,6 +2343,14 @@ async def pg_tables() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
                     await conn.run_sync(_PgBase.metadata.drop_all)
         finally:
             await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def pg_tables(
+    _pg_tables_schema: AsyncEngine,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    await _clear_rows(_pg_tables_schema, _PgBase.metadata)
+    yield async_sessionmaker(_pg_tables_schema, expire_on_commit=False)
 
 
 @pytest.mark.asyncio

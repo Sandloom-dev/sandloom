@@ -12,6 +12,8 @@ from sandloom_identity.services.reauth import require_reauth
 from sandloom_identity.services.sso_service import SSOService
 from sandloom_identity.services.twofa_service import TwoFAService
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 @pytest.mark.asyncio
 async def test_sso_link_refuses_stolen_bearer_before_consuming_oauth_state(

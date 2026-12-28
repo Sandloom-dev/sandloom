@@ -10,6 +10,8 @@ sessions: access tokens are revoked on commit and identity's consumer of
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 from typing import Any
 
@@ -101,8 +103,16 @@ async def test_block_ends_sessions_on_commit(
 ) -> None:
     first = await _login(async_client, test_user)
     refresh = first.json()["refresh_token"]
-    old_access = {"Authorization": f"Bearer {first.json()['access_token']}"}
-    time.sleep(1.05)  # tokens minted in the revocation's own second stay valid
+    access_token = first.json()["access_token"]
+    old_access = {"Authorization": f"Bearer {access_token}"}
+    # Wait only until after the token's own iat second (tokens minted in the revocation's second stay valid).
+    payload_b64 = access_token.split(".")[1]
+    iat = json.loads(
+        base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4))
+    )["iat"]
+    remaining = (iat + 1.05) - time.time()
+    if remaining > 0:
+        time.sleep(remaining)
 
     await block_user(test_user.id, reason="compromised", actor_id=None)
     # The audit and the event went into the (recording) UoW.

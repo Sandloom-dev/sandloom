@@ -100,6 +100,72 @@ def test_auto_workers_are_capped_to_the_server(
     assert connections.affordable_workers(2, "", connections.TEST_POOL_PROFILE) == 2
 
 
+def test_fast_runs_skip_subprocess_reserve_and_pure_runs_skip_db_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stock PostgreSQL (max_connections=100, 3 reserved -> 97 free):
+    default keeps SUBPROCESS_RESERVE=40 (4 workers), fast runs drop it (7
+    workers), and pure unit/arch runs return requested without probing PG."""
+    stock = connections.Headroom(max_connections=100, reserved=3, in_use=0)
+    calls: list[str] = []
+
+    def probe(url: str) -> connections.Headroom:
+        calls.append(url)
+        return stock
+
+    monkeypatch.setattr(connections, "server_headroom", probe)
+    url = "postgresql://user:pass@127.0.0.1:5432/app"
+    base = dict(connections.TEST_POOL_PROFILE)
+
+    # Default reserves 40 for slow/e2e subprocess suites.
+    assert connections.affordable_workers(16, url, base) == 4
+    # Fast non-slow runs drop the subprocess reserve -> 97 // 13 == 7.
+    assert connections.affordable_workers(16, url, base, reserve_subprocess=False) == 7
+    assert (
+        connections.affordable_workers(
+            16, url, {**base, connections.RESERVE_SUBPROCESS_ENV: "0"}
+        )
+        == 7
+    )
+    # Explicit keyword overrides env var; invalid value keeps safe default.
+    assert (
+        connections.affordable_workers(
+            16,
+            url,
+            {**base, connections.RESERVE_SUBPROCESS_ENV: "0"},
+            reserve_subprocess=True,
+        )
+        == 4
+    )
+    assert (
+        connections.affordable_workers(
+            16, url, {**base, connections.RESERVE_SUBPROCESS_ENV: "maybe"}
+        )
+        == 4
+    )
+    # Pure unit/architecture/fake runs bypass PostgreSQL probing altogether.
+    calls.clear()
+    assert connections.affordable_workers(16, url, base, needs_database=False) == 16
+    assert (
+        connections.affordable_workers(
+            16, url, {**base, connections.NO_DATABASE_ENV: "1"}
+        )
+        == 16
+    )
+    assert calls == []
+    # Explicit needs_database=True overrides the env flag.
+    assert (
+        connections.affordable_workers(
+            16,
+            url,
+            {**base, connections.NO_DATABASE_ENV: "1"},
+            needs_database=True,
+        )
+        == 4
+    )
+    assert calls == [url]
+
+
 def test_a_run_without_room_aborts_before_any_test(tmp_path: Path) -> None:
     """End to end: an app suite whose pools cannot fit stops at session start
     with the budget message, before any test runs."""

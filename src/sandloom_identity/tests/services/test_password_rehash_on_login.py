@@ -14,6 +14,8 @@ from sandloom.sdk.security import password_hasher as configured_password_hasher
 from sandloom_identity.schemas.auth import LoginIn, RegisterIn
 from sandloom_identity.services.auth_service import AuthService
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 PW = "TestPassword123!"
 #: Two cheap, DIFFERENT parameter sets standing in for "old" and "new" config.
 LIGHT = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)

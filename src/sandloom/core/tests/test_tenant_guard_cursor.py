@@ -510,12 +510,29 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
-async def env(
-    request: pytest.FixtureRequest, tmp_path: Path
-) -> AsyncGenerator[_Env, None]:
+async def _clear_rows(engine: AsyncEngine) -> None:
+    """Empty every table of ``_Base.metadata`` without dropping the schema."""
+    tables = list(reversed(_Base.metadata.sorted_tables))
+    with unscoped():
+        async with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                names = ", ".join(
+                    conn.dialect.identifier_preparer.quote(t.name) for t in tables
+                )
+                await conn.execute(
+                    text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE")
+                )
+            else:
+                for table_obj in tables:
+                    await conn.execute(delete(table_obj))
+
+
+@pytest_asyncio.fixture(scope="module", params=["sqlite", "postgresql"])
+async def _env_schema(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> AsyncGenerator[AsyncEngine, None]:
     if request.param == "sqlite":
-        url = f"sqlite+aiosqlite:///{tmp_path / 'cursor.db'}"
+        url = f"sqlite+aiosqlite:///{tmp_path_factory.mktemp('tgcur') / 'cursor.db'}"
     else:
         import os
 
@@ -523,9 +540,13 @@ async def env(
         if not url:
             pytest.fail("DATABASE_URL not set: the guard test needs a PostgreSQL URL")
     engine = create_async_engine(url)
-    try:  # the engine is released whether setup, the test or the drop fails
-        state = await _seed(engine)
-        yield state
+    install_write_admission(engine)  # the cursor rule every kernel engine carries
+    try:  # the engine is released whether setup, tests or teardown fail
+        with unscoped():  # schema DDL names every table: system work (ADR-0018)
+            async with engine.begin() as conn:
+                await conn.run_sync(_Base.metadata.drop_all)
+                await conn.run_sync(_Base.metadata.create_all)
+        yield engine
     finally:
         try:
             with unscoped():
@@ -535,12 +556,13 @@ async def env(
             await engine.dispose()
 
 
+@pytest_asyncio.fixture
+async def env(_env_schema: AsyncEngine) -> AsyncGenerator[_Env, None]:
+    await _clear_rows(_env_schema)
+    yield await _seed(_env_schema)
+
+
 async def _seed(engine: AsyncEngine) -> _Env:
-    install_write_admission(engine)  # the cursor rule every kernel engine carries
-    with unscoped():  # schema DDL names every table: system work (ADR-0018)
-        async with engine.begin() as conn:
-            await conn.run_sync(_Base.metadata.drop_all)
-            await conn.run_sync(_Base.metadata.create_all)
     state = _Env(
         engine=engine,
         maker=async_sessionmaker(engine, expire_on_commit=False),

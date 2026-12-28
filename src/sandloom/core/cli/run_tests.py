@@ -78,9 +78,11 @@ run it with ``tools/ci/ci_local.sh <ref> --jobs benchmarks-security``.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib.util
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -93,6 +95,7 @@ import sandloom.core.cli.generated as _generated_cli
 import sandloom.core.cli.migrate_drift as _migrate_drift
 import sandloom.core.cli.skills as _skills
 import sandloom.core.cli.tool_process as _tool_process
+import sandloom.core.testing.connections as _connections
 import sandloom.core.testing.static_checks as _static_checks_cli
 from sandloom.core.archcheck.manifest import ManifestError, load_rules
 from sandloom.core.cli import check as _check
@@ -151,7 +154,7 @@ class Step:
         return (prefix + " " if prefix else "") + " ".join(self.argv)
 
 
-def _run_command(step: Step, root: Path) -> int:
+def _exec_command(step: Step, root: Path, *, capture: bool = False) -> tuple[int, str]:
     # A step's variables are defaults: a value the caller exported wins.
     env = dict(os.environ)
     for key, value in step.env.items():
@@ -160,13 +163,27 @@ def _run_command(step: Step, root: Path) -> int:
         try:
             env.update(step.resolve_env())
         except CompositionRootError as exc:  # a malformed composition root
-            print(f"sandloom test: {step.name}: {exc}", file=sys.stderr)
-            return 1
+            message = f"sandloom test: {step.name}: {exc}\n"
+            if capture:
+                return 1, message
+            print(message, end="", file=sys.stderr)
+            return 1, ""
         except SystemExit as exc:  # settings that refuse to load exit with a message
-            print(f"sandloom test: {step.name}: {exc}", file=sys.stderr)
-            return 1
+            message = f"sandloom test: {step.name}: {exc}\n"
+            if capture:
+                return 1, message
+            print(message, end="", file=sys.stderr)
+            return 1, ""
     env.update(step.run_env)
-    return _tool_process.run_tool(step.argv, cwd=step.cwd or root, env=env).returncode
+    proc = _tool_process.run_tool(
+        step.argv, cwd=step.cwd or root, env=env, capture=capture
+    )
+    return proc.returncode, (proc.stdout or "") if capture else ""
+
+
+def _run_command(step: Step, root: Path) -> int:
+    code, _ = _exec_command(step, root, capture=False)
+    return code
 
 
 def _parallel_env() -> dict[str, str]:
@@ -418,6 +435,10 @@ def plan(
         xdist_args=["-n", workers, "--dist", "loadfile"],
         tail=() if full else ("-m", "not slow"),
     )
+    if not full and xdist:
+        # Fast non-slow runs start no multi-process slow/e2e suites, so do not
+        # hold back SUBPROCESS_RESERVE from the PostgreSQL worker budget.
+        step.env.setdefault(_connections.RESERVE_SUBPROCESS_ENV, "0")
     if not ci:
         step.env.update(_OBSERVE_ENV)
     steps.append(step)
@@ -458,6 +479,8 @@ def _gate_steps(
         steps.append(Step("sandloom check", call=lambda: _manifest_missing(root)))
     arch_tests = root / "tests" / "architecture"
     if arch_tests.is_dir():  # the framework tree's own architecture suite
+        # Keep PostgreSQL connection budgeting active while root conftest.py is
+        # loaded (it calls apply_worker_env() / check_run_resources() per worker).
         steps.append(
             _xdist_step(
                 "architecture tests",
@@ -505,9 +528,93 @@ def _gate_steps(
     typing_tests = root / "tests" / "typing"
     if full and typing_tests.is_dir():
         steps.append(
-            Step("typing tests", [python, "-m", "pytest", "-q", str(typing_tests)])
+            Step(
+                "typing tests",
+                call=lambda: _run_typing_tests(root, python, typing_tests),
+            )
         )
     return steps
+
+
+#: Independent read-only static subprocess steps safe to run concurrently.
+_PARALLEL_STATIC_SUBPROCESS_STEPS: frozenset[str] = frozenset(
+    {
+        "ruff check",
+        "ruff format",
+        "mypy",
+        "lint-imports",
+        "public API baseline",
+    }
+)
+#: Independent read-only in-process static steps that run on the main thread
+#: while the subprocess static pool runs concurrently.
+_STATIC_IN_PROCESS_STEPS: frozenset[str] = frozenset(
+    {
+        "generated files",
+        "schema & deploy",
+    }
+)
+
+
+def _run_typing_tests(root: Path, python: str, typing_tests: Path) -> int:
+    """Run the L1 typing proofs under mypy ``--strict`` and pyright concurrently."""
+    proofs = sorted(str(p) for p in (typing_tests / "proofs").glob("*.py"))
+    if not proofs:
+        print(
+            f"sandloom test: typing tests: {typing_tests / 'proofs'} is empty",
+            file=sys.stderr,
+        )
+        return 1
+    pyright = shutil.which("pyright", path=str(Path(python).parent))
+    if pyright is None:
+        print(
+            "sandloom test: typing tests: pyright is not installed: run `uv sync`",
+            file=sys.stderr,
+        )
+        return 1
+    commands: list[tuple[str, list[str], Path, str]] = [
+        (
+            "mypy --strict",
+            [
+                python,
+                "-m",
+                "mypy",
+                "--config-file",
+                str(typing_tests / "mypy.ini"),
+                "--no-incremental",
+                *proofs,
+            ],
+            root,
+            "Success: no issues found",
+        ),
+        (
+            "pyright",
+            [
+                pyright,
+                "--pythonpath",
+                python,
+                "-p",
+                str(typing_tests / "pyrightconfig.json"),
+            ],
+            typing_tests,
+            "0 errors",
+        ),
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(_tool_process.run_tool, argv, cwd=cwd, capture=True)
+            for _label, argv, cwd, _expected in commands
+        ]
+        results = [future.result() for future in futures]
+    exit_code = 0
+    for (label, _argv, _cwd, expected), proc in zip(commands, results, strict=True):
+        output = proc.stdout or ""
+        if output:
+            print(output, end="" if output.endswith("\n") else "\n", flush=True)
+        if proc.returncode != 0 or expected not in output:
+            print(f"sandloom test: typing tests ({label}) failed", file=sys.stderr)
+            exit_code = proc.returncode or 1
+    return exit_code
 
 
 @dataclass
@@ -519,15 +626,63 @@ class Outcome:
     note: str = ""
 
 
+def _run_step_inline(step: Step, root: Path) -> Outcome:
+    print(f"\n=== sandloom test: {step.name}\n$ {step.describe()}", flush=True)
+    started = time.perf_counter()
+    code = step.call() if step.call is not None else _run_command(step, root)
+    note = (step.note() if step.note is not None else None) or ""
+    return Outcome(step, code, time.perf_counter() - started, note)
+
+
+def _run_step_captured(step: Step, root: Path) -> tuple[Outcome, str]:
+    started = time.perf_counter()
+    code, output = _exec_command(step, root, capture=True)
+    note = (step.note() if step.note is not None else None) or ""
+    return Outcome(step, code, time.perf_counter() - started, note), output
+
+
 def run(steps: list[Step], root: Path) -> list[Outcome]:
-    outcomes = []
-    for step in steps:
-        print(f"\n=== sandloom test: {step.name}\n$ {step.describe()}", flush=True)
-        started = time.perf_counter()
-        code = step.call() if step.call is not None else _run_command(step, root)
-        note = (step.note() if step.note is not None else None) or ""
-        outcomes.append(Outcome(step, code, time.perf_counter() - started, note))
-    return outcomes
+    parallel_indices = [
+        idx
+        for idx, step in enumerate(steps)
+        if step.name in _PARALLEL_STATIC_SUBPROCESS_STEPS and step.call is None
+    ]
+    if len(parallel_indices) < 2:
+        return [_run_step_inline(step, root) for step in steps]
+
+    results: dict[int, Outcome] = {}
+    parallel_set = set(parallel_indices)
+    in_process_static = [
+        idx
+        for idx, step in enumerate(steps)
+        if step.name in _STATIC_IN_PROCESS_STEPS and step.call is not None
+    ]
+    in_process_set = set(in_process_static)
+    max_workers = min(len(parallel_indices), max(1, os.cpu_count() or 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {
+            idx: pool.submit(_run_step_captured, steps[idx], root)
+            for idx in parallel_indices
+        }
+        # In-process read-only static steps stay on the main thread (sys.stdout
+        # is global) while the subprocess static pool saturates CPU cores.
+        for idx in in_process_static:
+            results[idx] = _run_step_inline(steps[idx], root)
+        for idx in parallel_indices:
+            outcome, output = futures[idx].result()
+            step = steps[idx]
+            print(f"\n=== sandloom test: {step.name}\n$ {step.describe()}", flush=True)
+            if output:
+                print(output, end="" if output.endswith("\n") else "\n", flush=True)
+            results[idx] = outcome
+
+    # Remaining steps run sequentially in original plan order, preserving
+    # `sandloom check` -> `architecture tests` (ARCH_RECORD_ENV reuse).
+    for idx, step in enumerate(steps):
+        if idx in parallel_set or idx in in_process_set:
+            continue
+        results[idx] = _run_step_inline(step, root)
+    return [results[idx] for idx in range(len(steps))]
 
 
 def _run_recording_the_rules(steps: list[Step], root: Path) -> list[Outcome]:

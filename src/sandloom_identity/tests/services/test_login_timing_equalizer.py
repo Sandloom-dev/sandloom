@@ -25,6 +25,8 @@ from sandloom_identity.schemas.auth import LoginIn
 from sandloom_identity.services import auth_service
 from sandloom_identity.services.auth_service import AuthService
 
+pytestmark = pytest.mark.usefixtures("sandloom_cache")
+
 PW = "TestPassword123!"
 
 
