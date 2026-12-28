@@ -458,3 +458,219 @@ async def test_sweeper_handles_none_beat_lease_store_without_unbound_reason(
     monkeypatch.setattr(saga_sweep, "beat_lease_store", lambda _core: None)
     sweeper = saga_sweep.SagaSweeper(saga_harness.runtime)
     assert sweeper._lease("default") is None
+
+
+async def test_live_and_expired_saga_leases(saga_harness) -> None:
+    """A live lease blocks another worker (NOOP_LOCKED); an expired lease is
+    reclaimed safely with a fresh token, and the stale owner's CAS write is
+    rejected."""
+    from datetime import timedelta
+
+    _ledger(saga_harness)
+    reg = saga_harness.register(ENROLL)
+    handle = await saga_harness.start(ENROLL, saga_id="lease-1", input=enroll_input())
+    now = saga_harness.clock.now
+    stale_token = uuid.uuid4()
+    fresh_token = uuid.uuid4()
+
+    async with db_session() as session:
+        assert await store.claim_instance_lease(
+            session,
+            handle.instance_id,
+            expected_version=0,
+            claim_token=stale_token,
+            claimed_until=now + timedelta(seconds=30),
+            now=now,
+        )
+        # Competing claim while lease is live fails.
+        assert not await store.claim_instance_lease(
+            session,
+            handle.instance_id,
+            expected_version=0,
+            claim_token=fresh_token,
+            claimed_until=now + timedelta(seconds=60),
+            now=now,
+        )
+
+    # advance() observes the live lease and skips without waiting.
+    row = await saga_harness.instance(reg, handle.saga_id)
+    assert await saga_harness.deliver(reg, row, 0) == saga_runtime.NOOP_LOCKED
+
+    # Once expired, a new worker reclaims with a fresh token.
+    later = now + timedelta(seconds=31)
+    saga_harness.clock.advance(timedelta(seconds=31))
+    async with db_session() as session:
+        assert await store.claim_instance_lease(
+            session,
+            handle.instance_id,
+            expected_version=0,
+            claim_token=fresh_token,
+            claimed_until=later + timedelta(seconds=30),
+            now=later,
+        )
+        # Stale worker cannot release or CAS-update the new owner's row.
+        assert not await store.release_instance_lease(
+            session, handle.instance_id, claim_token=stale_token
+        )
+        current = await store.lock_instance(
+            session, handle.instance_id, tenant=store.ANY_TENANT, skip_locked=False
+        )
+        assert current is not None and current.claim_token == fresh_token
+        current.version = 1
+        current.claimed_until = None
+        current.claim_token = None
+        assert not await store.update_instance_if_claimed(
+            session, current, expected_version=0, claim_token=stale_token
+        )
+        # Fresh owner releases cleanly and advance completes.
+        assert await store.release_instance_lease(
+            session, handle.instance_id, claim_token=fresh_token
+        )
+
+    run = await saga_harness.drive(ENROLL, handle.saga_id)
+    assert run.status == "completed"
+    assert run.instance.claimed_until is None
+    assert run.instance.claim_token is None
+
+
+async def test_leased_advance_excludes_live_lease_from_due_sweep(saga_harness) -> None:
+    """An active instance holding a live lease is not claimed by the sweep,
+    and becomes eligible again once its lease expires."""
+    from datetime import timedelta
+
+    _ledger(saga_harness)
+    handle = await saga_harness.start(ENROLL, saga_id="lease-due", input=enroll_input())
+    now = saga_harness.clock.now
+    swept_before = now - timedelta(seconds=5)
+    token = uuid.uuid4()
+
+    async with db_session() as session:
+        assert await store.claim_instance_lease(
+            session,
+            handle.instance_id,
+            expected_version=0,
+            claim_token=token,
+            claimed_until=now + timedelta(seconds=30),
+            now=now,
+        )
+
+    async with db_session() as session:
+        due = await store.due_candidates(
+            session, now=now, swept_before=swept_before, limit=50
+        )
+        assert handle.instance_id not in {d.id for d in due}
+
+    expired_at = now + timedelta(seconds=31)
+    async with db_session() as session:
+        due_after = await store.due_candidates(
+            session,
+            now=expired_at,
+            swept_before=expired_at - timedelta(seconds=5),
+            limit=50,
+        )
+        assert handle.instance_id in {d.id for d in due_after}
+
+
+def test_core_migration_0016_sqlite_smoke_and_models_match(tmp_path: Any) -> None:
+    """Apply migration 0016 on SQLite over the pre-0016 model tables (with
+    outbox_messages untouched) and confirm upgrade + downgrade succeed cleanly."""
+    import importlib.util
+    from pathlib import Path
+
+    import sqlalchemy as sa
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+
+    from sandloom.core.sql_alchemy.models.audit import AuditLogEntry
+    from sandloom.core.sql_alchemy.models.lease import InfraLease
+    from sandloom.core.sql_alchemy.models.outbox import OutboxMessage
+    from sandloom.core.sql_alchemy.models.saga import SagaInstance
+
+    # Verify model metadata matches contract (and NO new outbox index).
+    saga_indexes = {ix.name for ix in SagaInstance.__table__.indexes}  # type: ignore[attr-defined]
+    assert {
+        "ix_saga_instances_due",
+        "ix_saga_instances_deadline",
+        "ix_saga_instances_step_deadline",
+        "ix_saga_instances_compensation_deadline",
+    } <= saga_indexes
+    assert {"claimed_until", "claim_token"} <= {
+        c.name
+        for c in SagaInstance.__table__.columns  # type: ignore[attr-defined]
+    }
+    audit_indexes = {ix.name for ix in AuditLogEntry.__table__.indexes}  # type: ignore[attr-defined]
+    assert {"ix_audit_log_occurred_at_id", "ix_audit_log_action_pattern"} <= (
+        audit_indexes
+    )
+    lease_indexes = {ix.name for ix in InfraLease.__table__.indexes}  # type: ignore[attr-defined]
+    assert "ix_infra_lease_fence" in lease_indexes
+    outbox_indexes = {ix.name for ix in OutboxMessage.__table__.indexes}  # type: ignore[attr-defined]
+    assert outbox_indexes == {
+        "ix_outbox_messages_relay",
+        "ix_outbox_messages_dead",
+        "ix_outbox_messages_delivered",
+    }
+
+    # Verify migration upgrade + downgrade on SQLite without errors.
+    mig_path = (
+        Path(__file__).resolve().parents[4]
+        / "migrations/core/versions/0016_saga_lease_and_indexes.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_0016", mig_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.revision == "0016_saga_lease_and_indexes"
+    assert mod.down_revision == "0015_infra_atomic_store"
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'm0016.db'}")
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE saga_instances ("
+                "id CHAR(32) PRIMARY KEY, status VARCHAR(20) NOT NULL, "
+                "deadline_at DATETIME NOT NULL, step_deadline_at DATETIME, "
+                "compensation_deadline_at DATETIME)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE audit_log ("
+                "id CHAR(32) PRIMARY KEY, occurred_at DATETIME NOT NULL, "
+                "action VARCHAR(200) NOT NULL)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE infra_lease ("
+                "name VARCHAR(255) PRIMARY KEY, fence BIGINT NOT NULL)"
+            )
+            ctx = MigrationContext.configure(conn)
+            op = Operations(ctx)
+            mod.op = op
+            mod.upgrade()
+            insp = sa.inspect(conn)
+            assert {"claimed_until", "claim_token"} <= {
+                c["name"] for c in insp.get_columns("saga_instances")
+            }
+            assert {
+                "ix_saga_instances_deadline",
+                "ix_saga_instances_step_deadline",
+                "ix_saga_instances_compensation_deadline",
+            } <= {i["name"] for i in insp.get_indexes("saga_instances")}
+            audit_ix = {i["name"] for i in insp.get_indexes("audit_log")}
+            assert "ix_audit_log_occurred_at_id" in audit_ix
+            assert "ix_audit_log_action_pattern" not in audit_ix
+            assert "ix_infra_lease_fence" in {
+                i["name"] for i in insp.get_indexes("infra_lease")
+            }
+            mod.downgrade()
+            insp_after = sa.inspect(conn)
+            assert not (
+                {"claimed_until", "claim_token"}
+                & {c["name"] for c in insp_after.get_columns("saga_instances")}
+            )
+            assert "ix_infra_lease_fence" not in {
+                i["name"] for i in insp_after.get_indexes("infra_lease")
+            }
+            assert "ix_audit_log_occurred_at_id" not in {
+                i["name"] for i in insp_after.get_indexes("audit_log")
+            }
+    finally:
+        engine.dispose()

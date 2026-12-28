@@ -112,6 +112,8 @@ class InstanceRow:
     swept_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    claimed_until: datetime | None = None
+    claim_token: uuid.UUID | None = None
 
     @classmethod
     def from_mapping(cls, row: Mapping[Any, Any]) -> InstanceRow:
@@ -268,6 +270,109 @@ async def update_instance(session: AsyncSession, row: InstanceRow) -> None:
     await session.execute(_UPDATE_INSTANCE, params)
 
 
+_CLAIM_LEASE: Final = (
+    update(INSTANCES)
+    .where(
+        INSTANCES.c.id == bindparam("b_id", type_=INSTANCES.c.id.type),
+        INSTANCES.c.version == bindparam("b_version", type_=INSTANCES.c.version.type),
+        or_(
+            INSTANCES.c.claimed_until.is_(None),
+            INSTANCES.c.claimed_until
+            <= bindparam("b_now", type_=INSTANCES.c.claimed_until.type),
+        ),
+    )
+    .values(
+        claimed_until=bindparam("b_until", type_=INSTANCES.c.claimed_until.type),
+        claim_token=bindparam("b_token", type_=INSTANCES.c.claim_token.type),
+    )
+)
+
+
+async def claim_instance_lease(
+    session: AsyncSession,
+    instance_id: uuid.UUID,
+    *,
+    expected_version: int,
+    claim_token: uuid.UUID,
+    claimed_until: datetime,
+    now: datetime,
+) -> bool:
+    """Claim ``instance_id`` if unleased or its previous lease expired.
+
+    ``True`` when this worker now owns the lease until ``claimed_until`` with
+    ``claim_token`` (caller commits before doing step I/O).
+    """
+    result = await session.execute(
+        _CLAIM_LEASE,
+        {
+            "b_id": instance_id,
+            "b_version": expected_version,
+            "b_now": now,
+            "b_until": claimed_until,
+            "b_token": claim_token,
+        },
+    )
+    return int(getattr(result, "rowcount", 0) or 0) == 1
+
+
+_RELEASE_LEASE: Final = (
+    update(INSTANCES)
+    .where(
+        INSTANCES.c.id == bindparam("b_id", type_=INSTANCES.c.id.type),
+        INSTANCES.c.claim_token
+        == bindparam("b_token", type_=INSTANCES.c.claim_token.type),
+    )
+    .values(claimed_until=None, claim_token=None)
+)
+
+
+async def release_instance_lease(
+    session: AsyncSession,
+    instance_id: uuid.UUID,
+    *,
+    claim_token: uuid.UUID,
+) -> bool:
+    """Clear the lease only if ``claim_token`` still owns it."""
+    result = await session.execute(
+        _RELEASE_LEASE,
+        {"b_id": instance_id, "b_token": claim_token},
+    )
+    return int(getattr(result, "rowcount", 0) or 0) == 1
+
+
+_UPDATE_INSTANCE_IF_CLAIMED: Final = (
+    update(INSTANCES)
+    .where(
+        INSTANCES.c.id == bindparam("b_id", type_=INSTANCES.c.id.type),
+        INSTANCES.c.version
+        == bindparam("b_expected_version", type_=INSTANCES.c.version.type),
+        INSTANCES.c.claim_token
+        == bindparam("b_claim_token", type_=INSTANCES.c.claim_token.type),
+    )
+    .values(_value_binds(INSTANCES, _UPDATE_FIELDS))
+)
+
+
+async def update_instance_if_claimed(
+    session: AsyncSession,
+    row: InstanceRow,
+    *,
+    expected_version: int,
+    claim_token: uuid.UUID,
+) -> bool:
+    """CAS-write ``row`` only if ``(id, expected_version, claim_token)`` match.
+
+    Caller clears ``row.claimed_until`` / ``row.claim_token`` and bumps
+    ``row.version`` before calling.
+    """
+    params = {_BIND_PREFIX + name: getattr(row, name) for name in _UPDATE_FIELDS}
+    params["b_id"] = row.id
+    params["b_expected_version"] = expected_version
+    params["b_claim_token"] = claim_token
+    result = await session.execute(_UPDATE_INSTANCE_IF_CLAIMED, params)
+    return int(getattr(result, "rowcount", 0) or 0) == 1
+
+
 async def upsert_step(session: AsyncSession, values: Mapping[str, Any]) -> None:
     """Insert or update the ``(instance, step, direction)`` row in place.
 
@@ -378,7 +483,11 @@ def _due_clause(now: datetime, swept_before: datetime) -> Any:
         INSTANCES.c.status == "compensating",
         or_(retry_due, INSTANCES.c.compensation_deadline_at <= now),
     )
-    return or_(running, compensating)
+    not_leased = or_(
+        INSTANCES.c.claimed_until.is_(None),
+        INSTANCES.c.claimed_until <= now,
+    )
+    return and_(or_(running, compensating), not_leased)
 
 
 def claims_by_stamp(session: AsyncSession) -> bool:
@@ -613,8 +722,10 @@ __all__ = [
     "ListFilter",
     "attention_counts",
     "claim_due",
+    "claim_instance_lease",
     "claims_by_stamp",
     "due_candidates",
+    "release_instance_lease",
     "stamp_due",
     "count_by_status",
     "find_instance",
@@ -624,5 +735,6 @@ __all__ = [
     "purge_terminal",
     "steps_of",
     "update_instance",
+    "update_instance_if_claimed",
     "upsert_step",
 ]

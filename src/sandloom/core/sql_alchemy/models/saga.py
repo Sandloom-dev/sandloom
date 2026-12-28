@@ -52,6 +52,21 @@ class SagaInstance(Base):
             "next_attempt_at",
             where="status IN ('running', 'compensating')",
         ),
+        partial_index(
+            "ix_saga_instances_deadline",
+            "deadline_at",
+            where="status = 'running'",
+        ),
+        partial_index(
+            "ix_saga_instances_step_deadline",
+            "step_deadline_at",
+            where="status = 'running' AND step_deadline_at IS NOT NULL",
+        ),
+        partial_index(
+            "ix_saga_instances_compensation_deadline",
+            "compensation_deadline_at",
+            where="status = 'compensating' AND compensation_deadline_at IS NOT NULL",
+        ),
         Index("ix_saga_instances_status_updated", "status", "updated_at"),
         Index("ix_saga_instances_tenant_id", "tenant_id"),
     )
@@ -105,6 +120,10 @@ class SagaInstance(Base):
     started_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
     #: Last time the timer sweep nudged it (re-driven at most once/interval).
     swept_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: Lease expiry held while a worker executes one command step unlocked.
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: Unique token minted per lease claim; transition commit CAS-checks it.
+    claim_token: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
