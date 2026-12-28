@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -651,7 +651,8 @@ class SSOService:
         The state must have been created by THIS user's ``/link/redirect`` call
         and be presented with its binding.
         """
-        user = await SSOService._load_user(user, db)
+        user_id = user.id if isinstance(user, User) else user
+        user = await SSOService._load_user_unlocked(user_id, db)
         await require_reauth(user, current_password, token_claims=token_claims)
         provider_enum = SSOService._provider(provider)
         ctx = await SSOService._validate_and_consume_state(
@@ -664,6 +665,9 @@ class SSOService:
         oauth_client = SSOService._client(provider_enum, provider)
         user_info = await SSOService._exchange(oauth_client, provider, code, ctx)
 
+        # Acquire the row lock only for the final check-and-write, never across
+        # Argon2id re-auth or the outbound IdP exchange.
+        user = await SSOService._load_user(user_id, db)
         existing = await SSOService._find_identity(provider_enum, user_info, db)
         if existing and existing.user_id != user.id:
             raise HTTPException(
@@ -695,6 +699,22 @@ class SSOService:
         )
 
     @staticmethod
+    async def _load_user_unlocked(user: User | UUID, db: AsyncSession) -> User:
+        # Non-locking read for step-up re-auth and outbound IdP exchanges.
+        user_id = user.id if isinstance(user, User) else user
+        result = await db.execute(
+            select(User)
+            .where(User.id == user_id)
+            .execution_options(populate_existing=True)
+        )
+        found = result.scalar_one_or_none()
+        if found is None or not found.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
+            )
+        return found
+
+    @staticmethod
     async def _load_user(user: User | UUID, db: AsyncSession) -> User:
         # Serialize changes to the set of login methods. Two unlinks must not
         # each observe "two methods" and remove a different final identity.
@@ -724,10 +744,14 @@ class SSOService:
         token_claims: dict[str, Any] | None = None,
     ) -> None:
         """Unlink SSO provider from user account."""
-        user = await SSOService._load_user(user, db)
+        user_id = user.id if isinstance(user, User) else user
+        user = await SSOService._load_user_unlocked(user_id, db)
         await require_reauth(user, current_password, token_claims=token_claims)
         provider_enum = SSOService._provider(provider)
 
+        # Acquire the row lock only for the check-and-delete so two unlinks
+        # serialize without holding the lock across Argon2id re-auth.
+        user = await SSOService._load_user(user_id, db)
         result = await db.execute(
             select(ExternalIdentity).where(
                 ExternalIdentity.user_id == user.id,
@@ -742,10 +766,13 @@ class SSOService:
                 detail=f"No {provider} account linked to this user",
             )
 
-        user_external_identities = await db.execute(
-            select(ExternalIdentity).where(ExternalIdentity.user_id == user.id)
-        )
-        external_count = len(user_external_identities.scalars().all())
+        external_count = (
+            await db.execute(
+                select(func.count())
+                .select_from(ExternalIdentity)
+                .where(ExternalIdentity.user_id == user.id)
+            )
+        ).scalar_one()
 
         if external_count == 1 and not user.hashed_password:
             raise HTTPException(

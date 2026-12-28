@@ -49,6 +49,7 @@ from sandloom_identity.services import twofa_service  # cycle: twofa -> reauth -
 from sandloom_identity.services.token_service import TokenService
 from sandloom_identity.sessions import revoke_sessions
 from sandloom_identity.utils import (
+    PasswordResetClaims,
     email_token_utils,
     secret_fingerprint,
 )
@@ -346,17 +347,20 @@ class AuthService:
         still hashed so both paths take comparable time. A concurrent duplicate
         insert (unique violation) takes the same path instead of a 500.
         """
+        # Hash before opening the DB lookup so Argon2id never runs while a
+        # transaction/connection is held, and both paths take identical time.
+        hashed_password = await cls.ahash_password(user_data.password)
+
         result = await db.execute(select(User).where(User.email == user_data.email))
         existing = result.scalar_one_or_none()
         if existing is not None:
-            await cls.ahash_password(user_data.password)  # timing equalizer
             await cls._notify_registration_attempt(existing)
             return None
 
         user = User(
             email=user_data.email,
             full_name=user_data.full_name,
-            hashed_password=await cls.ahash_password(user_data.password),
+            hashed_password=hashed_password,
             is_active=True,
             is_verified=False,
         )
@@ -721,6 +725,25 @@ class AuthService:
         except ValueError as e:
             raise invalid from e
 
+        # Preliminary non-locking check so invalid tokens or policy violations
+        # do not waste Argon2id CPU, and hashing never runs under FOR UPDATE.
+        preview = (
+            await db.execute(
+                select(User)
+                .where(User.id == claims.user_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if preview is None or not cls._valid_reset_user(preview, claims):
+            raise invalid
+        violation = password_policy_violation(new_password, preview.email)
+        if violation:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=violation
+            )
+
+        new_hash = await cls.ahash_password(new_password)
+
         # Serialize consumption of the reset nonce. A second concurrent request
         # must re-read the cleared nonce after the first transaction commits.
         result = await db.execute(
@@ -730,19 +753,7 @@ class AuthService:
             .execution_options(populate_existing=True)
         )
         user = result.scalar_one_or_none()
-
-        if (
-            user is None
-            or not user.is_active
-            or claims.nonce is None
-            or user.password_reset_nonce is None
-            or not hmac.compare_digest(claims.nonce, user.password_reset_nonce)
-            or claims.password_fingerprint is None
-            or not hmac.compare_digest(
-                claims.password_fingerprint,
-                secret_fingerprint(user.hashed_password, "password"),
-            )
-        ):
+        if user is None or not cls._valid_reset_user(user, claims):
             raise invalid
 
         violation = password_policy_violation(new_password, user.email)
@@ -752,7 +763,7 @@ class AuthService:
             )
 
         now = datetime.now(UTC)
-        user.hashed_password = await cls.ahash_password(new_password)
+        user.hashed_password = new_hash
         user.password_reset_nonce = None
         user.password_reset_required = False
         user.updated_at = now
@@ -792,6 +803,21 @@ class AuthService:
         await event.publish()
 
         return user
+
+    @staticmethod
+    def _valid_reset_user(user: User | None, claims: PasswordResetClaims) -> bool:
+        return bool(
+            user is not None
+            and user.is_active
+            and claims.nonce is not None
+            and user.password_reset_nonce is not None
+            and hmac.compare_digest(claims.nonce, user.password_reset_nonce)
+            and claims.password_fingerprint is not None
+            and hmac.compare_digest(
+                claims.password_fingerprint,
+                secret_fingerprint(user.hashed_password, "password"),
+            )
+        )
 
     @classmethod
     @sensitive_effect("security", step_up=300)
@@ -836,7 +862,9 @@ class AuthService:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=violation
             )
-        if await cls.averify_password(new_password, user.hashed_password):
+        if hmac.compare_digest(
+            current_password.encode("utf-8"), new_password.encode("utf-8")
+        ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="New password must differ from the current one",

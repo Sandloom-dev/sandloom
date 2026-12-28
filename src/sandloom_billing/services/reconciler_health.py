@@ -101,6 +101,15 @@ async def require_reconciler_progress(db: AsyncSession) -> None:
 
 
 async def _compensations() -> tuple[int, int]:
+    # Not narrowed to ``ix_billing_intents_owed_expiry`` (which requires
+    # ``operation = 'checkout' AND reconcile_attempts > 0``): both
+    # ``IntentReconciler`` (stale pending checkout completed without an issued
+    # URL) and ``webhook_service`` (unauthorized completion / grant refusal)
+    # set ``status = 'revoked'`` and ``followup_at`` with
+    # ``reconcile_attempts = 0`` and ``psp_expired_at IS NULL``. Covering this
+    # probe without hiding those rows needs a partial index migration on
+    # ``(reconcile_error IS NOT NULL OR followup_at IS NOT NULL) WHERE status
+    # IN ('pending', 'revoked') AND psp_expired_at IS NULL``.
     async with open_uow() as db:
         failed, followups = (
             await db.execute(

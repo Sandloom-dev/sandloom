@@ -58,17 +58,69 @@ def _console() -> Path:
     return Path(custom) if custom else PACKAGED
 
 
-def _read_manifest() -> dict[str, Any] | None:
+_JSON_CACHE_LIMIT = 16
+#: Cached JSON files keyed by path -> ((mtime_ns, size), parsed, raw, gzipped).
+_json_file_cache: dict[
+    str, tuple[tuple[int, int], dict[str, Any], bytes, bytes | None]
+] = {}
+
+
+def _load_cached_json(
+    path: Path, *, with_bytes: bool = False
+) -> tuple[dict[str, Any], bytes, bytes | None]:
+    key = str(path)
+    stat = path.stat()
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _json_file_cache.get(key)
+    if cached is not None and cached[0] == stamp:
+        if not with_bytes or cached[2]:
+            return cached[1], cached[2], cached[3]
+        raw = bytes(JSONResponse(cached[1]).body)
+        gz = (
+            gzip.compress(raw, compresslevel=6, mtime=0)
+            if len(raw) >= COMPRESS_FROM
+            else None
+        )
+        _json_file_cache[key] = (stamp, cached[1], raw, gz)
+        return cached[1], raw, gz
+    parsed: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    raw = bytes(JSONResponse(parsed).body) if with_bytes else b""
+    gz = (
+        gzip.compress(raw, compresslevel=6, mtime=0)
+        if with_bytes and len(raw) >= COMPRESS_FROM
+        else None
+    )
+    if len(_json_file_cache) >= _JSON_CACHE_LIMIT and key not in _json_file_cache:
+        _json_file_cache.pop(next(iter(_json_file_cache)))
+    _json_file_cache[key] = (stamp, parsed, raw, gz)
+    return parsed, raw, gz
+
+
+def _read_manifest_entry() -> tuple[dict[str, Any], bytes, bytes | None] | None:
     """The first manifest found in the application's generated packages."""
     for package in settings.contract_dto_packages:
         try:
             file = resources.files(package) / MANIFEST
             if file.is_file():
+                if isinstance(file, Path):
+                    return _load_cached_json(file, with_bytes=True)
                 parsed: dict[str, Any] = json.loads(file.read_text(encoding="utf-8"))
-                return parsed
+                raw = bytes(JSONResponse(parsed).body)
+                gz = (
+                    gzip.compress(raw, compresslevel=6, mtime=0)
+                    if len(raw) >= COMPRESS_FROM
+                    else None
+                )
+                return parsed, raw, gz
         except ModuleNotFoundError:
             continue
     return None
+
+
+def _read_manifest() -> dict[str, Any] | None:
+    """The first manifest found in the application's generated packages."""
+    entry = _read_manifest_entry()
+    return entry[0] if entry is not None else None
 
 
 def _problem(manifest: dict[str, Any], console: dict[str, Any]) -> str | None:
@@ -94,16 +146,22 @@ def _problem(manifest: dict[str, Any], console: dict[str, Any]) -> str | None:
     return None
 
 
-def _usable_manifest() -> dict[str, Any]:
-    manifest = _read_manifest()
-    if manifest is None:
+def _usable_manifest_entry() -> tuple[dict[str, Any], bytes, bytes | None]:
+    entry = _read_manifest_entry()
+    if entry is None:
         raise HTTPException(503, NOT_GENERATED)
+    manifest = entry[0]
     described = _console() / "console.json"
     if described.is_file():
-        problem = _problem(manifest, json.loads(described.read_text(encoding="utf-8")))
+        console, _, _ = _load_cached_json(described, with_bytes=False)
+        problem = _problem(manifest, console)
         if problem:
             raise HTTPException(503, problem)
-    return manifest
+    return entry
+
+
+def _usable_manifest() -> dict[str, Any]:
+    return _usable_manifest_entry()[0]
 
 
 #: A login entry the console accepts: one route path of this application
@@ -164,13 +222,22 @@ def _quality(params: list[str]) -> float:
     return 1.0
 
 
-def _json(payload: dict[str, Any], request: Request) -> Response:
+def _json_response(raw: bytes, gz: bytes | None, request: Request) -> Response:
     headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
-    body = JSONResponse(payload).body
-    if len(body) >= COMPRESS_FROM and "gzip" in _accepted(request):
-        body = gzip.compress(body, compresslevel=6, mtime=0)
+    if gz is not None and "gzip" in _accepted(request):
         headers["Content-Encoding"] = "gzip"
-    return Response(body, media_type="application/json", headers=headers)
+        return Response(gz, media_type="application/json", headers=headers)
+    return Response(raw, media_type="application/json", headers=headers)
+
+
+def _json(payload: dict[str, Any], request: Request) -> Response:
+    body = bytes(JSONResponse(payload).body)
+    gz = (
+        gzip.compress(body, compresslevel=6, mtime=0)
+        if len(body) >= COMPRESS_FROM
+        else None
+    )
+    return _json_response(body, gz, request)
 
 
 def _revalidated(file: Path, request: Request, headers: dict[str, str]) -> Response:
@@ -211,7 +278,8 @@ async def console_root() -> RedirectResponse:
 
 @router.get(f"/{MANIFEST}", include_in_schema=False)
 async def admin_manifest(request: Request) -> Response:
-    return _json(_usable_manifest(), request)
+    _, raw, gz = _usable_manifest_entry()
+    return _json_response(raw, gz, request)
 
 
 @router.get("/config.json", include_in_schema=False)

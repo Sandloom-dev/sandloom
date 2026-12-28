@@ -141,19 +141,24 @@ class TestTokenServiceComprehensive:
     async def test_revoke_token_success(
         self, mock_db: AsyncMock, sample_refresh_token: Mock
     ) -> None:
-        """Test successful token revocation."""
-        # Mock token found
+        """Test successful token revocation via single UPDATE ... RETURNING."""
+        user_id = sample_refresh_token.user_id
         mock_result = Mock()
-        mock_result.scalar_one_or_none.return_value = sample_refresh_token
+        mock_result.scalar_one_or_none.return_value = user_id
         mock_db.execute.return_value = mock_result
 
         # Act
-        await TokenService.revoke_token("valid_token", mock_db)
+        returned = await TokenService.revoke_token("valid_token", mock_db)
 
         # Assert
-        assert sample_refresh_token.is_revoked is True
-        assert isinstance(sample_refresh_token.revoked_at, datetime)
-        mock_db.flush.assert_called_once()
+        assert returned == user_id
+        mock_db.execute.assert_called_once()
+        stmt = mock_db.execute.call_args.args[0]
+        assert stmt.is_update
+        compiled = str(stmt)
+        assert "UPDATE refresh_tokens" in compiled
+        assert "RETURNING refresh_tokens.user_id" in compiled
+        mock_db.flush.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_revoke_token_not_found(self, mock_db: AsyncMock) -> None:
@@ -249,16 +254,19 @@ class TestTokenServiceComprehensive:
         fixed_time = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
         mock_datetime.now.return_value = fixed_time
 
-        # Mock token found
+        # Mock token found via UPDATE ... RETURNING user_id
         mock_result = Mock()
-        mock_result.scalar_one_or_none.return_value = sample_refresh_token
+        mock_result.scalar_one_or_none.return_value = sample_refresh_token.user_id
         mock_db.execute.return_value = mock_result
 
         # Act
-        await TokenService.revoke_token("valid_token", mock_db)
+        returned = await TokenService.revoke_token("valid_token", mock_db)
 
         # Assert
-        assert sample_refresh_token.revoked_at == fixed_time
+        assert returned == sample_refresh_token.user_id
+        compiled = mock_db.execute.call_args.args[0].compile()
+        assert fixed_time in compiled.params.values()
+        assert "coalesce" in str(compiled).lower()
 
     @pytest.mark.asyncio
     @patch("sandloom_identity.services.token_service.create_access_token")
