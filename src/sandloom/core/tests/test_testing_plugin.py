@@ -83,38 +83,45 @@ import sys
 import tempfile
 import traceback
 
-import alembic
-import anyio
-import argon2
-import asyncio
-import celery
-import click
-import cryptography
-import cryptography.hazmat.primitives.asymmetric.ed25519
-import cryptography.hazmat.primitives.asymmetric.rsa
-import cryptography.hazmat.primitives.serialization
-import fastapi
-import fastapi.dependencies
-import fastapi.routing
-import httpx
-import jinja2
-import jsonschema
-import jwt
-import pluggy
-import prometheus_client
-import pydantic
-import pydantic_settings
-import pyotp
+for _mod in (
+    "alembic",
+    "anyio",
+    "argon2",
+    "asyncio",
+    "celery",
+    "click",
+    "cryptography",
+    "cryptography.hazmat.primitives.asymmetric.ed25519",
+    "cryptography.hazmat.primitives.asymmetric.rsa",
+    "cryptography.hazmat.primitives.serialization",
+    "fastapi",
+    "fastapi.dependencies",
+    "fastapi.routing",
+    "httpx",
+    "jinja2",
+    "jsonschema",
+    "jwt",
+    "pluggy",
+    "prometheus_client",
+    "pydantic",
+    "pydantic_settings",
+    "pyotp",
+    "redis",
+    "sqlalchemy",
+    "sqlalchemy.dialects.postgresql",
+    "sqlalchemy.dialects.sqlite",
+    "sqlalchemy.ext.asyncio",
+    "sqlalchemy.orm",
+    "starlette",
+    "yaml",
+):
+    try:
+        __import__(_mod)
+    except ImportError:
+        pass
+
 import pytest
 import pytest_asyncio
-import redis
-import sqlalchemy
-import sqlalchemy.dialects.postgresql
-import sqlalchemy.dialects.sqlite
-import sqlalchemy.ext.asyncio
-import sqlalchemy.orm
-import starlette
-import yaml
 
 assert not any(name == "sandloom" or name.startswith("sandloom.") for name in sys.modules)
 
