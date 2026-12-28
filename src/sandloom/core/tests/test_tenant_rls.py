@@ -139,8 +139,18 @@ async def _rls_schema() -> AsyncGenerator[_Env, None]:
             await admin.dispose()
 
 
+async def _reset_app_session(env: _Env) -> None:
+    """Clear session-level GUC and temp tables left on the pool_size=1 connection."""
+    async with env.app_engine.connect() as conn:
+        raw: Any = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await raw.execute("SELECT set_config('sandloom.tenant_id', '', false)")
+        await raw.execute("DROP TABLE IF EXISTS pg_temp.outbox_messages")
+
+
 @pytest_asyncio.fixture
 async def rls(_rls_schema: _Env) -> AsyncGenerator[_Env, None]:
+    await _reset_app_session(_rls_schema)
     async with _rls_schema.admin.begin() as conn:
         await conn.execute(text(f"TRUNCATE TABLE {_rls_schema.table}"))
         await conn.execute(
@@ -151,7 +161,10 @@ async def rls(_rls_schema: _Env) -> AsyncGenerator[_Env, None]:
                 f"(gen_random_uuid(), '{TENANT_B}', 'b1')"
             )
         )
-    yield _rls_schema
+    try:
+        yield _rls_schema
+    finally:
+        await _reset_app_session(_rls_schema)
 
 
 @pytest.mark.asyncio
