@@ -5,6 +5,8 @@ Simple test to verify PostgreSQL test database setup.
 import pytest
 from sqlalchemy import literal, select
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 class TestDatabaseSetup:
     """Test database connectivity and basic operations."""

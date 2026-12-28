@@ -14,6 +14,8 @@ from sandloom_identity.models.user import User
 from sandloom_identity.services.token_service import TokenService
 from sandloom_identity.utils import RefreshTokenUtils
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 async def age_rotation(db: AsyncSession, raw_token: str, seconds: int = 60) -> None:
     """Move a rotated token's ``revoked_at`` past the rotation grace window

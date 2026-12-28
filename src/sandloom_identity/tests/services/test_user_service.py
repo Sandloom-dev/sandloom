@@ -17,6 +17,8 @@ from sandloom_identity.schemas.user import UserListOut, UserUpdate
 from sandloom_identity.services.token_service import TokenService
 from sandloom_identity.services.user_service import UserService
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 _REAL_REVOKE_ALL = TokenService.revoke_all_user_tokens
 
 

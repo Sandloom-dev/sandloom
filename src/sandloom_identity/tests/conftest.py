@@ -16,7 +16,13 @@ import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 
-from sandloom.sdk.testing import recording_uow, resolved_cache_url
+from sandloom.sdk.testing import (
+    InMemoryAtomicStore,
+    InMemoryCache,
+    recording_uow,
+    resolved_cache_url,
+    use_security_store,
+)
 from sandloom.sdk.testing.fixtures import *  # noqa: F403
 from sandloom_identity.events import EventActor
 from sandloom_identity.models.role import Role
@@ -58,15 +64,28 @@ def _test_sso_credentials(sandloom_test_env: Any) -> None:
     os.environ["GOOGLE_CLIENT_SECRET"] = "test_google_client_secret"
 
 
-@pytest_asyncio.fixture(autouse=True)
+@pytest_asyncio.fixture
 async def _identity_test_cache(sandloom_cache: Any) -> Any:
-    """EVERY identity test runs on the emptied test Redis (harness ``sandloom_cache``).
+    """Opt-in emptied test Redis (harness ``sandloom_cache``).
 
-    Identity keeps security state in the cache (login lockout counters,
-    session revocation marks, SSO state/MFA challenges), so no test may see a
-    counter left by another.
+    Identity tests that exercise real Redis security state (``test_redis``,
+    ``async_client``, or modules marked with ``usefixtures("sandloom_cache")``)
+    pull this fixture; pure unit tests never touch Redis.
     """
     return sandloom_cache
+
+
+@pytest.fixture
+def identity_memory_cache(monkeypatch: pytest.MonkeyPatch) -> InMemoryCache:
+    """Per-test in-memory cache and security store (no Redis I/O or app boot)."""
+    from sandloom_identity import lockout
+    from sandloom_identity.services import sso_service
+
+    memory = InMemoryCache()
+    monkeypatch.setattr(lockout, "cache", lambda *a, **k: memory)
+    monkeypatch.setattr(sso_service, "cache", lambda *a, **k: memory)
+    use_security_store(monkeypatch, InMemoryAtomicStore())
+    return memory
 
 
 @pytest_asyncio.fixture(autouse=True)

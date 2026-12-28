@@ -342,7 +342,16 @@ async def test_a_non_expiring_key_survives_and_a_ttl_key_expires(
     try:
         assert await provider.add("pending", "x") is True
         assert await provider.add("short", "y", ttl_seconds=1) is True
-        await asyncio.sleep(2.1)
+        assert await provider.get("short") == "y"
+        assert provider._engine is not None
+        async with provider._engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE infra_atomic_store "
+                    f"SET expires_at = strftime('{store_module._SQLITE_TIME}', 'now', '-10 seconds') "
+                    "WHERE key = 'short'"
+                )
+            )
         assert await provider.get("pending") == "x"
         assert await provider.get("short") is None
         # Still in the table, absent for every statement, until the sweeper runs.
@@ -440,7 +449,7 @@ async def test_a_statement_past_the_deadline_still_raises_timeout_on_sqlite(
 
     async def stuck(*args: Any, **kwargs: Any) -> str | None:
         held = await original(*args, **kwargs)
-        await asyncio.sleep(1)
+        await asyncio.Event().wait()
         return held
 
     monkeypatch.setattr(

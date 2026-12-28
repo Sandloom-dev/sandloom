@@ -141,8 +141,11 @@ _WORKER_SCRIPT = textwrap.dedent(
 
     BASE = gc.get_freeze_count()  # 3.12+: static objects start out "frozen"
 
+    from sandloom.core import gc_tuning
     from sandloom.core.cli import gunicorn_conf as g
     from sandloom.core.observability.metrics import render_metrics
+
+    gc_tuning.METRICS_FLUSH_INTERVAL_SECONDS = 0.02
 
     events = []
 
@@ -174,7 +177,11 @@ _WORKER_SCRIPT = textwrap.dedent(
         while not sent:
             await asyncio.sleep(0)
         gc.collect(2)  # observed by the metrics callback
-        await asyncio.sleep(1.2)  # the loop-side flusher runs
+        if gc_tuning._gc_metrics is not None:
+            for _ in range(100):  # wait for the loop-side flusher
+                if b'sandloom_gc_pause_seconds_count{generation="2"}' in render_metrics():
+                    break
+                await asyncio.sleep(0.02)
         await inbox.put({"type": "lifespan.shutdown"})
         await task
         return sent

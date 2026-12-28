@@ -25,6 +25,8 @@ from sandloom_identity.services.sso_service import PURPOSE_LINK, SSOService
 from sandloom_identity.services.twofa_service import TwoFAService
 from sandloom_identity.tests.utils.totp import enable_2fa
 
+pytestmark = pytest.mark.usefixtures("sandloom_cache")
+
 
 class FakeOAuthClient:
     """Records what the service passes; returns a scripted profile."""

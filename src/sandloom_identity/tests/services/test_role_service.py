@@ -17,6 +17,8 @@ from sandloom_identity.models import Permission, Role, RolePermission, User, Use
 from sandloom_identity.schemas.rbac import PermissionCreate, RoleCreate, RoleUpdate
 from sandloom_identity.services.role_service import PermissionService, RoleService
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 class TestRoleServiceComprehensive:
     """Comprehensive test cases for RoleService with 100% coverage."""

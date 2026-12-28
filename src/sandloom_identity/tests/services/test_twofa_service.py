@@ -158,7 +158,9 @@ class TestEnableDisable:
         assert exc.value.status_code == 409
 
     @pytest.mark.asyncio
-    async def test_disable_success_audits(self, test_db, make_user) -> None:
+    async def test_disable_success_audits(
+        self, test_db, make_user, identity_memory_cache
+    ) -> None:
         user, init = await _enabled_user(test_db, make_user, "disable@example.com")
         with patch.object(twofa_mod, "record_audit") as audit:
             out = await TwoFAService.disable_2fa(
@@ -319,7 +321,7 @@ class TestBackupCodes:
         assert len(used) == 1
 
     @pytest.mark.asyncio
-    async def test_regenerate(self, test_db, make_user) -> None:
+    async def test_regenerate(self, test_db, make_user, identity_memory_cache) -> None:
         user, init = await _enabled_user(test_db, make_user, "regen@example.com")
         with patch.object(twofa_mod, "record_audit") as audit:
             new_codes = await TwoFAService.regenerate_backup_codes(
