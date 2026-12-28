@@ -4641,19 +4641,19 @@ guarantees:
   - src/sandloom/core/tests/test_release_marks.py::test_a_mark_that_is_not_a_revision_is_refused_not_ignored
   - src/sandloom/core/tests/test_release_marks.py::test_only_released_entries_are_compared
   - src/sandloom/core/tests/test_release_marks.py::test_a_released_entry_moves_one_revision_per_change_only
-  - tests/sdk/test_sdk_generators.py::test_a_draft_contract_and_event_change_freely
-  - tests/sdk/test_sdk_generators.py::test_release_marks_everything_and_a_breaking_change_is_then_refused
-  - tests/sdk/test_sdk_generators.py::test_a_snapshot_written_before_the_marks_counts_as_released
-  - tests/sdk/test_sdk_generators.py::test_new_major_copies_a_released_contract_beside_the_old_one
-  - tests/sdk/test_sdk_generators.py::test_new_major_copies_a_released_event
-  - tests/sdk/test_sdk_generators.py::test_new_major_refuses_a_draft_an_unknown_name_and_a_check_run
+  - tests/sdk/test_sdk_generators_releases.py::test_a_draft_contract_and_event_change_freely
+  - tests/sdk/test_sdk_generators_releases.py::test_release_marks_everything_and_a_breaking_change_is_then_refused
+  - tests/sdk/test_sdk_generators_releases.py::test_a_snapshot_written_before_the_marks_counts_as_released
+  - tests/sdk/test_sdk_generators_contracts.py::test_new_major_copies_a_released_contract_beside_the_old_one
+  - tests/sdk/test_sdk_generators_events.py::test_new_major_copies_a_released_event
+  - tests/sdk/test_sdk_generators_releases.py::test_new_major_refuses_a_draft_an_unknown_name_and_a_check_run
   - src/sandloom/core/tests/test_release_marks.py::test_a_file_written_fresh_records_every_entry_as_released
   - src/sandloom/core/tests/test_release_marks.py::test_a_released_entry_is_not_made_a_draft_by_naming_it
   - src/sandloom/core/tests/test_release_marks.py::test_an_installed_producers_break_is_refused_whatever_the_package_marks
-  - tests/sdk/test_sdk_generators.py::test_a_released_contract_stays_protected_when_its_snapshot_file_is_gone
-  - tests/sdk/test_sdk_generators.py::test_a_released_event_stays_protected_when_its_snapshot_file_is_gone
-  - tests/sdk/test_sdk_generators.py::test_draft_writes_a_named_entry_as_a_draft_in_a_fresh_file
-  - tests/sdk/test_sdk_generators.py::test_draft_refuses_a_released_entry_and_an_unknown_name_and_a_check_run
+  - tests/sdk/test_sdk_generators_contracts.py::test_a_released_contract_stays_protected_when_its_snapshot_file_is_gone
+  - tests/sdk/test_sdk_generators_events.py::test_a_released_event_stays_protected_when_its_snapshot_file_is_gone
+  - tests/sdk/test_sdk_generators_releases.py::test_draft_writes_a_named_entry_as_a_draft_in_a_fresh_file
+  - tests/sdk/test_sdk_generators_releases.py::test_draft_refuses_a_released_entry_and_an_unknown_name_and_a_check_run
 - id: G-RPC-01
   statement: 'The request key K_req is HKDF-SHA256 over the X25519 agreement of caller and provider with
     a role-ordered, direction-labelled info naming both services and kids: both sides derive the same
@@ -6795,11 +6795,11 @@ guarantees:
   - tests/fixtures/specs/public-api-1.0-spec.md#2.2 Modules
   - docs/adr/0010-public-api-1.0.md
   tests:
-  - tests/sdk/test_sdk_generators.py::test_the_beginner_tier_is_the_29_names
-  - tests/sdk/test_sdk_generators.py::test_tier_2_is_the_twelve_names_of_the_three_files_that_add_writes
-  - tests/sdk/test_sdk_generators.py::test_generated_code_uses_only_the_beginner_tier
-  - tests/sdk/test_sdk_generators.py::test_examples_importing_the_sdk_stay_in_the_beginner_tier
-  - tests/sdk/test_sdk_generators.py::test_the_pin_reports_an_unmarked_advanced_name
+  - tests/sdk/test_sdk_generators_contracts.py::test_the_beginner_tier_is_the_29_names
+  - tests/sdk/test_sdk_generators_contracts.py::test_tier_2_is_the_twelve_names_of_the_three_files_that_add_writes
+  - tests/sdk/test_sdk_generators_contracts.py::test_generated_code_uses_only_the_beginner_tier
+  - tests/sdk/test_sdk_generators_contracts.py::test_examples_importing_the_sdk_stay_in_the_beginner_tier
+  - tests/sdk/test_sdk_generators_contracts.py::test_the_pin_reports_an_unmarked_advanced_name
   - tests/sdk/test_dx_less_boilerplate.py::test_a_tier_2_name_needs_no_marker_in_the_file_made_for_it
   - tests/sdk/test_dx_less_boilerplate.py::test_a_tier_2_name_elsewhere_needs_its_marker
   - tests/sdk/test_dx_less_boilerplate.py::test_a_tier_2_name_below_the_module_root_needs_its_marker
@@ -8663,7 +8663,7 @@ capabilities:
   sources:
   - tests/fixtures/specs/public-api-1.0-spec.md#5.9 Generators
   tests:
-  - tests/sdk/test_sdk_generators.py::test_add_contract_writes_the_generated_stub
+  - tests/sdk/test_sdk_generators_contracts.py::test_add_contract_writes_the_generated_stub
   - tests/sdk/test_sdk_generated.py::test_a_generated_stub_is_ruff_formatted
   - tests/sdk/test_sdk_generated.py::test_the_kernel_holds_no_generated_file
   - tests/sdk/test_sdk_generated.py::test_an_application_stub_imports_the_public_home
@@ -8696,8 +8696,8 @@ capabilities:
   sources:
   - tests/fixtures/specs/public-api-1.0-spec.md#5.9 Generators
   tests:
-  - tests/sdk/test_sdk_generators.py::test_add_projection_chains_its_migration_after_the_head
-  - tests/sdk/test_sdk_generators.py::test_a_fully_generated_app_passes_the_static_gates
+  - tests/sdk/test_sdk_generators_contracts.py::test_add_projection_chains_its_migration_after_the_head
+  - tests/sdk/test_sdk_generators_contracts.py::test_a_fully_generated_app_passes_the_static_gates
   - tests/sdk/test_sdk_generators.py::test_a_fully_generated_app_passes_its_tests_up_to_the_h1_stubs
 - id: C-GEN-07
   statement: 'sandloom migrate new adds enable_tenant_rls / disable_tenant_rls (system_access for
@@ -8705,7 +8705,7 @@ capabilities:
   sources:
   - tests/fixtures/specs/public-api-1.0-spec.md#5.6 Generated migrations with RLS
   tests:
-  - tests/sdk/test_sdk_generators.py::test_migrate_new_adds_row_level_security_to_new_tenant_tables
+  - tests/sdk/test_sdk_generators_contracts.py::test_migrate_new_adds_row_level_security_to_new_tenant_tables
 - id: C-TEST-07
   statement: 'sandloom.sdk.testing.route_policy(route) reports what the framework applies to a route: auth
     (user / service / public), the public reason (deny-by-default is assertable from an app suite), the
@@ -8942,7 +8942,7 @@ capabilities:
   - docs/modules/background/tasks.md
   tests:
   - tests/sdk/test_sdk_generators.py::test_add_task_writes_an_idempotent_task_and_its_schedule
-  - tests/sdk/test_sdk_generators.py::test_a_fully_generated_app_passes_the_static_gates
+  - tests/sdk/test_sdk_generators_contracts.py::test_a_fully_generated_app_passes_the_static_gates
 - id: C-GEN-10
   statement: The quickstart sandloom new prints is the documented one (one source) and passes as printed in an empty
     directory - uv sync, sandloom add module, sandloom test, migrations, the app serving /health and an authenticated
@@ -9068,8 +9068,8 @@ capabilities:
   - tests/sdk/test_sdk_generated.py::test_a_stale_file_asks_for_sandloom_generate_and_is_left_alone
   - tests/sdk/test_sdk_generated.py::test_generate_refuses_a_weakened_route_and_names_the_approval
   - tests/sdk/test_sdk_generated.py::test_an_incompatible_change_fails_before_anything_is_written
-  - tests/sdk/test_sdk_generators.py::test_sandloom_add_runs_generate_at_the_end
-  - tests/sdk/test_sdk_generators.py::test_add_contract_writes_the_generated_stub
+  - tests/sdk/test_sdk_generators_contracts.py::test_sandloom_add_runs_generate_at_the_end
+  - tests/sdk/test_sdk_generators_contracts.py::test_add_contract_writes_the_generated_stub
   - src/sandloom/core/tests/test_quickstart.py::test_sandloom_new_writes_the_generated_files
 - id: C-GEN-16
   statement: 'A third-party module''s admin.py screens reach the console''s manifest through the console''s
@@ -9140,7 +9140,7 @@ capabilities:
   sources:
   - docs/modules/background/tasks.md
   tests:
-  - tests/sdk/test_sdk_generators.py::test_a_fully_generated_app_passes_the_static_gates
+  - tests/sdk/test_sdk_generators_contracts.py::test_a_fully_generated_app_passes_the_static_gates
 - id: C-MIGRATE-09
   statement: sandloom migrate new autogenerates against a scratch database with every chain at head, so it needs no
     configured database at head (--against-database keeps that comparison) and loads the project's .env.test like
