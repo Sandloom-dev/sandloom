@@ -133,27 +133,28 @@ def _tokens(sql: str) -> list[str] | None:
 
 
 def _select_is_read(tokens: list[str], start: int) -> bool:
-    """``tokens[start:]`` is one SELECT with no top-level INTO."""
+    """``tokens[start:]`` is balanced-paren SELECT SQL with no INTO."""
     depth = 0
     for tok in tokens[start:]:
         if tok == "(":
             depth += 1
         elif tok == ")":
             depth -= 1
-        elif depth == 0 and tok == "INTO":
+            if depth < 0:
+                return False
+        elif tok == "INTO":
             return False
-    return True
+    return depth == 0
 
 
 def _one_statement(tokens: list[str]) -> list[str] | None:
-    """The tokens of ONE statement (a trailing ``;`` dropped, leading parens
-    of ``(SELECT …) UNION …`` skipped); ``None`` for several statements."""
+    """The tokens of ONE statement (a trailing ``;`` dropped); ``None`` for
+    several statements. Leading parens are preserved so paren depth cannot
+    drift negative."""
     if ";" in tokens[:-1]:
         return None
     if tokens[-1] == ";":
         tokens = tokens[:-1]
-    while tokens and tokens[0] == "(":
-        tokens = tokens[1:]
     return tokens
 
 
@@ -168,8 +169,12 @@ def _with_writes(tokens: list[str]) -> bool:
             depth += 1
         elif tok == ")":
             depth -= 1
+            if depth < 0:
+                return True
             if depth == 0:
                 last_close = i
+    if depth != 0:
+        return True
     rest = tokens[last_close + 1 :]
     return not rest or rest[0] != "SELECT" or not _select_is_read(rest, 1)
 
@@ -182,15 +187,20 @@ def classify_sql(sql: str) -> bool:
     tokens = _one_statement(raw)
     if not tokens:
         return tokens is None
-    head = tokens[0]
+    start = 0
+    while start < len(tokens) and tokens[start] == "(":
+        start += 1
+    if start >= len(tokens):
+        return True
+    head = tokens[start]
     if head in _TX_CONTROL or head == "SHOW":
-        return False
+        return start != 0
     if head == "SELECT":
-        return not _select_is_read(tokens, 1)
+        return not _select_is_read(tokens, 0)
     if head == "EXPLAIN":
         return "ANALYZE" in tokens or "ANALYSE" in tokens
     if head == "WITH":
-        return _with_writes(tokens)
+        return _with_writes(tokens) if start == 0 else True
     return True
 
 
@@ -345,7 +355,9 @@ def install_write_admission(engine: AsyncEngine | Engine) -> None:
     """Install the cursor hook on ``engine`` (idempotent)."""
     global _owner_checks
     sync_engine = engine.sync_engine if isinstance(engine, AsyncEngine) else engine
-    _owner_checks = bool(getattr(settings, "db_session_owner_checks", False))
+    _owner_checks = _owner_checks or bool(
+        getattr(settings, "db_session_owner_checks", False)
+    )
     if _owner_checks:
         _install_method_guards()
     if getattr(sync_engine, _INSTALLED_ATTR, False):
@@ -463,7 +475,15 @@ class ClosedKernelSession(KernelSession):
     reuse whatever ``DB_SESSION_OWNER_CHECKS`` says)."""
 
 
-for _name in (*_GUARDED_METHODS, "execute", "scalar", "scalars", "connection"):
+for _name in (
+    *_GUARDED_METHODS,
+    "execute",
+    "scalar",
+    "scalars",
+    "connection",
+    "commit",
+    "rollback",
+):
     setattr(ClosedKernelSession, _name, _refuse_closed(_name))
 del _name
 
