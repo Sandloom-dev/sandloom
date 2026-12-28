@@ -131,6 +131,7 @@ SEEDED: dict[tuple[str, str], tuple[int, str]] = {
     ("core/testing/resources.py", "psycopg2.connect"): (2, _HARNESS),
     ("core/testing/session_checks.py", "psycopg2.connect"): (1, _HARNESS),
     ("core/testing/slots.py", "psycopg2.connect"): (1, _HARNESS),
+    ("core/testing/template_db.py", "psycopg2.connect"): (1, _HARNESS),
     ("core/testing/workers.py", "psycopg2.connect"): (2, _HARNESS),
 }
 

@@ -410,6 +410,14 @@ jobs:
           uv run pytest tests/architecture/ -q --no-cov -p no:cacheprovider -n 4 --dist worksteal --durations=25
           --deselect tests/architecture/test_docs_generated.py::test_the_docs_generator_output_is_current
 
+      - name: Fast pure suite
+        # Obligatory fast-mode check (0 PG/Redis, fast-guard active, worksteal).
+        # Covers pure tests/architecture + pure tests/laws with the same guard
+        # developers run via `sandloom test --fast`.
+        env:
+          SANDLOOM_SERVICE_NAME: ci-backend-static
+        run: uv run sandloom test --fast -n auto
+
       - name: Docs generator output is current
         # Run outside `-n 4` so docs_generated.py uses all runner CPUs instead
         # of `cpus // xdist_workers == 1` while the other 3 workers sit idle.

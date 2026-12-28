@@ -266,9 +266,6 @@ FAST_ARCH_IGNORES: tuple[str, ...] = (
     # Require Settings (DATABASE_URL) which --noconftest leaves unloaded.
     "tests/architecture/test_contract_methods_no_session.py",
     "tests/architecture/test_operation_classes.py",
-    # Pre-existing failure on ab228ad1 (2 un-reasoned BLE001 suppressions;
-    # fixed on main in PR #418 e36689af — drop this entry after merge).
-    "tests/architecture/test_lint_suppression_ratchet.py",
 )
 #: Pure property/law test files that pass under ``--noconftest --fast-guard``.
 FAST_PURE_LAW_FILES: tuple[str, ...] = (
