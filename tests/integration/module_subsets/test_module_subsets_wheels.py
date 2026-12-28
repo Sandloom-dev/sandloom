@@ -170,6 +170,27 @@ def _clone_venv(template: Path, dest: Path) -> Path:
 
 @pytest.fixture(scope="module")
 def wheels(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Use ``SANDLOOM_SUBSET_WHEELS_DIR`` when set (validated CI wheels), else build."""
+    prebuilt = os.environ.get("SANDLOOM_SUBSET_WHEELS_DIR")
+    if prebuilt:
+        wheel_dir = Path(prebuilt)
+        if not wheel_dir.is_dir():
+            raise RuntimeError(
+                "SANDLOOM_SUBSET_WHEELS_DIR does not exist or is not a directory: "
+                f"{wheel_dir}"
+            )
+        found: dict[str, Path] = {}
+        for package in PACKAGES:
+            stem = package.replace("-", "_")
+            matches = sorted(wheel_dir.glob(f"{stem}-[0-9]*.whl"))
+            if len(matches) != 1:
+                raise RuntimeError(
+                    f"Expected 1 wheel for {package!r} in {wheel_dir}, "
+                    f"found {[p.name for p in matches]}"
+                )
+            found[package] = matches[0]
+        return found
+
     out = tmp_path_factory.mktemp("subset-wheels")
 
     def build(package: str) -> Path:
