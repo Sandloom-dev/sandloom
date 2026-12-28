@@ -10,8 +10,10 @@ from sqlalchemy.orm import selectinload
 
 from sandloom.sdk import record_audit
 from sandloom.sdk.data import transaction_lock
+from sandloom.sdk.security import revoke_users_tokens_on_commit
 from sandloom_identity.events import (
     EventActor,
+    UserSessionsRevokedEvent,
     create_user_role_assigned_event,
     create_user_role_revoked_event,
 )
@@ -533,12 +535,26 @@ class PermissionService:
         holders = await db.execute(
             select(UserRole.user_id).where(UserRole.role_id == role_id)
         )
-        for holder_id in holders.scalars().all():
-            await revoke_sessions(
-                holder_id,
+        holder_ids = list(dict.fromkeys(holders.scalars().all()))
+        if holder_ids:
+            # sandloom: allow SANDLOOM-C022 caller owns risk
+            valid_after = await revoke_users_tokens_on_commit(
+                holder_ids,
                 reason="role_permission_revoked",
-                actor_id=actor.user_id if actor else None,
+                require_immediate=True,
             )
+            event_actor = EventActor(user_id=actor.user_id if actor else None)
+            for holder_id in holder_ids:
+                event = UserSessionsRevokedEvent(
+                    actor=event_actor,
+                    payload={
+                        "user_id": str(holder_id),
+                        "reason": "role_permission_revoked",
+                        # whole seconds, rounded UP from the microsecond mark
+                        "tokens_valid_after": valid_after,
+                    },
+                )
+                await event.publish()
 
 
 def _role_permission_data(role: Role, permission: Permission) -> dict[str, str]:

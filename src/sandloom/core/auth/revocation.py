@@ -8,6 +8,7 @@ import logging
 import math
 import secrets
 import time
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from sandloom.core.auth.marks import (
@@ -115,17 +116,22 @@ def _new_revocation_id() -> str:
 def _unit_revocation_id(user_id: Any, database: str | None) -> str:
     """The identity of ``user_id``'s revocations in the current unit (a fresh
     one outside a unit)."""
+    return _unit_revocation_ids((user_id,), database)[0]
+
+
+def _unit_revocation_ids(user_ids: Sequence[Any], database: str | None) -> list[str]:
+    """Identities for ``user_ids`` in the current unit (one session lookup)."""
     session = _resolve_scoped_session(database, op="revoke_user_tokens_on_commit")
     info = getattr(session, "info", None)
     if not isinstance(info, dict):
-        return _new_revocation_id()
+        return [_new_revocation_id() for _ in user_ids]
     queue = info.setdefault(_ON_COMMIT_KEY, [])
     entry = info.get(_REVOCATION_IDS_KEY)
     if not entry or entry[0] is not queue:
         entry = (queue, {})
         info[_REVOCATION_IDS_KEY] = entry
     ids: dict[str, str] = entry[1]
-    return ids.setdefault(str(user_id), _new_revocation_id())
+    return [ids.setdefault(str(uid), _new_revocation_id()) for uid in user_ids]
 
 
 async def _write_revocation(
@@ -149,6 +155,120 @@ async def _write_revocation(
     if stored is not None:
         _note_issue_floor(user_id, _parse_mark_us(stored))
     return stored
+
+
+def _plan_revocation_write(
+    current: Any, mark_us: int, tail: str | None, *, replay: bool
+) -> tuple[bool, str]:
+    """Decide whether a revocation write is needed for ``current``.
+
+    Returns ``(False, current_text)`` when the stored value already covers
+    ``mark_us`` (blocked, or covering ``after`` matching ``tail`` / replay
+    rules), else ``(True, value_to_write)``.
+    """
+    state = _parse_state(current)
+    if state is not None and state[0] == STATE_BLOCKED:
+        return False, _text(current)
+    reading = None if state is None else state[1]
+    if reading is not None and reading >= mark_us:
+        held = _state_tail(current)
+        if tail is None or held == tail:
+            return False, _text(current)
+        if replay and (held is None or held.endswith(PHASE_SETTLED)):
+            return False, _text(current)
+    if tail is None:
+        return True, _format_mark(mark_us)
+    target = mark_us if reading is None else max(mark_us, reading + 1)
+    return True, _format_revocation(target, tail)
+
+
+async def _write_revocations(
+    entries: Sequence[tuple[Any, int, str | None]], *, replay: bool = False
+) -> list[str | None]:
+    """Batched :func:`_write_revocation` for multiple subjects.
+
+    Preserves ``_write_revocation`` monkeypatching (e.g. the
+    ``revoked_tokens`` test fixture): when intercepted, routes each entry
+    through it. Otherwise performs one batched read + one batched monotonic
+    write against the security ``atomic_store``.
+    """
+    if not entries:
+        return []
+    if _write_revocation is not _DEFAULT_WRITE_REVOCATION:
+        return [
+            await _write_revocation(uid, mark_us, tail)
+            for uid, mark_us, tail in entries
+        ]
+    for uid, mark_us, _ in entries:
+        _note_issue_floor(uid, mark_us)
+    try:
+        provider = _access.atomic_store("security")
+    except Exception:  # security store outage must not break the action
+        logger.error(
+            "Could not record token revocations for %d subjects",
+            len(entries),
+            exc_info=True,
+        )
+        return [None] * len(entries)
+    stored_list = await _record_revocation_marks(provider, entries, replay=replay)
+    for (uid, _, _), stored in zip(entries, stored_list, strict=True):
+        if stored is not None:
+            _note_issue_floor(uid, _parse_mark_us(stored))
+    return stored_list
+
+
+_DEFAULT_WRITE_REVOCATION = _write_revocation
+
+
+async def _record_revocation_marks(
+    provider: AtomicStore,
+    entries: Sequence[tuple[Any, int, str | None]],
+    *,
+    replay: bool = False,
+) -> list[str | None]:
+    """Batched :func:`_record_revocation_mark`: one ``get_many`` and one
+    ``set_subject_states`` where the driver provides them."""
+    keys = [subject_key(uid) for uid, _, _ in entries]
+    ttl = _revocation_ttl_seconds()
+    get_many = getattr(provider, "get_many", None)
+    set_many = getattr(provider, "set_subject_states", None)
+    try:
+        if callable(get_many):
+            currents = await get_many(keys)
+        else:
+            currents = [await provider.get(key) for key in keys]
+        results: list[str | None] = [None] * len(entries)
+        write_indices: list[int] = []
+        to_write: list[tuple[str, str]] = []
+        for idx, ((_, mark_us, tail), key, current) in enumerate(
+            zip(entries, keys, currents, strict=True)
+        ):
+            should_write, value = _plan_revocation_write(
+                current, mark_us, tail, replay=replay
+            )
+            if should_write:
+                write_indices.append(idx)
+                to_write.append((key, value))
+            else:
+                results[idx] = value
+        if to_write:
+            if callable(set_many):
+                stored_values = await set_many(to_write, ttl_seconds=ttl)
+            else:
+                stored_values = [
+                    await provider.set_subject_state(k, v, ttl_seconds=ttl)
+                    for k, v in to_write
+                ]
+            for idx, stored in zip(write_indices, stored_values, strict=True):
+                results[idx] = _text(stored)
+    except Exception:  # security store outage must not break the action
+        logger.error(
+            "Could not record token revocations for %d subjects",
+            len(entries),
+            exc_info=True,
+        )
+        return [None] * len(entries)
+    return results
 
 
 async def _record_revocation_mark(
@@ -202,21 +322,11 @@ async def _record_revocation_mark(
     ttl = _revocation_ttl_seconds()
     try:
         current = await provider.get(key)
-        state = _parse_state(current)
-        if state is not None and state[0] == STATE_BLOCKED:
-            return _text(current)
-        reading = None if state is None else state[1]
-        if reading is not None and reading >= mark_us:
-            held = _state_tail(current)
-            if tail is None or held == tail:
-                return _text(current)
-            if replay and (held is None or held.endswith(PHASE_SETTLED)):
-                return _text(current)
-        if tail is None:
-            value = _format_mark(mark_us)
-        else:
-            target = mark_us if reading is None else max(mark_us, reading + 1)
-            value = _format_revocation(target, tail)
+        should_write, value = _plan_revocation_write(
+            current, mark_us, tail, replay=replay
+        )
+        if not should_write:
+            return value
         stored = await provider.set_subject_state(key, value, ttl_seconds=ttl)
     except Exception:  # security store outage must not break the action
         logger.error(
@@ -405,6 +515,224 @@ async def revoke_user_tokens_on_commit(
     # past the post-commit write too.
     _note_issue_floor(user_id, issue_floor_us)
     await on_commit(_revoke, database=database)
+    return mark
+
+
+async def _publish_pending_revocations(
+    user_ids: Sequence[Any],
+    mark: float,
+    reason: str,
+    database: str | None,
+    revocation_ids: Sequence[str],
+) -> None:
+    """Write durable revocation records into the current UoW's outbox.
+
+    All rows are registered via :func:`publish_event` (zero DB round trips
+    during registration) and flushed together by ``effect_rows`` as a single
+    array ``INSERT`` on PostgreSQL (executemany on SQLite).
+    """
+    if _resolve_scoped_session(database, op="publish_event") is None:
+        return  # no transaction: the writes below run now, nothing to persist
+    for user_id, revocation_id in zip(user_ids, revocation_ids, strict=True):
+        await publish_event(
+            TOKENS_REVOKED_CHANNEL,
+            {
+                "user_id": str(user_id),
+                "valid_after": mark,
+                "reason": reason,
+                "revocation_id": revocation_id,
+            },
+            database=database,
+        )
+
+
+def _dedupe_subjects(user_ids: Iterable[Any]) -> tuple[list[Any], set[str]]:
+    unique_users: list[Any] = []
+    seen_keys: set[str] = set()
+    for uid in user_ids:
+        key = str(uid)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_users.append(uid)
+    return unique_users, seen_keys
+
+
+async def _apply_immediate_batch(
+    unique_users: Sequence[Any],
+    revocation_ids: Sequence[str],
+    mark_us: int,
+    margin_us: int,
+    reason: str,
+) -> list[int]:
+    early_entries = [
+        (uid, mark_us, rid + PHASE_EARLY)
+        for uid, rid in zip(unique_users, revocation_ids, strict=True)
+    ]
+    early_results = await _write_revocations(early_entries)
+    if any(result is None for result in early_results):
+        _METRIC_REVOCATION_IMMEDIATE_REFUSED.inc()
+        logger.error(
+            "Refusing change: the token revocation batch of %d subjects "
+            "(%s) could not be written before commit",
+            len(unique_users),
+            reason,
+        )
+        raise RevocationUnavailableError(
+            "token revocation store unavailable: change refused"
+        )
+    _METRIC_REVOCATION_APPLIED.labels(path="immediate").inc(len(unique_users))
+    floors: list[int] = []
+    for early in early_results:
+        early_us = _parse_mark_us(early)
+        floors.append(
+            max(mark_us + margin_us, (mark_us if early_us is None else early_us) + 1)
+        )
+    return floors
+
+
+def _deferred_issue_floors(
+    unique_users: Sequence[Any], mark_us: int, seen_floors: dict[str, int]
+) -> list[int]:
+    floors: list[int] = []
+    for uid in unique_users:
+        seen_us = seen_floors.get(str(uid))
+        floors.append(
+            seen_us + 1 if seen_us is not None and seen_us >= mark_us else mark_us
+        )
+    return floors
+
+
+async def _flush_batch_revocations(
+    settled_pairs: Sequence[tuple[Any, str]],
+    mark: float,
+    margin: float,
+    min_floor_us: int,
+    reason: str,
+    *,
+    require_immediate: bool,
+) -> None:
+    target = mark
+    if require_immediate:
+        target = max(mark, time.time() + margin)
+        if _seconds_to_us(target) >= min_floor_us:
+            _METRIC_REVOCATION_REMARK_OVERTOOK_FLOOR.inc()
+            logger.warning(
+                "Revocation batch of %d subjects (%s) committed more than "
+                "%.3fs after it was scheduled: tokens this request minted "
+                "are revoked too and the client must re-authenticate (call "
+                "revoke_users_tokens_on_commit as the last step before commit)",
+                len(settled_pairs),
+                reason,
+                margin,
+            )
+    target_us = _seconds_to_us(target)
+    remaining: list[tuple[Any, int, str | None]] = [
+        (uid, target_us, settled) for uid, settled in settled_pairs
+    ]
+    attempts = max(int(getattr(settings, "auth_revocation_write_attempts", 1)), 1)
+    base = max(float(getattr(settings, "auth_revocation_retry_base_seconds", 0)), 0)
+    for attempt in range(attempts):
+        outcomes = await _write_revocations(remaining)
+        next_remaining = [
+            entry
+            for entry, outcome in zip(remaining, outcomes, strict=True)
+            if outcome is None
+        ]
+        applied = len(remaining) - len(next_remaining)
+        if applied:
+            _METRIC_REVOCATION_APPLIED.labels(path="on_commit").inc(applied)
+        if not next_remaining:
+            return
+        remaining = next_remaining
+        if attempt + 1 < attempts and base > 0:
+            await asyncio.sleep(base * (2**attempt))
+    _METRIC_REVOCATION_DEFERRED.inc(len(remaining))
+    logger.error(
+        "Could not record token revocations for %d subjects (%s) after %d "
+        "attempts; deferred to the durable applier (%s)",
+        len(remaining),
+        reason,
+        attempts,
+        TOKENS_REVOKED_CHANNEL,
+    )
+
+
+async def revoke_users_tokens_on_commit(
+    user_ids: Iterable[Any],
+    *,
+    reason: str,
+    valid_after: float | None = None,
+    database: str | None = None,
+    require_immediate: bool = False,
+) -> float:
+    """Batched :func:`revoke_user_tokens_on_commit` for multiple subjects.
+
+    Preserves the exact security contract of the single-subject helper:
+
+    * deduplicates ``user_ids`` (by ``str(user_id)``, keeping first-seen order);
+    * runs the live self-revocation check ("check, then revoke") once when the
+      request's authenticated subject is in the batch;
+    * with ``require_immediate=True``, performs ONE batched pre-commit write
+      and raises :class:`RevocationUnavailableError` (``503``) if ANY subject's
+      mark cannot be written, rolling back the UoW;
+    * writes durable ``core.auth.tokens_revoked.v1`` outbox rows for every
+      subject (flushed together in one bulk ``INSERT`` by ``effect_rows``);
+    * registers ONE ``on_commit`` callback that re-marks the whole batch in
+      one batched store operation (retrying only failed subjects with
+      exponential backoff, then deferring any still-unwritten subjects to the
+      durable applier).
+    """
+    unique_users, seen_keys = _dedupe_subjects(user_ids)
+    margin = _clock_skew_margin()
+    if not unique_users:
+        return float(valid_after) if valid_after is not None else time.time() + margin
+    if len(unique_users) == 1:
+        return await revoke_user_tokens_on_commit(
+            unique_users[0],
+            reason=reason,
+            valid_after=valid_after,
+            database=database,
+            require_immediate=require_immediate,
+        )
+
+    scope = current_request_scope()
+    if scope is not None and scope.subject in seen_keys:
+        await check_then_revoke(scope.subject, database)
+
+    mark = float(valid_after) if valid_after is not None else time.time() + margin
+    mark_us = _seconds_to_us(mark)
+    revocation_ids = _unit_revocation_ids(unique_users, database)
+    if require_immediate:
+        issue_floor_by_uid = await _apply_immediate_batch(
+            unique_users, revocation_ids, mark_us, _seconds_to_us(margin), reason
+        )
+    else:
+        issue_floor_by_uid = _deferred_issue_floors(
+            unique_users, mark_us, _issue_floors.get() or {}
+        )
+
+    await _publish_pending_revocations(
+        unique_users, mark, reason, database, revocation_ids
+    )
+    min_floor_us = min(issue_floor_by_uid)
+    settled_pairs = [
+        (uid, rid + PHASE_SETTLED)
+        for uid, rid in zip(unique_users, revocation_ids, strict=True)
+    ]
+
+    async def _revoke_batch() -> None:
+        await _flush_batch_revocations(
+            settled_pairs,
+            mark,
+            margin,
+            min_floor_us,
+            reason,
+            require_immediate=require_immediate,
+        )
+
+    for uid, floor_us in zip(unique_users, issue_floor_by_uid, strict=True):
+        _note_issue_floor(uid, floor_us)
+    await on_commit(_revoke_batch, database=database)
     return mark
 
 

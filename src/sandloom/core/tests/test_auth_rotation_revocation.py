@@ -481,3 +481,182 @@ def test_revocation_mark_ttl_setting_parses() -> None:
     assert cfg.auth_revocation_mark_ttl_seconds == 172800
     with pytest.raises(ValidationError):
         _settings(JWT_SECRET=_STRONG, AUTH_REVOCATION_MARK_TTL_SECONDS="0")
+
+
+# --------------------------------------------------------------------------- #
+# Batched revoke_users_tokens_on_commit
+# --------------------------------------------------------------------------- #
+class _BatchedCountingStore(_MemoryCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_many_calls: list[list[str]] = []
+        self.set_many_calls: list[list[tuple[str, str]]] = []
+        self.fail_next_set_many = False
+        self.fail_set_many_always = False
+
+    async def get_many(self, keys: list[str]) -> list[str | None]:
+        self.get_many_calls.append(list(keys))
+        return [await self.get(k) for k in keys]
+
+    async def set_subject_states(
+        self,
+        items: list[tuple[str, str]],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> list[str]:
+        self.set_many_calls.append(list(items))
+        if self.fail_set_many_always:
+            raise RuntimeError("store down")
+        if self.fail_next_set_many:
+            self.fail_next_set_many = False
+            raise RuntimeError("transient blip")
+        return [
+            await self.set_subject_state(k, v, ttl_seconds=ttl_seconds)
+            for k, v in items
+        ]
+
+
+def _core_event_bus() -> Any:
+    from fastapi import FastAPI
+
+    from sandloom.core.eventing.core_events import register_core_event_schemas
+    from sandloom.core.eventing.memory_bus import InMemoryEventBus
+    from sandloom.core.facade import CoreFacade
+    from sandloom.core.schema.registry import InMemorySchemaRegistry
+
+    registry = InMemorySchemaRegistry()
+    core = CoreFacade(app=FastAPI())
+    core.register_schema_registry(registry)
+    register_core_event_schemas(core)
+    return InMemoryEventBus(registry)
+
+
+async def test_revoke_users_tokens_on_commit_batches_pre_and_post_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sandloom.core.infra.access as access
+    from sandloom.core.auth.marks import RevocationUnavailableError, subject_key
+    from sandloom.core.testing import recording_uow, run_on_commit
+    from sandloom.core.unit_of_work.scope import _EVENT_BUS_KEY
+
+    store = _BatchedCountingStore()
+    bus = _core_event_bus()
+    monkeypatch.setattr(access, "atomic_store", lambda role="security": store)
+    monkeypatch.setattr(
+        settings, "auth_revocation_retry_base_seconds", 0.0, raising=False
+    )
+
+    u1, u2, u3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    # Keep u3 blocked: batch revocation must never lift a block.
+    store.store[subject_key(u3)] = "v1:blocked:100.000000"
+
+    with recording_uow() as session:
+        session.info[_EVENT_BUS_KEY] = bus
+        # Empty input is a no-op.
+        await revocation.revoke_users_tokens_on_commit(
+            [], reason="empty", require_immediate=True
+        )
+        assert store.get_many_calls == []
+        assert store.set_many_calls == []
+        assert session.events == []
+
+        # Deduplicates repeated user_ids, writes ONE batch pre-commit, emits
+        # one outbox row per unique subject.
+        mark = await revocation.revoke_users_tokens_on_commit(
+            [u1, u2, u1, u3], reason="batch.test", require_immediate=True
+        )
+        assert mark > 0
+        assert len(store.get_many_calls) == 1
+        assert len(store.get_many_calls[0]) == 3
+        assert len(store.set_many_calls) == 1
+        # Only u1 and u2 are written; u3 stays blocked.
+        assert {k for k, _ in store.set_many_calls[0]} == {
+            subject_key(u1),
+            subject_key(u2),
+        }
+        assert len(session.events) == 3
+        assert {p["user_id"] for _, p, _ in session.events} == {
+            str(u1),
+            str(u2),
+            str(u3),
+        }
+        assert {c for c, _, _ in session.events} == {"core.auth.tokens_revoked.v1"}
+        assert store.store[subject_key(u3)] == "v1:blocked:100.000000"
+
+        # Commit runs ONE post-commit batch re-mark.
+        await run_on_commit(session)
+        assert len(store.get_many_calls) == 2
+        assert len(store.set_many_calls) == 2
+        assert store.store[subject_key(u3)] == "v1:blocked:100.000000"
+
+    # Fail-closed: if the pre-commit batch write fails, raise 503 error.
+    store.fail_set_many_always = True
+    with recording_uow() as session:
+        session.info[_EVENT_BUS_KEY] = bus
+        with pytest.raises(RevocationUnavailableError):
+            await revocation.revoke_users_tokens_on_commit(
+                [u1, u2], reason="batch.fail", require_immediate=True
+            )
+        assert session.events == []
+
+
+async def test_revoke_users_tokens_on_commit_retries_and_defers_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sandloom.core.infra.access as access
+    from sandloom.core.auth import marks
+    from sandloom.core.testing import recording_uow, run_on_commit
+    from sandloom.core.unit_of_work.scope import _EVENT_BUS_KEY
+
+    store = _BatchedCountingStore()
+    bus = _core_event_bus()
+    monkeypatch.setattr(access, "atomic_store", lambda role="security": store)
+    monkeypatch.setattr(settings, "auth_revocation_write_attempts", 2, raising=False)
+    monkeypatch.setattr(
+        settings, "auth_revocation_retry_base_seconds", 0.0, raising=False
+    )
+
+    u1, u2 = uuid.uuid4(), uuid.uuid4()
+    store.fail_next_set_many = True
+    with recording_uow() as session:
+        session.info[_EVENT_BUS_KEY] = bus
+        await revocation.revoke_users_tokens_on_commit(
+            [u1, u2], reason="batch.retry", require_immediate=False
+        )
+        await run_on_commit(session)
+    assert len(store.set_many_calls) == 2  # first failed, retry succeeded
+
+    before_deferred = marks.revocation_metrics_snapshot()["deferred"]
+    store.fail_set_many_always = True
+    with recording_uow() as session:
+        session.info[_EVENT_BUS_KEY] = bus
+        await revocation.revoke_users_tokens_on_commit(
+            [u1, u2], reason="batch.defer", require_immediate=False
+        )
+        await run_on_commit(session)
+    assert marks.revocation_metrics_snapshot()["deferred"] == before_deferred + 2
+
+
+async def test_revoke_users_tokens_on_commit_honours_write_revocation_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sandloom.core.testing import recording_uow, run_on_commit
+    from sandloom.core.unit_of_work.scope import _EVENT_BUS_KEY
+
+    seen: list[Any] = []
+    bus = _core_event_bus()
+
+    async def fake_write(user_id: Any, mark_us: int, tail: str | None) -> str | None:
+        seen.append(user_id)
+        return f"v1:after:{mark_us // 1_000_000}.{mark_us % 1_000_000:06d}"
+
+    monkeypatch.setattr(revocation, "_write_revocation", fake_write)
+    u1, u2 = uuid.uuid4(), uuid.uuid4()
+    with recording_uow() as session:
+        session.info[_EVENT_BUS_KEY] = bus
+        await revocation.revoke_users_tokens_on_commit(
+            [u1, u2, u1], reason="patched", require_immediate=True
+        )
+        assert seen == [u1, u2]
+        await run_on_commit(session)
+    assert seen == [u1, u2, u1, u2]

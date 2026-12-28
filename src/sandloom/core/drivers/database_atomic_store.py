@@ -771,5 +771,179 @@ class DatabaseAtomicStoreProvider(AtomicStoreProvider):
         )
         return value
 
+    async def get_many(self, keys: Sequence[str]) -> list[str | None]:
+        """Read ``keys`` in one ``SELECT ... WHERE key IN (...)`` round trip."""
+        if not keys:
+            return []
+        for key in keys:
+            check_key(key, instance=self.name)
+        unique_keys = list(dict.fromkeys(keys))
+        _, dialect = self._engine_dialect()
+        rows = await self._exec(
+            "get_many",
+            select(_TABLE.c.key, _TABLE.c.value).where(
+                and_(_TABLE.c.key.in_(unique_keys), dialect.live())
+            ),
+            idempotent=True,
+        )
+        found = {str(k): str(v) for k, v in rows}
+        return [found.get(key) for key in keys]
+
+    def _validate_subject_state_batch(
+        self, items: Sequence[tuple[str, str]]
+    ) -> dict[str, tuple[str, tuple[int, Any]]]:
+        pending: dict[str, tuple[str, tuple[int, Any]]] = {}
+        for key, value in items:
+            check_key(key, instance=self.name)
+            check_subject_state(value, instance=self.name)
+            incoming = subject_state_rank(value)
+            if incoming is None:  # unreachable: check_subject_state parsed it
+                raise InvalidArgument(
+                    "a subject state is v1:after:<decimal> or v1:blocked:<decimal>",
+                    capability=self.capability,
+                    instance=self.name,
+                )
+            pending[key] = (value, incoming)
+        return pending
+
+    async def set_subject_states(
+        self,
+        items: Sequence[tuple[str, str]],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> list[str]:
+        """Monotonically write ``items`` in one transaction (sorted key lock
+        order, batched upsert)."""
+        if not items:
+            return []
+        pending = self._validate_subject_state_batch(items)
+        ttl = check_ttl(ttl_seconds, instance=self.name) or None
+        self._refused()
+        # Duplicate keys in one call have order-dependent per-entry return
+        # values; keep the exact sequential semantics for that rare case.
+        if len(pending) != len(items):
+            return [
+                await self.set_subject_state(key, value, ttl_seconds=ttl_seconds)
+                for key, value in items
+            ]
+        engine, dialect = self._engine_dialect()
+        resolved: dict[str, str] = {}
+        for attempt in range(self._opts.max_attempts):
+            batch_resolved = await self._run_batch_subject_state_tx(
+                engine, dialect, pending, ttl, retry_invalidated=attempt == 0
+            )
+            if batch_resolved is None:
+                continue
+            resolved.update(batch_resolved)
+            for key in batch_resolved:
+                pending.pop(key, None)
+            if not pending:
+                return [resolved[key] for key, _ in items]
+        raise self._contended("set_subject_states")
+
+    async def _run_batch_subject_state_tx(
+        self,
+        engine: AsyncEngine,
+        dialect: _Dialect,
+        pending: Mapping[str, tuple[str, tuple[int, Any]]],
+        ttl: int | None,
+        *,
+        retry_invalidated: bool,
+    ) -> dict[str, str] | None:
+        try:
+            async with self._write_turn("set_subject_states", dialect, writes=True):
+                async with asyncio.timeout(self._opts.statement_timeout_seconds):
+                    async with engine.connect() as conn:
+                        await conn.execution_options(
+                            isolation_level=dialect.transaction_level
+                        )
+                        async with conn.begin():
+                            return await self._write_many_if_higher(
+                                conn, dialect, pending, ttl
+                            )
+        except InfraError:
+            raise
+        except sa_exc.DBAPIError as exc:
+            if retry_invalidated and exc.connection_invalidated:
+                return None
+            raise self._failure("set_subject_states", exc) from None
+        except _BACKEND_ERRORS as exc:
+            raise self._failure("set_subject_states", exc) from None
+
+    @staticmethod
+    async def _write_many_if_higher(
+        conn: AsyncConnection,
+        dialect: _Dialect,
+        pending: Mapping[str, tuple[str, tuple[int, Any]]],
+        ttl: int | None,
+    ) -> dict[str, str]:
+        """In the caller's transaction: lock live rows in sorted key order and
+        upsert higher/corrupt/missing keys in batches. Returns the subset of
+        ``pending`` resolved by this pass (any key omitted lost a concurrent
+        insert race and is retried by the caller)."""
+        sorted_keys = sorted(pending)
+        if dialect.sqlite:
+            # Take SQLite's single write lock once for the whole batch.
+            await conn.execute(
+                update(_TABLE)
+                .where(_TABLE.c.key.in_(sorted_keys))
+                .values(key=_TABLE.c.key)
+            )
+        rows = (
+            await conn.execute(
+                select(_TABLE.c.key, _TABLE.c.value)
+                .where(and_(_TABLE.c.key.in_(sorted_keys), dialect.live()))
+                .order_by(_TABLE.c.key)
+                .with_for_update()
+            )
+        ).all()
+        live = {str(k): str(v) for k, v in rows}
+        resolved: dict[str, str] = {}
+        to_update: list[dict[str, Any]] = []
+        to_insert: list[dict[str, Any]] = []
+        expiry_expr = dialect.expiry(ttl)
+        for key in sorted_keys:
+            value, incoming = pending[key]
+            stored = live.get(key)
+            if stored is None:
+                to_insert.append(
+                    {"key": key, "value": value, "expires_at": expiry_expr}
+                )
+                continue
+            ranked = subject_state_rank(stored)
+            if ranked is not None and not ranked < incoming:
+                resolved[key] = stored
+                continue
+            to_update.append({"key": key, "value": value, "expires_at": expiry_expr})
+        if to_update:
+            stmt = dialect.insert().values(to_update)
+            await conn.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[_TABLE.c.key],
+                    set_={
+                        "value": stmt.excluded.value,
+                        "expires_at": stmt.excluded.expires_at,
+                    },
+                )
+            )
+            for row in to_update:
+                resolved[row["key"]] = row["value"]
+        if to_insert:
+            stmt = dialect.insert().values(to_insert)
+            created = await conn.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[_TABLE.c.key],
+                    set_={
+                        "value": stmt.excluded.value,
+                        "expires_at": stmt.excluded.expires_at,
+                    },
+                    where=_TABLE.c.expires_at <= dialect.now(),
+                ).returning(_TABLE.c.key)
+            )
+            for (created_key,) in created.all():
+                key_str = str(created_key)
+                resolved[key_str] = pending[key_str][0]
+        return resolved
+
 
 __all__: Sequence[str] = ["DatabaseAtomicStoreOptions", "DatabaseAtomicStoreProvider"]

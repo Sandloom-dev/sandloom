@@ -530,3 +530,92 @@ async def test_operations_refuse_until_the_eviction_check_has_passed() -> None:
             await call()
     assert (await provider.health()).status == "fail"
     await provider.aclose()
+
+
+async def test_get_many_and_set_subject_states_pipeline_and_noscript() -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from redis.exceptions import NoScriptError
+
+    class _FakePipe:
+        def __init__(self, client: _FakeBatchClient) -> None:
+            self._client = client
+            self.cmds: list[tuple[str, int, str, str, int]] = []
+
+        def evalsha(
+            self, sha: str, numkeys: int, key: str, value: str, ttl: int
+        ) -> None:
+            self.cmds.append((sha, numkeys, key, value, ttl))
+
+        async def execute(self, *, raise_on_error: bool = True) -> list[Any]:
+            assert raise_on_error is False
+            self._client.pipe_executions.append(list(self.cmds))
+            out: list[Any] = []
+            for _, _, key, value, _ in self.cmds:
+                if self._client.fail_pipe:
+                    out.append(RedisConnectionError("lost"))
+                elif not self._client.loaded:
+                    out.append(NoScriptError("NOSCRIPT"))
+                else:
+                    self._client.data[key] = value
+                    out.append(value)
+            return out
+
+    class _FakeBatchClient:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {"k1": "v1:after:1"}
+            self.loaded = False
+            self.script_loads = 0
+            self.mget_calls = 0
+            self.pipe_executions: list[list[Any]] = []
+            self.fail_pipe = False
+
+        async def config_get(self, _name: str) -> dict[str, str]:
+            return {"maxmemory-policy": "noeviction"}
+
+        async def ping(self) -> bool:
+            return True
+
+        async def mget(self, keys: list[str]) -> list[str | None]:
+            self.mget_calls += 1
+            return [self.data.get(k) for k in keys]
+
+        def pipeline(self, *, transaction: bool = True) -> _FakePipe:
+            assert transaction is False
+            return _FakePipe(self)
+
+        async def script_load(self, _script: str) -> str:
+            self.loaded = True
+            self.script_loads += 1
+            return "sha"
+
+        async def aclose(self) -> None:
+            return None
+
+    fake = _FakeBatchClient()
+    provider = RedisAtomicStoreProvider(
+        name="default",
+        driver="redis",
+        options={},
+        client_factory=lambda: fake,
+    )
+    await provider.aopen()
+    try:
+        assert await provider.get_many([]) == []
+        assert await provider.set_subject_states([]) == []
+        assert await provider.get_many(["k1", "k2"]) == ["v1:after:1", None]
+        assert fake.mget_calls == 1
+
+        # First pipeline hits NOSCRIPT -> script_load once -> retry succeeds.
+        res = await provider.set_subject_states(
+            [("k1", "v1:after:5"), ("k2", "v1:after:6")], ttl_seconds=30
+        )
+        assert res == ["v1:after:5", "v1:after:6"]
+        assert fake.script_loads == 1
+        assert len(fake.pipe_executions) == 2
+
+        # Pipeline error maps cleanly to Unavailable.
+        fake.fail_pipe = True
+        with pytest.raises(Unavailable):
+            await provider.set_subject_states([("k1", "v1:after:9")], ttl_seconds=30)
+    finally:
+        await provider.aclose()
