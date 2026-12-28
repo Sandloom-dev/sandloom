@@ -104,6 +104,19 @@ def _wrap_refusing(original: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+def _wrap_no_params(original: Callable[..., Any]) -> Callable[..., Any]:
+    def do_execute_no_params(cursor: Any, statement: Any, context: Any = None) -> Any:
+        if (
+            context is not None
+            and context.execution_options.get(READ_ONLY_OPTION, False)
+            and not _is_plain_read(context)
+        ):
+            raise _refuse(statement)
+        return original(cursor, statement, context)
+
+    return do_execute_no_params
+
+
 def install_read_executor(engine: AsyncEngine) -> bool:
     """Install the read-only statement policy on ``engine`` when its DBAPI
     adapter supports ``read_only_policy`` (idempotent). False: not installed,
@@ -116,7 +129,7 @@ def install_read_executor(engine: AsyncEngine) -> bool:
         return False
     dialect.do_execute = _wrap(dialect.do_execute)  # type: ignore[method-assign]
     dialect.do_executemany = _wrap_refusing(dialect.do_executemany)  # type: ignore[method-assign]
-    dialect.do_execute_no_params = _wrap_refusing(  # type: ignore[method-assign]
+    dialect.do_execute_no_params = _wrap_no_params(  # type: ignore[method-assign]
         dialect.do_execute_no_params
     )
     setattr(sync_engine, _INSTALLED_ATTR, True)

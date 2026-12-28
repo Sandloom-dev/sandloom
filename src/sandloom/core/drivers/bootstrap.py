@@ -44,6 +44,7 @@ KNOWN_DRIVER_PACKAGES: dict[tuple[str, str], tuple[str, str]] = {
     ("broadcast", "redis"): ("sandloom_redis", "pip install sandloom-redis"),
     ("cache", "redis"): ("sandloom_redis", "pip install sandloom-redis"),
     ("eventbus", "streams"): ("sandloom_redis", "pip install sandloom-redis"),
+    ("objectstore", "s3"): ("sandloom_s3", "pip install sandloom-s3"),
     ("taskqueue", "celery"): ("sandloom_celery", "pip install sandloom-celery"),
 }
 _DRIVERS = "sandloom.core.drivers"
@@ -402,10 +403,13 @@ def _check_driver_tiers_in_production(
                     f"INFRA[{spec.name!r}][{name!r}]",
                 )
             tier = registry.driver_tier(spec.name, cfg.driver)
-            if tier is None or tier == "stable":
+            if tier == "stable":
                 continue
             row = f"{spec.name}/{name} ({cfg.driver})"
-            (experimental if tier == "experimental" else beta).append(row)
+            # Untiered drivers fail closed as experimental in production.
+            (experimental if tier is None or tier == "experimental" else beta).append(
+                row
+            )
     if experimental and not settings.accepts_risk("experimental_driver"):
         raise ExperimentalDriverRefused(
             "Experimental drivers are configured in production: "

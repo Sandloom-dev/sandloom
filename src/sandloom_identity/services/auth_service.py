@@ -41,7 +41,6 @@ from sandloom_identity.events import (
     create_user_registered_event,
 )
 from sandloom_identity.integrations import NotifierEmailSender, email_sender
-from sandloom_identity.models.refresh_token import RefreshToken
 from sandloom_identity.models.twofa_secret import TwoFASecret
 from sandloom_identity.models.user import User
 from sandloom_identity.password_policy import password_policy_violation
@@ -50,7 +49,6 @@ from sandloom_identity.services import twofa_service  # cycle: twofa -> reauth -
 from sandloom_identity.services.token_service import TokenService
 from sandloom_identity.sessions import revoke_sessions
 from sandloom_identity.utils import (
-    RefreshTokenUtils,
     email_token_utils,
     secret_fingerprint,
 )
@@ -596,21 +594,7 @@ class AuthService:
         cls, refresh_token: str, db: AsyncSession, actor: EventActor | None = None
     ) -> None:
         """Logout user by revoking refresh token."""
-        user_id: UUID | None = None
-        try:
-            result = await db.execute(
-                select(RefreshToken).where(
-                    RefreshToken.token == RefreshTokenUtils.hash_token(refresh_token)
-                )
-            )
-            token_obj = result.scalar_one_or_none()
-            if token_obj:
-                user_id = token_obj.user_id
-        except Exception:  # noqa: BLE001, S110 - logout proceeds without the user id
-            # Non-critical for logout; proceed
-            pass
-
-        await TokenService.revoke_token(refresh_token, db)
+        user_id = await TokenService.revoke_token(refresh_token, db)
 
         if user_id is not None:
             event = create_user_logged_out_event(

@@ -60,6 +60,9 @@ def rate_limiter(
         An async dependency callable that raises HTTP 429 if limit is exceeded.
     """
 
+    if period <= 0:
+        raise ValueError(f"rate limit period must be positive, got {period!r}")
+
     async def dependency(request: Request) -> None:
         # Enforced in prod (and anywhere RATE_LIMIT_ENABLED=1); bypassed in
         # dev/test to avoid a hard server dependency in unit tests.
@@ -132,10 +135,25 @@ async def _sliding_window_estimate(base: str, period: int) -> float:
 
 async def _estimate_or_none(base: str, period: int) -> float | None:
     """:func:`_sliding_window_estimate`, or ``None`` when the cache is down."""
+    if period <= 0:
+        raise ValueError(f"rate limit period must be positive, got {period!r}")
     try:
         return await _sliding_window_estimate(base, period)
     except Exception:  # noqa: BLE001 - cache outage: the caller fails open/closed
         return None
+
+
+def _is_exempt_path(path: str, exempt: tuple[str, ...]) -> bool:
+    """Match exempt prefixes on exact path or ``/`` segment boundaries."""
+    for prefix in exempt:
+        if not prefix:
+            continue
+        if prefix.endswith("/"):
+            if path.startswith(prefix):
+                return True
+        elif path == prefix or path.startswith(f"{prefix}/"):
+            return True
+    return False
 
 
 class GlobalRateLimitMiddleware:
@@ -156,12 +174,14 @@ class GlobalRateLimitMiddleware:
     def __init__(
         self, app: Any, *, requests: int, period: int, exempt: tuple[str, ...]
     ) -> None:
+        if period <= 0:
+            raise ValueError(f"rate limit period must be positive, got {period!r}")
         self.app = app
         self._requests, self._period, self._exempt = requests, period, exempt
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or str(scope.get("path", "")).startswith(
-            self._exempt
+        if scope.get("type") != "http" or _is_exempt_path(
+            str(scope.get("path", "")), self._exempt
         ):
             await self.app(scope, receive, send)
             return

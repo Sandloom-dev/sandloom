@@ -81,6 +81,7 @@ class PlatformBillingService:
                 "reason": data.reason,
                 "operation_key": str(data.operation_key),
             },
+            required=True,
         )
         return CreditAdjustmentResult(
             id=customer_id,
@@ -112,6 +113,7 @@ class PlatformBillingService:
                 "after": {"name": data.name, "is_active": data.is_active},
                 "reason": data.reason,
             },
+            required=True,
         )
         await db.flush()
         return product

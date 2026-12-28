@@ -15,8 +15,10 @@ Guarantees:
   strict ``<``). On such a tie the subscription is RE-FETCHED from the PSP
   (when the client implements the optional ``retrieve_subscription``) and its
   current state is applied instead of the event payload; a client without it
-  (or a failed fetch) falls back to delivery order. The fetch runs while the
-  subscription row lock is held — ties are rare, and correctness wins.
+  (or a failed fetch) falls back to delivery order. The fetch runs BEFORE
+  taking the subscription row lock so ``SELECT ... FOR UPDATE`` is never held
+  across an external HTTP call; a rare race that moves into a tie after the
+  pre-check falls back to delivery order.
   ``customer.subscription.created`` never overwrites an existing row.
 - **Permanent data problems answer 2xx.** An event that can never apply
   (unknown customer, bad metadata, unknown price) is journaled as ``failed``
@@ -50,7 +52,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import delete, exists, select, update
+from sqlalchemy import delete, exists, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,6 +92,7 @@ from sandloom_billing.models import (
     StripeEvent,
     reversal_due,
 )
+from sandloom_billing.models.subscription import TERMINAL_STATUSES
 from sandloom_billing.psp import StripeClientPort
 from sandloom_billing.services.billing_service import BillingService
 
@@ -634,6 +637,31 @@ class WebhookService:
         event_id = str(event["id"])
         created = _event_created(event)
 
+        hint: Any = None
+        prefetched_fresh: dict[str, Any] | None = None
+        if (
+            event_type not in (SUBSCRIPTION_CREATED, SUBSCRIPTION_DELETED)
+            and created is not None
+        ):
+            hint = (
+                await db.execute(
+                    select(
+                        BillingSubscription.customer_id,
+                        BillingSubscription.status,
+                        BillingSubscription.last_event_at,
+                    ).where(BillingSubscription.stripe_subscription_id == stripe_sub_id)
+                )
+            ).one_or_none()
+            if (
+                hint is not None
+                and hint.customer_id == customer.id
+                and hint.status not in TERMINAL_STATUSES
+                and created == hint.last_event_at
+            ):
+                # Same-second tie: re-fetch BEFORE taking FOR UPDATE so the
+                # row lock is never held across an external HTTP call.
+                prefetched_fresh = await cls._refetch_subscription(psp, stripe_sub_id)
+
         sub = await cls._lock_subscription(stripe_sub_id, db)
         is_new = sub is None
         if sub is not None:
@@ -657,17 +685,25 @@ class WebhookService:
                 and created == sub.last_event_at
             ):
                 # Same-second tie: timestamps cannot order the two events;
-                # prefer the PSP's current state over this payload.
-                fresh = await cls._refetch_subscription(psp, stripe_sub_id)
-                if fresh is not None:
-                    if _ref_id(fresh.get("customer")) != _ref_id(
+                # prefer the PSP's pre-fetched current state over this payload.
+                if prefetched_fresh is not None:
+                    if _ref_id(prefetched_fresh.get("customer")) != _ref_id(
                         sub_obj.get("customer")
                     ):
                         raise WebhookDataError(
                             f"subscription {stripe_sub_id}: re-fetched object "
                             "belongs to another customer"
                         )
-                    sub_obj = fresh
+                    sub_obj = prefetched_fresh
+                elif hint is None or created != hint.last_event_at:
+                    # A concurrent delivery moved last_event_at into a tie
+                    # between our pre-check and the lock; never issue HTTP
+                    # while holding FOR UPDATE — fall back to delivery order.
+                    logger.warning(
+                        "subscription %s: same-second tie appeared after lock; "
+                        "applying in delivery order without refetch",
+                        stripe_sub_id,
+                    )
 
         intent: OperationIntent | None = None
         if is_new:
@@ -941,18 +977,39 @@ class WebhookService:
         )
         new_grant = inserted.scalar_one_or_none() is not None
         if not new_grant:
-            existing = (
-                await db.execute(
-                    select(CreditGrant).where(
-                        CreditGrant.psp_payment_intent_id == payment_intent
+            conflicts = (
+                (
+                    await db.execute(
+                        select(CreditGrant).where(
+                            or_(
+                                CreditGrant.psp_payment_intent_id == payment_intent,
+                                CreditGrant.psp_session_id == session_id,
+                            )
+                        )
                     )
                 )
-            ).scalar_one_or_none()
-            if existing is None or existing.psp_session_id != session_id:
+                .scalars()
+                .all()
+            )
+            by_pi = next(
+                (g for g in conflicts if g.psp_payment_intent_id == payment_intent),
+                None,
+            )
+            if by_pi is not None:
+                if by_pi.psp_session_id != session_id:
+                    raise WebhookDataError(
+                        "Payment was already granted for another session"
+                    )
+                return _processed("payment already granted")
+            by_session = next(
+                (g for g in conflicts if g.psp_session_id == session_id),
+                None,
+            )
+            if by_session is not None:
                 raise WebhookDataError(
-                    "Payment was already granted for another session"
+                    "Session was already granted for another payment intent"
                 )
-            return _processed("payment already granted")
+            raise WebhookDataError("Credit grant conflict could not be resolved")
         # Same operation key for completed + async_payment_succeeded: whichever
         # arrives first grants, the other is an idempotent replay.
         try:

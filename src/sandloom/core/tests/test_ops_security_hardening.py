@@ -116,7 +116,7 @@ def test_s3_storage_fails_fast_at_startup(monkeypatch: pytest.MonkeyPatch) -> No
             }
         },
     )
-    with pytest.raises(InfraRegistryError, match="no registered driver"):
+    with pytest.raises(InfraRegistryError, match=r"SANDLOOM-B037|sandloom_s3"):
         build_infra_registry(InMemorySchemaRegistry(), settings=cfg, load_plugins=False)
 
 

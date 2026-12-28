@@ -90,8 +90,7 @@ def database_identity(core: Any, name: str) -> str:
     """
     url: Any = None
     try:
-        config = getattr(core.infra, "_config", {}) or {}
-        instance = config.get("database", {}).get(name)
+        instance = core.infra.instance_config("database", name)
         options = getattr(instance, "options", None) or {}
         url = options.get("url")
     except Exception:  # noqa: BLE001 - bare facade without infra

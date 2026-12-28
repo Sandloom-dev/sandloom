@@ -473,3 +473,107 @@ async def test_stop_during_lost_lease_still_cancels_the_consume_loop() -> None:
     await asyncio.sleep(0.05)
     with pytest.raises(asyncio.CancelledError):
         await loop_task
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_skips_flush_of_prior_successes_and_preserves_error() -> None:
+    """When lease renewal fails mid-batch, finally must not ack or mark_processed
+    deliveries from that batch (including prior successes) and must raise lease.error."""
+    transport = _LeasedTransport()
+    marked: list[str] = []
+    acked: list[str] = []
+    second_started = asyncio.Event()
+
+    async def handler(envelope: EventEnvelope) -> None:
+        if envelope["id"] == "e1":
+            second_started.set()
+            transport.lose_lease = True
+            await asyncio.sleep(10)
+
+    class _RecordingInbox:
+        async def processed_many(self, ids: list[str]) -> set[str]:
+            return set()
+
+        async def mark_processed_many(self, ids: list[str]) -> None:
+            marked.extend(ids)
+
+    orig_ack_many = transport.ack_many
+
+    async def recording_ack(deliveries: list[Any]) -> None:
+        acked.extend(d.envelope["id"] for d in deliveries)
+        await orig_ack_many(deliveries)
+
+    transport.ack_many = recording_ack  # type: ignore[method-assign]
+    bus, batch = await _leased_batch(transport, handler, n=2)
+    lease = bus._batch_lease("core.test.v1", "g.lease", "c1")
+    with pytest.raises(RuntimeError, match="lease lost"):
+        await asyncio.wait_for(
+            bus._dispatch_with_lease(
+                "core.test.v1", "g.lease", batch, _RecordingInbox(), "c1", lease
+            ),
+            timeout=2,
+        )
+
+    assert second_started.is_set()
+    assert marked == []
+    assert acked == []
+    assert transport.pending_count("core.test.v1", "g.lease") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poison_first", [True, False])
+async def test_poison_error_does_not_mask_sibling_transient_error(
+    poison_first: bool,
+) -> None:
+    """A transient failure in any sibling callback keeps the outcome 'failed'
+    so the delivery is retried instead of being dead-lettered prematurely."""
+    from sandloom.core.eventing.delivery import PoisonEventError
+
+    async def poison_cb(_envelope: EventEnvelope) -> None:
+        raise PoisonEventError("bad schema for me")
+
+    async def transient_cb(_envelope: EventEnvelope) -> None:
+        raise RuntimeError("temporary db blip")
+
+    callbacks = [poison_cb, transient_cb] if poison_first else [transient_cb, poison_cb]
+    outcome = await StreamsEventBus._run_callbacks_outcome(
+        "core.test.v1",
+        callbacks,
+        EventEnvelope(
+            id="mix",
+            channel="core.test.v1",
+            schema_version="v1",
+            trace_id=None,
+            emitted_at="2026-01-01T00:00:00+00:00",
+            payload={},
+        ),
+    )
+    assert outcome == "failed"
+
+
+@pytest.mark.asyncio
+async def test_unsubscribe_and_handle_close_clear_inventory_and_stats() -> None:
+    transport = MemoryTransport()
+    bus = _bus(transport)
+    channel = "core.cleanup.v1"
+
+    async def cb1(_envelope: EventEnvelope) -> None:
+        return None
+
+    async def cb2(_envelope: EventEnvelope) -> None:
+        return None
+
+    await bus.subscribe(channel, cb1, group="g1")
+    key1 = (channel, "g1")
+    bus._group_stats[key1] = {"lag": 0, "pending": 0, "observed_at": 0.0}
+    bus.unsubscribe(channel, cb1)
+    assert key1 not in bus._inventory_info
+    assert key1 not in bus._group_stats
+
+    handle = await bus.subscribe(channel, cb2, group="g2")
+    key2 = (channel, "g2")
+    bus._group_stats[key2] = {"lag": 0, "pending": 0, "observed_at": 0.0}
+    await handle.close()
+    assert key2 not in bus._inventory_info
+    assert key2 not in bus._group_stats
+    await bus.close()

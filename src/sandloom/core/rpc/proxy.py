@@ -8,6 +8,7 @@ import asyncio
 import logging
 import time
 import weakref
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -164,8 +165,76 @@ class _RemoteContract:
     methods: dict[str, _RemoteMethod] = field(default_factory=dict)
 
 
-#: (base_url, service) -> the provider's last described contract.
-_remote_contracts: dict[tuple[str, str], _RemoteContract] = {}
+_MAX_CONTRACT_VERSIONS_PER_SERVICE = 4
+_MAX_CONTRACT_CACHE_ENTRIES = 512
+
+
+class _RemoteContractCache(dict[tuple[str, str], _RemoteContract]):
+    """Latest contract per ``(base_url, service)`` plus a bounded per-version
+    LRU keyed by ``(base_url, service, contract_hash)`` so rolling deploys
+    alternating between N and N+1 replicas do not thrash describe GETs.
+
+    Preserves the ``dict[(base_url, service), _RemoteContract]`` interface for
+    callers and tests; :meth:`clear` empties both maps together.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.versions: OrderedDict[tuple[str, str, str], _RemoteContract] = (
+            OrderedDict()
+        )
+        self._service_hashes: dict[tuple[str, str], OrderedDict[str, None]] = {}
+
+    def clear(self) -> None:
+        super().clear()
+        self.versions.clear()
+        self._service_hashes.clear()
+
+    def record(self, base_url: str, service: str, contract: _RemoteContract) -> None:
+        service_key = (base_url, service)
+        self[service_key] = contract
+        version_key = (base_url, service, contract.hash)
+        self.versions[version_key] = contract
+        self.versions.move_to_end(version_key)
+        hashes = self._service_hashes.get(service_key)
+        if hashes is None:
+            hashes = OrderedDict()
+            self._service_hashes[service_key] = hashes
+        hashes[contract.hash] = None
+        hashes.move_to_end(contract.hash)
+        while len(hashes) > _MAX_CONTRACT_VERSIONS_PER_SERVICE:
+            old_hash, _ = hashes.popitem(last=False)
+            self.versions.pop((base_url, service, old_hash), None)
+        while len(self.versions) > _MAX_CONTRACT_CACHE_ENTRIES:
+            (old_url, old_svc, old_hash), _ = self.versions.popitem(last=False)
+            old_hashes = self._service_hashes.get((old_url, old_svc))
+            if old_hashes is not None:
+                old_hashes.pop(old_hash, None)
+                if not old_hashes:
+                    self._service_hashes.pop((old_url, old_svc), None)
+
+    def get_version(
+        self, base_url: str, service: str, contract_hash: str
+    ) -> _RemoteContract | None:
+        if not contract_hash:
+            return self.get((base_url, service))
+        version_key = (base_url, service, contract_hash)
+        found = self.versions.get(version_key)
+        if found is not None:
+            self.versions.move_to_end(version_key)
+            hashes = self._service_hashes.get((base_url, service))
+            if hashes is not None and contract_hash in hashes:
+                hashes.move_to_end(contract_hash)
+            return found
+        latest = self.get((base_url, service))
+        if latest is not None and latest.hash == contract_hash:
+            return latest
+        return None
+
+
+#: (base_url, service) -> the provider's last described contract (plus a
+#: bounded per-hash LRU on :attr:`_RemoteContractCache.versions`).
+_remote_contracts: dict[tuple[str, str], _RemoteContract] = _RemoteContractCache()
 
 
 _describe_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
@@ -173,10 +242,48 @@ _describe_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
 )
 
 
-_describe_failed: dict[tuple[str, str], tuple[str, float]] = {}
+#: (base_url, service, contract_hash) -> monotonic deadline until next retry.
+_describe_failed: dict[tuple[str, str, str], float] = OrderedDict()
 
 
 _DESCRIBE_FAILURE_TTL_SECONDS = 5.0
+
+
+def _lookup_remote_contract(
+    base_url: str, service: str, contract_hash: str
+) -> _RemoteContract | None:
+    if isinstance(_remote_contracts, _RemoteContractCache):
+        return _remote_contracts.get_version(base_url, service, contract_hash)
+    cached = _remote_contracts.get((base_url, service))
+    if cached is not None and (not contract_hash or cached.hash == contract_hash):
+        return cached
+    return None
+
+
+def _cache_remote_contract(
+    base_url: str, service: str, contract: _RemoteContract
+) -> None:
+    if isinstance(_remote_contracts, _RemoteContractCache):
+        _remote_contracts.record(base_url, service, contract)
+    else:
+        _remote_contracts[(base_url, service)] = contract
+    _describe_failed.pop((base_url, service, contract.hash), None)
+    _describe_failed.pop((base_url, service, ""), None)
+
+
+def _record_describe_failure(base_url: str, service: str, contract_hash: str) -> None:
+    failed_key = (base_url, service, contract_hash)
+    if (
+        len(_describe_failed) >= _MAX_CONTRACT_CACHE_ENTRIES
+        and failed_key not in _describe_failed
+    ):
+        if isinstance(_describe_failed, OrderedDict):
+            _describe_failed.popitem(last=False)
+        else:
+            _describe_failed.pop(next(iter(_describe_failed)))
+    _describe_failed[failed_key] = time.monotonic() + _DESCRIBE_FAILURE_TTL_SECONDS
+    if isinstance(_describe_failed, OrderedDict):
+        _describe_failed.move_to_end(failed_key)
 
 
 def _parse_remote_contract(data: Any, service: str) -> _RemoteContract | None:
@@ -660,36 +767,38 @@ class RemoteServiceProxy:
         return self._client if self._client is not None else _rpc_client()
 
     async def _remote_contract(self, contract_hash: str) -> _RemoteContract | None:
-        """The provider's contract schema (cached; re-described on a new hash)."""
+        """The provider's contract schema (cached per hash; re-described on miss)."""
         key = (self._base_url, self._service_name)
-        cached = _remote_contracts.get(key)
-        if cached is not None and (not contract_hash or cached.hash == contract_hash):
+        cached = _lookup_remote_contract(
+            self._base_url, self._service_name, contract_hash
+        )
+        if cached is not None:
             return cached
         lock = _describe_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
             _describe_locks[key] = lock
         async with lock:
-            cached = _remote_contracts.get(key)
-            if cached is not None and (
-                not contract_hash or cached.hash == contract_hash
-            ):
+            cached = _lookup_remote_contract(
+                self._base_url, self._service_name, contract_hash
+            )
+            if cached is not None:
                 return cached
-            failed = _describe_failed.get(key)
+            failed_key = (self._base_url, self._service_name, contract_hash)
+            failed_until = _describe_failed.get(failed_key)
             if (
-                failed is not None
-                and failed[0] == contract_hash
-                and failed[1] > time.monotonic()
+                isinstance(failed_until, (int, float))
+                and failed_until > time.monotonic()
             ):
-                return cached
-            return await self._fetch_remote_contract(key, cached, contract_hash)
+                return _remote_contracts.get(key)
+            return await self._fetch_remote_contract(key, contract_hash)
 
     async def _fetch_remote_contract(
         self,
         key: tuple[str, str],
-        cached: _RemoteContract | None,
         contract_hash: str,
     ) -> _RemoteContract | None:
+        cached = _remote_contracts.get(key)
         try:
             mac_key = _outbound_mac(
                 self._cfg, self._provider_service, self._service_name
@@ -715,12 +824,7 @@ class RemoteServiceProxy:
         except Exception:  # noqa: BLE001 - describe is best-effort; decode untyped
             described = None
         if described is None:
-            if len(_describe_failed) >= 512:
-                _describe_failed.pop(next(iter(_describe_failed)))
-            _describe_failed[key] = (
-                contract_hash,
-                time.monotonic() + _DESCRIBE_FAILURE_TTL_SECONDS,
-            )
+            _record_describe_failure(self._base_url, self._service_name, contract_hash)
 
             counter = getattr(metrics, "rpc_describe_failures_total", None)
             if counter is not None:
@@ -732,8 +836,11 @@ class RemoteServiceProxy:
                 self._base_url,
             )
             return cached
-        _describe_failed.pop(key, None)
-        _remote_contracts[key] = described
+        _cache_remote_contract(self._base_url, self._service_name, described)
+        if contract_hash and described.hash != contract_hash:
+            # LB routed the describe GET to a replica serving a different
+            # version: back off retrying the missing hash for one TTL.
+            _record_describe_failure(self._base_url, self._service_name, contract_hash)
         return described
 
 

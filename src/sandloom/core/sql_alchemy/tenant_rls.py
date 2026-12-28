@@ -430,11 +430,16 @@ def _statement_tables(context: Any) -> frozenset[str] | None:
     compile_state = getattr(compiled, "compile_state", None)
     if compile_state is not None and compile_state.statement is not None:
         roots.append(compile_state.statement)  # the ORM-expanded statement
+    translate = getattr(compiled, "schema_translate_map", None)
     names = frozenset(
-        node.name
+        f"{schema}.{node.name}" if schema else node.name
         for root in roots
         for node in visitors.iterate(root)
         if isinstance(node, TableClause)
+        for raw_schema in (node.schema,)
+        for schema in (
+            translate.get(raw_schema, raw_schema) if translate else raw_schema,
+        )
     )
     try:
         setattr(compiled, _TABLES_ATTR, names)

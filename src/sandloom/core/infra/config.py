@@ -514,14 +514,14 @@ def resolved_eventbus(settings: Any) -> dict[str, InstanceConfig]:
 def resolved_instances(settings: Any, capability: str) -> dict[str, InstanceConfig]:
     """The instances of ``capability`` as the application resolves them: the
     composition's selection, the flat selector of its ``default`` driver
-    (``EVENT_BUS_BACKEND``, ``NOTIFIER_BACKEND``) and ``INFRA`` applied. Reads
-    nothing else (options are not filled from the flat settings), so a check of
-    the configuration (the override report, the production profile) sees what a
-    ``DEFAULT_INFRA`` pin or the composition root selects, not only what
-    ``INFRA`` writes."""
+    (``EVENT_BUS_BACKEND``, ``STORAGE_TYPE``, ``NOTIFIER_BACKEND``) and
+    ``INFRA`` applied. Reads nothing else (options are not filled from the
+    flat settings), so a check of the configuration (the override report, the
+    production profile) sees what a ``DEFAULT_INFRA`` pin or the composition
+    root selects, not only what ``INFRA`` writes."""
     selector = {
         "eventbus": "event_bus_backend",
-        "notification": "notifier_backend",
+        **{cap: field for cap, (_, field) in _FLAT_SELECTORS.items()},
     }.get(capability)
     selected = getattr(settings, selector, None) if selector else None
     return _resolved_capability(settings, capability, selected)
@@ -545,6 +545,10 @@ def _resolved_capability(
         _select(config, capability, selected, {})
     else:
         _with_kernel_fallback(config, capability)
+    if capability == "atomic_store" and _is_prod(settings):
+        # Match _synthesize_defaults: never keep a composition's development
+        # default revocation store in production.
+        config[capability].pop("security", None)
     raw = getattr(settings, "infra", None)
     if raw:
         if not isinstance(raw, Mapping):

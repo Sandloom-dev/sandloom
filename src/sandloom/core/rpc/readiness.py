@@ -238,9 +238,7 @@ def _seed_describe(name: str, base_url: str, contract: dict[str, Any]) -> None:
     described = _proxy._parse_remote_contract({"contract": contract}, name)
     if described is None:
         return
-    key = (base_url.rstrip("/"), name)
-    _proxy._remote_contracts[key] = described
-    _proxy._describe_failed.pop(key, None)
+    _proxy._cache_remote_contract(base_url.rstrip("/"), name, described)
 
 
 def _token_lifetime_drift(cfg: Any, contract: dict[str, Any] | None) -> str | None:

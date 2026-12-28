@@ -145,7 +145,7 @@ async def regenerate_backup_codes(
     data: TwoFABackupCodeRegenerateIn,
     db: DbSession,
     principal: Principal = Depends(get_current_principal),
-    _: None = Depends(rate_limiter(requests=5, period=3600)),
+    _: None = Depends(rate_limiter(requests=5, period=3600, fail_closed=True)),
 ) -> dict[str, list[str]]:
     """Regenerate backup codes (requires 2FA enabled, re-auth and an OTP)."""
     new_codes = await TwoFAService.regenerate_backup_codes(

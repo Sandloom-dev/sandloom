@@ -149,6 +149,27 @@ class DatabaseLeaseProvider(LeaseProvider):
         self._clock: _Clock | None = None
 
     # ------------------------------------------------------------ plumbing
+    _PERMISSION_DENIED_SQLSTATES: ClassVar[frozenset[str]] = frozenset(
+        {"28P01", "42501"}
+    )
+
+    @staticmethod
+    def _sqlstate(exc: BaseException) -> str | None:
+        seen: list[BaseException] = []
+        pending: list[BaseException | None] = [exc]
+        while pending:
+            current = pending.pop()
+            if current is None or any(current is s for s in seen):
+                continue
+            seen.append(current)
+            code = getattr(current, "sqlstate", None) or getattr(
+                current, "pgcode", None
+            )
+            if isinstance(code, str) and code:
+                return code
+            pending.extend([getattr(current, "orig", None), current.__cause__])
+        return None
+
     def _fail(self, exc: BaseException, what: str) -> InfraError:
         """The ``InfraError`` of a backend failure: its type name only."""
         if isinstance(exc, InfraError):
@@ -156,13 +177,21 @@ class DatabaseLeaseProvider(LeaseProvider):
         label = f"database lease {what} failed: {type(exc).__name__}"
         if isinstance(exc, TimeoutError):
             return Timeout(label, capability=self.capability, instance=self.name)
-        text = str(getattr(exc, "orig", exc)).lower()
-        if isinstance(exc, sa_exc.DBAPIError) and (
-            "password authentication" in text or "permission denied" in text
-        ):
-            return PermissionDenied(
-                label, capability=self.capability, instance=self.name
-            )
+        if isinstance(exc, sa_exc.DBAPIError):
+            code = self._sqlstate(exc)
+            if code is not None:
+                if code in self._PERMISSION_DENIED_SQLSTATES:
+                    return PermissionDenied(
+                        label, capability=self.capability, instance=self.name
+                    )
+                return Unavailable(
+                    label, capability=self.capability, instance=self.name
+                )
+            text = str(getattr(exc, "orig", exc)).lower()
+            if "password authentication" in text or "permission denied" in text:
+                return PermissionDenied(
+                    label, capability=self.capability, instance=self.name
+                )
         return Unavailable(label, capability=self.capability, instance=self.name)
 
     def _engine_clock(self) -> tuple[AsyncEngine, _Clock]:

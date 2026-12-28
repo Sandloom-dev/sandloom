@@ -267,10 +267,13 @@ async def reserve_key(
             if raw is not None:
                 await _store_cas_delete(full_key, raw)
             continue
-        if record.get("fp") not in (None, fingerprint):
-            return "mismatch", None
+        fp = record.get("fp")
         if state == "succeeded":
+            if not isinstance(fp, str) or not fp or fp != fingerprint:
+                return "mismatch", None
             return "replay", record.get("response") or {}
+        if fp is not None and fp != fingerprint:
+            return "mismatch", None
         # pending (or unknown): a first request is still in flight.
         return "in_progress", None
     # Pathological churn: refuse rather than proceed without a reservation.

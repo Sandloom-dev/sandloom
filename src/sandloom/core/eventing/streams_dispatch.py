@@ -46,6 +46,10 @@ async def _inbox_mark_many(inbox: Any, event_ids: list[str]) -> None:
         await inbox.mark_processed(event_id)
 
 
+def _lease_lost(lease: _BatchLease | None) -> bool:
+    return lease is not None and lease.cancelled_owner
+
+
 class _StreamsDispatch(_StreamsInventory):
     """Batch dispatch: lease renewal, callbacks, inbox marks, acks, poison."""
 
@@ -99,6 +103,7 @@ class _StreamsDispatch(_StreamsInventory):
                 inbox,
                 lease_pending=lease.pending,
                 lease_lock=lease.lock,
+                lease=lease,
             )
         except asyncio.CancelledError:
             if not lease.cancelled_owner:
@@ -121,6 +126,7 @@ class _StreamsDispatch(_StreamsInventory):
         *,
         lease_pending: dict[str, Any] | None = None,
         lease_lock: asyncio.Lock | None = None,
+        lease: _BatchLease | None = None,
     ) -> None:
         """Run one consumed batch, flushing successes within a bounded interval.
 
@@ -152,32 +158,80 @@ class _StreamsDispatch(_StreamsInventory):
 
         async def flush() -> None:
             nonlocal last_flush
-            # Always mark BEFORE ack: a crash in between redelivers a marked id.
-            if to_mark:
-                await self._mark_processed(inbox, to_mark)
-            if to_ack:
-                await self._acknowledge(to_ack, lease_pending, lease_lock)
+            await self._flush_batch(
+                inbox, to_mark, to_ack, lease_pending, lease_lock, lease=lease
+            )
             last_flush = time.monotonic()
 
         try:
             for delivery, event_id in zip(deliveries, ids, strict=True):
-                if event_id and event_id in processed:
-                    to_ack.append(delivery)
-                else:
-                    outcome = await self._run_delivery(
-                        channel, group, callbacks, delivery
-                    )
-                    if outcome == "poison":
-                        await self._park_poison(delivery, lease_pending, lease_lock)
-                    elif outcome == "ok":
-                        if event_id:
-                            to_mark.append(event_id)
-                            processed.add(event_id)
-                        to_ack.append(delivery)
+                if _lease_lost(lease):
+                    break
+                await self._process_delivery(
+                    channel,
+                    group,
+                    callbacks,
+                    delivery,
+                    event_id,
+                    processed,
+                    to_mark,
+                    to_ack,
+                    lease_pending,
+                    lease_lock,
+                    lease=lease,
+                )
                 if time.monotonic() - last_flush >= 0.05:
                     await flush()
         finally:
-            await flush()
+            if not _lease_lost(lease):
+                await flush()
+
+    async def _flush_batch(
+        self,
+        inbox: Any,
+        to_mark: list[str],
+        to_ack: list[Any],
+        lease_pending: dict[str, Any] | None,
+        lease_lock: asyncio.Lock | None,
+        *,
+        lease: _BatchLease | None = None,
+    ) -> None:
+        if _lease_lost(lease):
+            return
+        # Always mark BEFORE ack: a crash in between redelivers a marked id.
+        if to_mark:
+            await self._mark_processed(inbox, to_mark)
+        if to_ack and not _lease_lost(lease):
+            await self._acknowledge(to_ack, lease_pending, lease_lock, lease=lease)
+
+    async def _process_delivery(
+        self,
+        channel: str,
+        group: str,
+        callbacks: list[CallbackType],
+        delivery: Any,
+        event_id: str,
+        processed: set[str],
+        to_mark: list[str],
+        to_ack: list[Any],
+        lease_pending: dict[str, Any] | None,
+        lease_lock: asyncio.Lock | None,
+        *,
+        lease: _BatchLease | None = None,
+    ) -> None:
+        if event_id and event_id in processed:
+            to_ack.append(delivery)
+            return
+        outcome = await self._run_delivery(channel, group, callbacks, delivery)
+        if _lease_lost(lease):
+            return
+        if outcome == "poison":
+            await self._park_poison(delivery, lease_pending, lease_lock, lease=lease)
+        elif outcome == "ok":
+            if event_id:
+                to_mark.append(event_id)
+                processed.add(event_id)
+            to_ack.append(delivery)
 
     @staticmethod
     def _batch_inbox(callbacks: list[CallbackType], inbox: Any) -> Any:
@@ -204,12 +258,18 @@ class _StreamsDispatch(_StreamsInventory):
         to_ack: list[Any],
         lease_pending: dict[str, Any] | None,
         lease_lock: asyncio.Lock | None,
+        *,
+        lease: _BatchLease | None = None,
     ) -> None:
         """Ack the batch's flushed successes, serialised with the lease renewal."""
         if lease_lock is not None:
             async with lease_lock:
+                if lease is not None and lease.cancelled_owner:
+                    return
                 await self._acknowledge_now(to_ack, lease_pending)
         else:
+            if lease is not None and lease.cancelled_owner:
+                return
             await self._acknowledge_now(to_ack, lease_pending)
 
     async def _acknowledge_now(
@@ -248,14 +308,20 @@ class _StreamsDispatch(_StreamsInventory):
         delivery: Any,
         lease_pending: dict[str, Any] | None,
         lease_lock: asyncio.Lock | None,
+        *,
+        lease: _BatchLease | None = None,
     ) -> None:
         """Dead-letter a poison delivery, serialised with the lease renewal."""
         if lease_lock is not None:
             async with lease_lock:
+                if lease is not None and lease.cancelled_owner:
+                    return
                 await self._dead_letter_poison(delivery)
                 if lease_pending is not None:
                     lease_pending.pop(delivery.id, None)
         else:
+            if lease is not None and lease.cancelled_owner:
+                return
             await self._dead_letter_poison(delivery)
 
     async def _dispatch(
@@ -276,9 +342,11 @@ class _StreamsDispatch(_StreamsInventory):
         channel: str, callbacks: list[CallbackType], envelope: EventEnvelope
     ) -> str:
         """Run every callback: ``"ok"``, ``"failed"`` (redeliver) or ``"poison"``
-        (a callback raised :class:`PoisonEventError`: it can never apply)."""
+        (a callback raised :class:`PoisonEventError` and none failed
+        transiently: it can never apply)."""
 
-        outcome = "ok"
+        failed = False
+        poison = False
         for cb in callbacks:
             try:
                 started = time.perf_counter()
@@ -294,18 +362,21 @@ class _StreamsDispatch(_StreamsInventory):
                     channel,
                     envelope.get("id"),
                 )
-                outcome = "poison"
+                poison = True
                 safe_inc(
                     "events_delivered_total", {"channel": channel, "status": "failure"}
                 )
             except Exception:
                 logger.exception("Streams callback failed channel=%s", channel)
-                if outcome == "ok":
-                    outcome = "failed"
+                failed = True
                 safe_inc(
                     "events_delivered_total", {"channel": channel, "status": "failure"}
                 )
-        return outcome
+        if failed:
+            return "failed"
+        if poison:
+            return "poison"
+        return "ok"
 
     async def _dead_letter_poison(self, delivery: Any) -> None:
         """Park a poison delivery in the DLQ now (left pending if unsupported)."""

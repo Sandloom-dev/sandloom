@@ -87,7 +87,8 @@ def test_framework_imports_catch_from_sandloom_import_and_dynamic_aliases(
     assert framework == [
         "sandloom.core",
         "sandloom.core._internal.db_provider",
-        "sandloom.core.config.settings",  # static and dynamic: one report per module
+        "sandloom.core.config.settings",  # static import line
+        "sandloom.core.config.settings",  # dynamic import line
         "sandloom.core.drivers.memory_cache",
     ], framework
     infra = "\n".join(by_rule.pop("infra-imports"))

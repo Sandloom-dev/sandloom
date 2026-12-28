@@ -325,36 +325,49 @@ class BroadcastEventBus(BaseEventBus):
         async with self._lock:
             callbacks = list(self._subs.get(subscribed, ()))
 
-        # Run handlers in separate tasks — do not block the loop
+        # Acquire a concurrency slot before spawning so bursts apply
+        # backpressure instead of growing memory / _bg_tasks unboundedly.
         for cb in callbacks:
-            self._track_task(
-                asyncio.create_task(self._invoke_callback(cb, channel, envelope))
-            )
+            await self._callback_semaphore.acquire()
+            try:
+                task = asyncio.create_task(
+                    self._execute_callback(cb, channel, envelope)
+                )
+            except BaseException:
+                self._callback_semaphore.release()
+                raise
+            task.add_done_callback(lambda _t: self._callback_semaphore.release())
+            self._track_task(task)
 
     async def _invoke_callback(
         self, cb: CallbackType, channel: str, message: EventEnvelope
     ) -> None:
         async with self._callback_semaphore:
-            try:
-                ch = message.get("channel", channel)
-                started = time.perf_counter()
-                await cb(message)
-                _warn_if_callback_slow(channel, time.perf_counter() - started)
-                _event_bus_metrics["callbacks_success"] += 1
-                safe_inc("events_delivered_total", {"channel": ch, "status": "success"})
-            except Exception as exc:
-                # Callbacks are application code: the full traceback is what
-                # finds the bug (the driver and transport branches log the type
-                # only).
-                logger.error(
-                    "Callback failed for broadcast channel=%s (%s)",
-                    channel,
-                    type(exc).__name__,
-                    exc_info=True,
-                )
-                ch = message.get("channel", channel)
-                _event_bus_metrics["callbacks_failure"] += 1
-                safe_inc("events_delivered_total", {"channel": ch, "status": "failure"})
+            await self._execute_callback(cb, channel, message)
+
+    async def _execute_callback(
+        self, cb: CallbackType, channel: str, message: EventEnvelope
+    ) -> None:
+        try:
+            ch = message.get("channel", channel)
+            started = time.perf_counter()
+            await cb(message)
+            _warn_if_callback_slow(channel, time.perf_counter() - started)
+            _event_bus_metrics["callbacks_success"] += 1
+            safe_inc("events_delivered_total", {"channel": ch, "status": "success"})
+        except Exception as exc:
+            # Callbacks are application code: the full traceback is what
+            # finds the bug (the driver and transport branches log the type
+            # only).
+            logger.error(
+                "Callback failed for broadcast channel=%s (%s)",
+                channel,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            ch = message.get("channel", channel)
+            _event_bus_metrics["callbacks_failure"] += 1
+            safe_inc("events_delivered_total", {"channel": ch, "status": "failure"})
 
     async def close(self) -> None:
         self._stopped = True

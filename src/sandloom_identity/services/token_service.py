@@ -361,8 +361,8 @@ class TokenService:
         )
 
     @classmethod
-    async def revoke_token(cls, refresh_token: str, db: AsyncSession) -> None:
-        """Revoke refresh token."""
+    async def revoke_token(cls, refresh_token: str, db: AsyncSession) -> UUID | None:
+        """Revoke refresh token and return its owner's user id, if found."""
 
         result = await db.execute(
             select(RefreshToken).where(
@@ -375,6 +375,8 @@ class TokenService:
             token_obj.is_revoked = True
             token_obj.revoked_at = datetime.now(UTC)
             await db.flush()
+            return token_obj.user_id
+        return None
 
     @classmethod
     async def revoke_all_user_tokens(cls, user_id: UUID, db: AsyncSession) -> None:

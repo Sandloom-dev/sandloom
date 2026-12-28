@@ -335,6 +335,8 @@ class StreamsEventBus(_StreamsDispatch):
             if callbacks == []:
                 self._subs.pop(key, None)
                 self._subscription_handles.pop(key, None)
+                self._inventory_info.pop(key, None)
+                self._group_stats.pop(key, None)
                 task = self._tasks.pop(key, None)
         if task is not None and not task.done():
             task.cancel()
@@ -371,6 +373,8 @@ class StreamsEventBus(_StreamsDispatch):
             if not self._subs[key]:
                 del self._subs[key]
                 self._subscription_handles.pop(key, None)
+                self._inventory_info.pop(key, None)
+                self._group_stats.pop(key, None)
                 task = self._tasks.pop(key, None)
                 if task is not None and not task.done():
                     task.cancel()
@@ -501,6 +505,8 @@ class StreamsEventBus(_StreamsDispatch):
         async with self._lock:
             self._subs.clear()
             self._subscription_handles.clear()
+            self._inventory_info.clear()
+            self._group_stats.clear()
             self._tasks.clear()
 
 

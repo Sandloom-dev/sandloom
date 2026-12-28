@@ -138,7 +138,12 @@ def _events_file(module_dir: Path) -> Path | None:
 
 def _event_constants(module_dir: Path) -> dict[str, str]:
     events = _events_file(module_dir)
-    return _string_constants(parse_file(events)) if events is not None else {}
+    if events is None:
+        return {}
+    try:
+        return _string_constants(parse_file(events))
+    except SyntaxError:
+        return {}
 
 
 def _declared_schema_channels(module_dir: Path) -> set[str] | None:
@@ -146,7 +151,11 @@ def _declared_schema_channels(module_dir: Path) -> set[str] | None:
     events = _events_file(module_dir)
     if events is None:
         return set()
-    consts = _module_constants(parse_file(events))
+    try:
+        tree = parse_file(events)
+    except SyntaxError:
+        return None
+    consts = _module_constants(tree)
     constants = {k: s for k, v in consts.items() if (s := _const_str(v))}
     schemas = consts.get("EVENT_SCHEMAS")
     if schemas is None:
@@ -819,6 +828,56 @@ def _aliased_task_imports(tree: ast.AST) -> list[tuple[int, str, str]]:
     return found
 
 
+def _task_files(module_dir: Path) -> list[Path]:
+    single = module_dir / "tasks.py"
+    if single.is_file():
+        return [single]
+    pkg = module_dir / "tasks"
+    if pkg.is_dir():
+        init = pkg / "__init__.py"
+        rest = sorted(p for p in pkg.glob("*.py") if p.name != "__init__.py")
+        return ([init] if init.is_file() else []) + rest
+    return []
+
+
+def _parsed_task_files(module_dir: Path) -> list[tuple[Path, ast.AST]]:
+    parsed: list[tuple[Path, ast.AST]] = []
+    for path in _task_files(module_dir):
+        try:
+            parsed.append((path, parse_file(path)))
+        except SyntaxError:
+            continue
+    return parsed
+
+
+def _aliased_hits(parsed: Sequence[tuple[Path, ast.AST]]) -> list[Hit]:
+    return [
+        (
+            path,
+            f"Line {line}: `{imported} as {alias}` hides the decorator from "
+            "the capability derivation (it reads `task` / `periodic` by "
+            "name): import it unaliased "
+            f"(`from sandloom.sdk.tasks import {imported}`)",
+        )
+        for path, tree in parsed
+        for line, imported, alias in _aliased_task_imports(tree)
+    ]
+
+
+def _missing_task_features(
+    parsed: Sequence[tuple[Path, ast.AST]], taskqueue: set[str] | None
+) -> tuple[list[str], tuple[Path, ast.AST]]:
+    needed: set[str] = set()
+    source: tuple[Path, ast.AST] | None = None
+    have = taskqueue or set()
+    for path, tree in parsed:
+        file_features = declared_features(path)
+        needed |= file_features
+        if source is None and (file_features - have):
+            source = (path, tree)
+    return sorted(needed - have), source or parsed[0]
+
+
 def find_undeclared_capabilities(module_dir: Path, files: Sequence[Path]) -> list[Hit]:
     """``undeclared-capability``: a capability the module's code shows it
     needs (the rules of :mod:`sandloom.core.descriptors.derived_capabilities`)
@@ -833,38 +892,16 @@ def find_undeclared_capabilities(module_dir: Path, files: Sequence[Path]) -> lis
     ``ModuleDescriptor`` decides nothing, and the rule does not claim to find
     every capability a module uses.
     """
-    tasks = next(
-        (
-            p
-            for p in (module_dir / "tasks.py", module_dir / "tasks" / "__init__.py")
-            if p.is_file()
-        ),
-        None,
-    )
-    if tasks is None:
+    parsed = _parsed_task_files(module_dir)
+    if not parsed:
         return []
-    try:
-        tasks_tree = parse_file(tasks)
-    except SyntaxError:
-        return []
-    aliased = _aliased_task_imports(tasks_tree)
-    if aliased:
-        return [
-            (
-                tasks,
-                f"Line {line}: `{imported} as {alias}` hides the decorator from "
-                "the capability derivation (it reads `task` / `periodic` by "
-                "name): import it unaliased "
-                f"(`from sandloom.sdk.tasks import {imported}`)",
-            )
-            for line, imported, alias in aliased
-        ]
+    if aliased_hits := _aliased_hits(parsed):
+        return aliased_hits
     declared = _declared_capabilities(dict(_trees(files)))
     if declared is None:
         return []
     taskqueue = declared.get(TASKQUEUE)
-    shown = tasks.relative_to(module_dir).as_posix()
-    missing = sorted(declared_features(tasks) - (taskqueue or frozenset()))
+    missing, (report_path, report_tree) = _missing_task_features(parsed, taskqueue)
     if missing:
         reasons = {
             PERIODIC_FEATURE: "@periodic schedules periodic jobs",
@@ -872,8 +909,8 @@ def find_undeclared_capabilities(module_dir: Path, files: Sequence[Path]) -> lis
         }
         return [
             (
-                tasks,
-                f"Line {_first_definition_line(tasks_tree)}: "
+                report_path,
+                f"Line {_first_definition_line(report_tree)}: "
                 f"{'; '.join(reasons[f] for f in missing)}, which need the "
                 f"{TASKQUEUE} {' and '.join(f'feature {f!r}' for f in missing)}; "
                 "declare them in define_module: "
@@ -883,10 +920,23 @@ def find_undeclared_capabilities(module_dir: Path, files: Sequence[Path]) -> lis
             )
         ]
     if taskqueue is None:
+        report_path, report_tree = next(
+            (
+                (p, t)
+                for p, t in parsed
+                if isinstance(t, ast.Module)
+                and any(
+                    isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+                    for n in t.body
+                )
+            ),
+            parsed[0],
+        )
+        shown = report_path.relative_to(module_dir).as_posix()
         return [
             (
-                tasks,
-                f"Line {_first_definition_line(tasks_tree)}: the module has "
+                report_path,
+                f"Line {_first_definition_line(report_tree)}: the module has "
                 f"tasks ({shown}), which need the {TASKQUEUE} capability; "
                 f'declare it in define_module: capabilities=["{TASKQUEUE}"]',
             )

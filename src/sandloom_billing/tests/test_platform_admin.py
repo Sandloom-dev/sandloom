@@ -211,6 +211,55 @@ async def test_catalog_edit_audits_reason_and_cannot_rewrite_price(
 
 
 @pytest.mark.asyncio
+async def test_platform_billing_audits_are_required(
+    async_client, test_db, catalog, monkeypatch
+):
+    from sandloom_billing.services import platform_service
+
+    seen: list[tuple[str, bool]] = []
+    real_record_audit = platform_service.record_audit
+
+    def spy_audit(action, *args, **kwargs):
+        seen.append((action, bool(kwargs.get("required"))))
+        return real_record_audit(action, *args, **kwargs)
+
+    monkeypatch.setattr(platform_service, "record_audit", spy_audit)
+    headers = operator()[1]
+    customer = BillingCustomer(user_id=uuid.uuid4())
+    test_db.add(customer)
+    await test_db.flush()
+
+    adj = await async_client.post(
+        f"{PREFIX}/customers/{customer.id}/adjust-credits",
+        headers=headers,
+        json={
+            "direction": "grant",
+            "amount": 50,
+            "reason": "Audit required check",
+            "operation_key": str(uuid.uuid4()),
+        },
+    )
+    assert adj.status_code == 200, adj.text
+
+    products = await async_client.get(f"{PREFIX}/products", headers=headers)
+    pid = products.json()[0]["id"]
+    upd = await async_client.patch(
+        f"{PREFIX}/products/{pid}",
+        headers=headers,
+        json={
+            "name": "Updated offer",
+            "is_active": True,
+            "reason": "Audit required check",
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    assert seen == [
+        ("billing.platform.credit_adjusted", True),
+        ("billing.platform.product_updated", True),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.sandloom_allow_server_errors  # asserts the masked 500 itself
 async def test_committed_adjustment_is_concurrent_safe_and_audit_failure_rolls_back(
     uow_client, test_db, sandloom_cache, monkeypatch
