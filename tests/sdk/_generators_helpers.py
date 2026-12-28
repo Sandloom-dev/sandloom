@@ -65,13 +65,16 @@ def _purge_probe_modules() -> None:
 @contextmanager
 def isolate_probe_app() -> Iterator[None]:
     """A test that imports the generated ``probe`` app (the split smoke does)
-    leaves its package in ``sys.modules`` and its root on ``sys.path``; a later
-    test generating another ``probe`` app would then import the stale one
-    (SANDLOOM-T019 in ``test_project``). Restore both after each test."""
+    leaves its package in ``sys.modules``, its root on ``sys.path``, and its
+    models on ``Base.metadata``; a later test generating another ``probe`` app
+    would then import the stale one (SANDLOOM-T019) or collide on its tables.
+    Restore all three after each test."""
     path = list(sys.path)
+    saved_sqlalchemy = _snapshot_sqlalchemy_state()
     try:
         yield
     finally:
+        _restore_sqlalchemy_state(saved_sqlalchemy)
         sys.path[:] = path
         _purge_probe_modules()
 
