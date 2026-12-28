@@ -142,3 +142,12 @@ class ProviderInfo(BaseModel):
     provider: Literal["fake", "stripe"]
     mode: Literal["demo", "test", "live"]
     dashboard_url: str | None
+
+
+class PlatformAttentionSummary(BaseModel):
+    """Bounded counts of billing items awaiting operator attention."""
+
+    failed_webhooks: int
+    failed_webhooks_has_more: bool
+    followup_intents: int
+    followup_intents_has_more: bool

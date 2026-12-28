@@ -72,6 +72,21 @@
     {
       "auth": "authenticated",
       "method": "GET",
+      "path": "/api/v1/platform/billing/attention-summary",
+      "policy": {
+        "effect": "read",
+        "idempotency": "none",
+        "risk": {
+          "admin": [
+            "sandloom.shared.guards.platform.require_platform_admin"
+          ]
+        },
+        "session": "live, re-check if a unit writes"
+      }
+    },
+    {
+      "auth": "authenticated",
+      "method": "GET",
       "path": "/api/v1/platform/billing/balances",
       "policy": {
         "effect": "read",

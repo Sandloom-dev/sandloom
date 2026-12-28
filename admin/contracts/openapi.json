@@ -1382,6 +1382,35 @@
         "title": "PlansOut",
         "type": "object"
       },
+      "PlatformAttentionSummary": {
+        "description": "Bounded counts of billing items awaiting operator attention.",
+        "properties": {
+          "failed_webhooks": {
+            "title": "Failed Webhooks",
+            "type": "integer"
+          },
+          "failed_webhooks_has_more": {
+            "title": "Failed Webhooks Has More",
+            "type": "boolean"
+          },
+          "followup_intents": {
+            "title": "Followup Intents",
+            "type": "integer"
+          },
+          "followup_intents_has_more": {
+            "title": "Followup Intents Has More",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "failed_webhooks",
+          "failed_webhooks_has_more",
+          "followup_intents",
+          "followup_intents_has_more"
+        ],
+        "title": "PlatformAttentionSummary",
+        "type": "object"
+      },
       "PlatformBalance": {
         "properties": {
           "amount": {
@@ -4518,6 +4547,33 @@
         "summary": "Create Permission",
         "tags": [
           "roles"
+        ]
+      }
+    },
+    "/api/v1/platform/billing/attention-summary": {
+      "get": {
+        "description": "Bounded counts of failed webhooks and operation intents awaiting follow-up.",
+        "operationId": "attention_summary_api_v1_platform_billing_attention_summary_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformAttentionSummary"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Attention Summary",
+        "tags": [
+          "platform-billing"
         ]
       }
     },
@@ -8364,6 +8420,29 @@
               "description": "Count every matching user into the X-Total-Count header; false skips that COUNT (cheaper paging)",
               "title": "Include Total",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Fetch specific users by ID in one query (up to 100 IDs; duplicates collapsed, unknown IDs omitted). When provided, skip/limit/q/is_active are ignored.",
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fetch specific users by ID in one query (up to 100 IDs; duplicates collapsed, unknown IDs omitted). When provided, skip/limit/q/is_active are ignored.",
+              "title": "Ids"
             }
           }
         ],
