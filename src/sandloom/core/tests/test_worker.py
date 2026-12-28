@@ -64,6 +64,7 @@ class _Core:
         return self.provider
 
 
+@pytest.mark.subprocess_probe
 def test_import_has_no_side_effects() -> None:
     """``import sandloom.core.worker`` must not boot the composition root and
     must not import a task-queue backend: the kernel runs without Celery."""

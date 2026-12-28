@@ -106,6 +106,7 @@ def test_a_url_glued_to_the_text_before_it_is_still_caught(prefix: str) -> None:
     assert "hunter2" not in url_text.drop_urls(text)
 
 
+@pytest.mark.subprocess_probe
 def test_the_module_imports_no_settings() -> None:
     """The dev CLI reads no settings; so does this module."""
     code = (

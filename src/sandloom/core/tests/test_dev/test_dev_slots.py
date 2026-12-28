@@ -359,10 +359,17 @@ def test_the_controller_releases_its_slot_at_exit(
     monkeypatch.setattr(slots, "_held", None)
     root, _ = checkout
     env = _clean_env(tmp_path / "home")
-    monkeypatch.setattr(slots.os, "environ", env)
-    slot = slots.acquire_test_slot([root], cwd=root, announce=False)
+    for key in list(os.environ):
+        if key not in env:
+            monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     try:
+        slot = slots.acquire_test_slot([root], cwd=root, announce=False)
         assert slot is not None
         assert registered == [slots.release_test_slot]
     finally:
         slots.release_test_slot()
+        for key in list(os.environ):
+            if key not in env:
+                os.environ.pop(key, None)

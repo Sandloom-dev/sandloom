@@ -59,12 +59,12 @@ def test_postgresql_processing_only_refuses_a_naive_time(dialect: sa.Dialect) ->
     kind = UtcDateTime()
     assert kind._cached_result_processor(dialect, None) is None
     bind = kind._cached_bind_processor(dialect)
-    if bind is not None:
-        # Bound as given: the database keeps the instant of any offset.
-        assert bind(_INSTANT) is _INSTANT
-        assert bind(None) is None
-        with pytest.raises(NaiveDateTimeError):
-            bind(datetime(2026, 1, 1))
+    assert bind is not None
+    # Bound as given: the database keeps the instant of any offset.
+    assert bind(_INSTANT) is _INSTANT
+    assert bind(None) is None
+    with pytest.raises(NaiveDateTimeError):
+        bind(datetime(2026, 1, 1))
 
 
 def test_sqlite_processing_converts_to_utc() -> None:

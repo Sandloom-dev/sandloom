@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -146,10 +147,24 @@ _LEAKY_ERRORS = [
 
 @pytest.mark.parametrize(("error", "secret"), _LEAKY_ERRORS)
 def test_the_last_error_line_shows_under_debug_without_any_url(
-    checkout: Path, environ: dict[str, str], error: str, secret: str
+    checkout: Path,
+    environ: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+    secret: str,
 ) -> None:
-    (checkout / "shopapp" / "__init__.py").write_text(
-        f"raise RuntimeError({error!r})\n"
+    """Real subprocess stderr plumbing is covered by
+    ``test_the_debug_tail_keeps_the_text_around_the_url``; check every leak
+    shape through ``composition_selection`` without spawning 12 interpreters."""
+    monkeypatch.setattr(
+        dev_context._process,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0] if args else [],
+            1,
+            "",
+            f"RuntimeError: {error}\n",
+        ),
     )
     ctx = _ctx(checkout, environ)
     ctx.verbose = True
