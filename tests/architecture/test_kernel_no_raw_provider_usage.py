@@ -97,7 +97,7 @@ PROBE_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
     ("core/di.py", "_sandloom_read_only_uow_factory"): (1, _UOW_FACTORY),
     ("core/facade/_registries.py", "contract_uow_factory"): (1, _UOW_FACTORY),
     ("core/facade/_registries.py", "projection"): (1, _NOT_A_PROVIDER),
-    ("core/infra/registry.py", "<dynamic>"): (
+    ("core/infra/registry/plugins.py", "<dynamic>"): (
         1,
         "stays: the registry checks a driver against its Protocol by name",
     ),
