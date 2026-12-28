@@ -104,8 +104,26 @@ def _live_matcher() -> ke._Matcher:
 
 
 @functools.cache
+def _live_outcome_and_reads() -> tuple[ke.Outcome, Counter[Path]]:
+    """Run ``ke.check(_live_register())`` once while counting ``Path.read_text`` calls."""
+    reads: Counter[Path] = Counter()
+    read_text = Path.read_text
+
+    def counting(self: Path, *args: Any, **kwargs: Any) -> str:
+        reads[self] += 1
+        return read_text(self, *args, **kwargs)
+
+    Path.read_text = counting  # type: ignore[method-assign]
+    try:
+        outcome = ke.check(_live_register())
+    finally:
+        Path.read_text = read_text  # type: ignore[method-assign]
+    return outcome, reads
+
+
+@functools.cache
 def _live_outcome() -> ke.Outcome:
-    return ke.check(_live_register())
+    return _live_outcome_and_reads()[0]
 
 
 @functools.cache
@@ -223,21 +241,11 @@ def test_the_plan_closes_every_design_row() -> None:
     assert f"has {len(rows)} rows" in closure
 
 
-def test_the_check_reads_each_file_a_bounded_number_of_times(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_check_reads_each_file_a_bounded_number_of_times() -> None:
     """No extra I/O, counted instead of timed so runner load cannot flake it:
     the check reads files of this checkout only, each at most twice (once by
     the scan, once to resolve an anchor), never once per register row."""
-    reads: Counter[Path] = Counter()
-    read_text = Path.read_text
-
-    def counting(self: Path, *args: Any, **kwargs: Any) -> str:
-        reads[self] += 1
-        return read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", counting)
-    ke.check(ke.load_register())
+    _, reads = _live_outcome_and_reads()
     assert reads, "the check read nothing: the counter does not see its I/O"
     outside = [p for p in reads if not p.is_relative_to(ke.REPO)]
     assert not outside, outside

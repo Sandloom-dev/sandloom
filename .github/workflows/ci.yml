@@ -427,7 +427,16 @@ jobs:
           # The service's own credentials (the job-level dummy URL names a role
           # the server does not have): the workers create their databases here.
           DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
-        run: uv run pytest tests/architecture/ -q --no-cov -p no:cacheprovider -n 4 --dist worksteal --durations=25
+        run: >-
+          uv run pytest tests/architecture/ -q --no-cov -p no:cacheprovider -n 4 --dist worksteal --durations=25
+          --deselect tests/architecture/test_docs_generated.py::test_the_docs_generator_output_is_current
+
+      - name: Docs generator output is current
+        # Run outside `-n 4` so docs_generated.py uses all runner CPUs instead
+        # of `cpus // xdist_workers == 1` while the other 3 workers sit idle.
+        env:
+          SANDLOOM_SERVICE_NAME: ci-backend-static
+        run: uv run python tools/docs/docs_generated.py --check
 
       - name: Import-boundary manifest
         run: uv run python tools/checks/check_architecture.py

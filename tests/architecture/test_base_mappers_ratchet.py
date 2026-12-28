@@ -13,7 +13,9 @@ This AST ratchet refuses any new reader of ``<x>.registry.mappers`` (or
 from __future__ import annotations
 
 import ast
+import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,18 @@ ALLOWED_FILES = frozenset(
         "src/sandloom/core/tests/test_dx_eager_defaults.py",
     }
 )
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def _has_nfkc_ascii_ident(source: str) -> bool:
+    """True if any non-ASCII char NFKC-normalizes to an ASCII letter or ``_``."""
+    if source.isascii():
+        return False
+    return any(
+        ch.isascii() and (ch.isalpha() or ch == "_")
+        for run in _NON_ASCII.findall(source)
+        for ch in unicodedata.normalize("NFKC", run)
+    )
 
 
 def _is_registry_attr(node: ast.AST) -> bool:
@@ -89,11 +103,14 @@ def test_no_unallowed_readers_of_base_registry_mappers() -> None:
         if rel in ALLOWED_FILES:
             continue
         source = repo_scan.read_text(path)
-        # Every violation requires a ``.registry`` Attribute node; non-ASCII
-        # sources bypass the fast check so NFKC-normalized identifiers still parse.
-        if source.isascii() and "registry" not in source:
+        # Every violation requires both ``.registry`` and ``mappers``;
+        # files with non-ASCII chars that NFKC-normalize to identifier chars
+        # bypass the fast check (typographic punctuation like ``—`` does not).
+        if not _has_nfkc_ascii_ident(source) and (
+            "registry" not in source or "mappers" not in source
+        ):
             continue
-        hits = _find_registry_mappers_reads_in_tree(ast.parse(source, filename=rel))
+        hits = _find_registry_mappers_reads_in_tree(repo_scan.parse(path))
         if hits:
             offences.append(f"\n  {rel}:\n    " + "\n    ".join(hits))
     if offences:
