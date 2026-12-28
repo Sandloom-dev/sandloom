@@ -20,6 +20,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from sandloom.core import tenant as tenant_mod
 from sandloom.core.orm import TenantScoped
+from sandloom.core.tenant import model as tenant_model
 
 
 class _Base(DeclarativeBase):
@@ -70,7 +71,7 @@ def _walks() -> int:
 
 
 def _tables_cached() -> bool:
-    return tenant_mod._tenant_tables_cache is not None
+    return tenant_model._tenant_tables_cache is not None
 
 
 def _verdicts_cached() -> bool:
