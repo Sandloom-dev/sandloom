@@ -84,6 +84,10 @@ def set_redis_free_infra_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(key, value)
 
 
+def _is_probe_module(mod: str) -> bool:
+    return mod == "probe" or mod.startswith("probe.")
+
+
 def _snapshot_sqlalchemy_state() -> tuple[set[str], set[str], frozenset[Any]]:
     return (
         set(_Base.metadata.tables),
@@ -94,14 +98,30 @@ def _snapshot_sqlalchemy_state() -> tuple[set[str], set[str], frozenset[Any]]:
 
 def _restore_sqlalchemy_state(saved: tuple[set[str], set[str], frozenset[Any]]) -> None:
     saved_tables, saved_registry, saved_mappers = saved
+    disposed_tables: set[str] = set()
+    disposed_classes: set[type[Any]] = set()
     for mapper in _base_mappers(_Base):
-        if mapper not in saved_mappers:
-            _Base.registry._dispose_manager_and_mapper(mapper.class_manager)
+        if mapper in saved_mappers:
+            continue
+        cls = mapper.class_
+        if not _is_probe_module(getattr(cls, "__module__", "")):
+            continue
+        disposed_classes.add(cls)
+        for table in mapper.tables:
+            disposed_tables.add(table.key)
+        manager = mapper.class_manager
+        _Base.registry._dispose_manager_and_mapper(manager)
+        _Base.registry._managers.pop(manager, None)
     for name in list(_Base.metadata.tables):
-        if name not in saved_tables:
+        if name not in saved_tables and name in disposed_tables:
             _Base.metadata.remove(_Base.metadata.tables[name])
     for key in list(_Base.registry._class_registry):
-        if key not in saved_registry:
+        if key in saved_registry:
+            continue
+        entry = _Base.registry._class_registry.get(key)
+        if entry in disposed_classes or _is_probe_module(
+            getattr(entry, "__module__", "")
+        ):
             _Base.registry._class_registry.pop(key, None)
 
 
