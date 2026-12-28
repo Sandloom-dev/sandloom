@@ -479,19 +479,17 @@ def _gate_steps(
         steps.append(Step("sandloom check", call=lambda: _manifest_missing(root)))
     arch_tests = root / "tests" / "architecture"
     if arch_tests.is_dir():  # the framework tree's own architecture suite
-        arch_step = _xdist_step(
-            "architecture tests",
-            [python, "-m", "pytest", "-q"],
-            xdist=xdist,
-            xdist_args=["-n", workers],
-            tail=(str(arch_tests),),
+        # Keep PostgreSQL connection budgeting active while root conftest.py is
+        # loaded (it calls apply_worker_env() / check_run_resources() per worker).
+        steps.append(
+            _xdist_step(
+                "architecture tests",
+                [python, "-m", "pytest", "-q"],
+                xdist=xdist,
+                xdist_args=["-n", workers],
+                tail=(str(arch_tests),),
+            )
         )
-        if xdist:
-            # Pure static/AST/architecture checks open no PostgreSQL connections:
-            # keep full CPU worker count without PostgreSQL connection throttling.
-            arch_step.env.setdefault(_connections.NO_DATABASE_ENV, "1")
-            arch_step.env.setdefault(_connections.SKIP_ENV, "1")
-        steps.append(arch_step)
     if (root / ".importlinter").is_file():
         src = root / "src" if (root / "src").is_dir() else root
         steps.append(

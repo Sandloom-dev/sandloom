@@ -113,8 +113,9 @@ def test_plan_sets_connection_budget_env_defaults(tmp_path: Path) -> None:
     fast_suite = next(s for s in fast if s.name == "suite (not slow)")
     assert fast_suite.env[connections.RESERVE_SUBPROCESS_ENV] == "0"
     arch = next(s for s in fast if s.name == "architecture tests")
-    assert arch.env[connections.NO_DATABASE_ENV] == "1"
-    assert arch.env[connections.SKIP_ENV] == "1"
+    # Root conftest.py still runs for architecture tests, so PG checks stay on.
+    assert connections.NO_DATABASE_ENV not in arch.env
+    assert connections.SKIP_ENV not in arch.env
 
     full = run_tests.plan(
         tmp_path, None, full=True, gates=True, workers="auto", xdist=True
