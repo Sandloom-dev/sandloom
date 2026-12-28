@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -26,10 +27,16 @@ redis_asyncio = pytest.importorskip("redis.asyncio")
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
-    env_test = Path(__file__).resolve().parents[3] / ".env.test"
-    if env_test.exists():
-        reload_test_env(env_test)
+def _load_test_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        env_test = Path(__file__).resolve().parents[3] / ".env.test"
+        if env_test.exists():
+            reload_test_env(env_test)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 def _url() -> str:

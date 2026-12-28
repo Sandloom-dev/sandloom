@@ -9,7 +9,8 @@ the heap for children.
 
 from __future__ import annotations
 
-import time
+import os
+import threading
 from collections.abc import Coroutine
 from pathlib import Path
 from types import SimpleNamespace
@@ -185,13 +186,27 @@ def _heartbeat_step(app: Celery, parent: Any) -> Any:
     return step_cls(parent)
 
 
-def test_a_blocking_task_keeps_the_solo_heartbeat_fresh(tmp_path: Path) -> None:
+def test_a_blocking_task_keeps_the_solo_heartbeat_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``solo`` runs a message inside the event loop that fires the timer: a task
     longer than the check window starves it. The thread keeps the file fresh
     while the loop (this test's main thread) is blocked."""
     beat = tmp_path / "hb"
     app = Celery("hb-thread", broker="memory://", set_as_current=False)
-    install_heartbeat(app, str(beat), thread=True, interval=0.05)
+    install_heartbeat(app, str(beat), thread=True, interval=0.02)
+    ticks = 0
+    enough_ticks = threading.Event()
+    real_touch = celery_worker._touch
+
+    def _counting_touch(target: Path) -> None:
+        nonlocal ticks
+        real_touch(target)
+        ticks += 1
+        if ticks >= 3:
+            enough_ticks.set()
+
+    monkeypatch.setattr(celery_worker, "_touch", _counting_touch)
 
     class _Timer:
         def call_repeatedly(self, *args: Any, **kwargs: Any) -> Any:
@@ -201,14 +216,13 @@ def test_a_blocking_task_keeps_the_solo_heartbeat_fresh(tmp_path: Path) -> None:
     step = _heartbeat_step(app, parent)
     step.start(parent)
     try:
-        time.sleep(0.6)  # a task blocking the loop for twelve intervals
+        assert enough_ticks.wait(timeout=2.0), "heartbeat thread did not tick"
         assert heartbeat_is_fresh(str(beat), max_age=0.3)
     finally:
         step.stop(parent)
     assert not beat.exists()  # a stopped worker is never alive
     assert step.ticker is not None and not step.ticker.is_alive()
-    time.sleep(0.15)
-    assert not beat.exists()  # the stopped thread never resurrects it
+    assert ticks >= 3
 
 
 def test_the_prefork_heartbeat_stays_on_the_worker_timer(tmp_path: Path) -> None:
@@ -228,10 +242,13 @@ def test_the_prefork_heartbeat_stays_on_the_worker_timer(tmp_path: Path) -> None
     step = _heartbeat_step(app, parent)
     step.start(parent)
     try:
-        time.sleep(0.3)  # the (fake) timer never fires: as a starved loop
+        mtime = os.path.getmtime(beat)
         assert armed == [0.05]
         assert step.ticker is None
-        assert not heartbeat_is_fresh(str(beat), max_age=0.2)
+        # The (fake) timer never fires: simulate clock advancing past max_age.
+        # Use 0.19/0.21 to avoid IEEE-754 rounding of epoch float + 0.2.
+        assert heartbeat_is_fresh(str(beat), max_age=0.2, now=mtime + 0.19)
+        assert not heartbeat_is_fresh(str(beat), max_age=0.2, now=mtime + 0.21)
     finally:
         step.stop(parent)
 

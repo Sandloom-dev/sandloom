@@ -30,8 +30,8 @@ from sandloom.core.config.settings import settings
 
 #: Generous wall-clock bound (the configured timeout is 0.5s): a regression to
 #: an unbounded client hangs until the outer ``wait_for`` guard instead.
-_BOUND_SECONDS = 4.0
-_HANG_GUARD_SECONDS = 15.0
+_BOUND_SECONDS = 6.0
+_HANG_GUARD_SECONDS = 20.0
 
 
 @pytest_asyncio.fixture

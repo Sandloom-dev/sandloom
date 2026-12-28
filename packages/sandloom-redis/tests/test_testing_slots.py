@@ -64,7 +64,10 @@ def _configured_redis() -> dict[str, str]:
 
 def _redis_owners(urls: Iterable[str]) -> dict[str, str | None]:
     """The owner marker (``None``: unmarked) of each Redis index in ``urls``."""
-    redis = pytest.importorskip("redis")
+    try:
+        import redis
+    except ImportError:
+        redis_unavailable("redis package not installed")
     owners: dict[str, str | None] = {}
     for url in urls:
         client = redis.Redis.from_url(url, socket_connect_timeout=5)
@@ -214,7 +217,10 @@ def test_a_released_slot_hands_back_its_redis_indexes(
 ) -> None:
     """A slot claims Redis indexes for its owner; releasing it empties them
     (only while that owner still holds them), so runs do not leak indexes."""
-    redis = pytest.importorskip("redis")
+    try:
+        import redis
+    except ImportError:
+        redis_unavailable("redis package not installed")
 
     root, _ = checkout
     env = _clean_env(tmp_path / "home")
