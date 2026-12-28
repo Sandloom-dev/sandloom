@@ -49,7 +49,7 @@ from _module_subset_matrix import (
     check_run,
     expected,
     probe_environment,
-    run_matrix,
+    run_help,
     run_subset,
     subset_id,
 )
@@ -96,12 +96,76 @@ def _uv(*args: str) -> None:
     ]
 
 
-def _venv(path: Path, *requirements: str) -> Path:
+def _venv(path: Path, *requirements: str, compile_bytecode: bool = False) -> Path:
     """A clean venv on this interpreter's Python with ``requirements`` only."""
     _uv("venv", "--quiet", "--python", sys.executable, str(path))
     python = _bin(path, "python")
-    _uv("pip", "install", "--quiet", "--python", str(python), *requirements)
+    args = ["pip", "install", "--quiet", "--python", str(python)]
+    if compile_bytecode:
+        args.append("--compile-bytecode")
+    _uv(*args, *requirements)
     return python
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _site_packages(venv: Path) -> Path:
+    if os.name == "nt":
+        return venv / "Lib" / "site-packages"
+    return next((venv / "lib").glob("python*/site-packages"))
+
+
+def _clone_venv(template: Path, dest: Path) -> Path:
+    """Create a fresh venv sharing ``template``'s read-only ``site-packages``
+    entries by top-level symlink (fallback to hardlink/copy if symlinks fail).
+
+    All sixteen P2 subsets install the exact same ``sandloom[postgres]`` base;
+    symlinking its ~110 top-level entries avoids both copying thousands of
+    files and compiling ``sandloom[postgres]`` bytecode 16 times, while
+    keeping each subset's installed module wheels isolated.
+    """
+    _uv("venv", "--quiet", "--python", sys.executable, str(dest))
+    src_sp = _site_packages(template)
+    dst_sp = _site_packages(dest)
+    for entry in src_sp.iterdir():
+        target = dst_sp / entry.name
+        if target.exists() or target.is_symlink():
+            continue
+        try:
+            os.symlink(entry, target)
+        except OSError:
+            if entry.is_dir():
+                shutil.copytree(
+                    entry, target, symlinks=True, copy_function=_link_or_copy
+                )
+            else:
+                _link_or_copy(entry, target)
+    bin_name = "Scripts" if os.name == "nt" else "bin"
+    old_roots = tuple(
+        dict.fromkeys((str(template).encode(), str(template.resolve()).encode()))
+    )
+    new_root = str(dest).encode()
+    for name in ("sandloom", "sandloom.exe"):
+        src_bin = template / bin_name / name
+        if not src_bin.exists():
+            continue
+        out = dest / bin_name / name
+        data = src_bin.read_bytes()
+        if data.startswith(b"#!"):
+            first, sep, rest = data.partition(b"\n")
+            for old in old_roots:
+                if old in first:
+                    first = first.replace(old, new_root)
+                    data = first + sep + rest
+                    break
+        out.write_bytes(data)
+        shutil.copymode(src_bin, out)
+    return _bin(dest, "python")
 
 
 @pytest.fixture(scope="module")
@@ -125,8 +189,24 @@ def wheels(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 @pytest.fixture(scope="module")
-def p2_venvs(
+def p2_template(
     tmp_path_factory: pytest.TempPathFactory, wheels: dict[str, Path]
+) -> Path:
+    """One precompiled ``sandloom[postgres]`` base venv cloned per P2 subset."""
+    template = tmp_path_factory.mktemp("subset-p2-base") / "base"
+    _venv(
+        template,
+        f"sandloom[postgres] @ {wheels['sandloom'].resolve().as_uri()}",
+        compile_bytecode=True,
+    )
+    return template
+
+
+@pytest.fixture(scope="module")
+def p2_venvs(
+    tmp_path_factory: pytest.TempPathFactory,
+    wheels: dict[str, Path],
+    p2_template: Path,
 ) -> dict[tuple[str, ...], Path]:
     """One clean venv per subset: ``sandloom`` with its ``postgres`` extra (the
     probe environment names a PostgreSQL database; no Redis, no Celery) and the
@@ -134,82 +214,145 @@ def p2_venvs(
     root = tmp_path_factory.mktemp("subsets-p2")
 
     def make(subset: tuple[str, ...]) -> Path:
-        return _venv(
-            root / subset_id(subset),
-            f"sandloom[postgres] @ {wheels['sandloom'].resolve().as_uri()}",
+        dest = root / subset_id(subset)
+        python = _clone_venv(p2_template, dest)
+        extra_wheels = [
             *([str(wheels["sandloom-standard"])] if "identity" in subset else []),
             *(str(wheels[MODULES[m][1]]) for m in subset),
-        )
+        ]
+        if extra_wheels:
+            # Base bytecode is already compiled in p2_template; omit
+            # --compile-bytecode here so uv does not re-walk all base entries.
+            _uv("pip", "install", "--quiet", "--python", str(python), *extra_wheels)
+        return python
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(zip(SUBSETS, pool.map(make, SUBSETS), strict=True))
 
 
-def _p2_runs(
-    cwd: Path,
-    venvs: dict[tuple[str, ...], Path],
-    probe_config: dict[str, object] | None,
-) -> dict[tuple[str, ...], SubsetRun]:
-    def run(subset: tuple[str, ...]) -> SubsetRun:
-        python = venvs[subset]
-        return run_subset(
-            subset,
-            python=python,
-            sandloom=python.parent / "sandloom",
-            root="sandloom_standard.main" if "identity" in subset else "sandloom.main",
-            cwd=cwd,
-            env=probe_environment(),
-            probe_config=probe_config,
-        )
+@pytest.fixture(scope="module")
+def _all_wheel_runs(
+    tmp_path_factory: pytest.TempPathFactory,
+    wheels: dict[str, Path],
+    p2_venvs: dict[tuple[str, ...], Path],
+) -> tuple[
+    dict[tuple[str, ...], SubsetRun],
+    dict[tuple[str, ...], SubsetRun],
+    dict[tuple[str, ...], SubsetRun],
+]:
+    """Run P2, P2 unstubbed and P3 together, running ``sandloom --help`` once per venv."""
+    p2_cwd = tmp_path_factory.mktemp("work-p2")
+    p2_live_cwd = tmp_path_factory.mktemp("work-p2-live")
+    p3_root = tmp_path_factory.mktemp("subsets-p3")
+    p3_cwd = p3_root / "work"
+    p3_cwd.mkdir()
+    p3_venv = p3_root / "extras"
+    p3_python = _venv(
+        p3_venv,
+        f"sandloom[standard,admin] @ {wheels['sandloom'].resolve().as_uri()}",
+        *(str(w) for p, w in wheels.items() if p != "sandloom"),
+        compile_bytecode=True,
+    )
+    p3_sandloom = _bin(p3_venv, "sandloom")
+    p2_env = probe_environment()
+    p3_base_env = probe_environment({"INFRA": REDIS_INFRA})
 
-    return run_matrix(run)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        p2_help_futures = {
+            subset: pool.submit(
+                run_help, p2_venvs[subset].parent / "sandloom", cwd=p2_cwd, env=p2_env
+            )
+            for subset in SUBSETS
+        }
+        p3_help_future = pool.submit(run_help, p3_sandloom, cwd=p3_cwd, env=p3_base_env)
+        p2_help = {subset: fut.result() for subset, fut in p2_help_futures.items()}
+        p3_help = p3_help_future.result()
+
+        def run_p2(subset: tuple[str, ...]) -> SubsetRun:
+            python = p2_venvs[subset]
+            return run_subset(
+                subset,
+                python=python,
+                sandloom=python.parent / "sandloom",
+                root="sandloom_standard.main"
+                if "identity" in subset
+                else "sandloom.main",
+                cwd=p2_cwd,
+                env=p2_env,
+                help_result=p2_help[subset],
+            )
+
+        def run_p2_live(subset: tuple[str, ...]) -> SubsetRun:
+            python = p2_venvs[subset]
+            return run_subset(
+                subset,
+                python=python,
+                sandloom=python.parent / "sandloom",
+                root="sandloom_standard.main"
+                if "identity" in subset
+                else "sandloom.main",
+                cwd=p2_live_cwd,
+                env=p2_env,
+                probe_config={"stub": ["db"]},
+                help_result=p2_help[subset],
+            )
+
+        def run_p3(subset: tuple[str, ...]) -> SubsetRun:
+            extra = {"INFRA": REDIS_INFRA}
+            if subset:
+                extra["SANDLOOM_MODULES"] = json.dumps([MODULES[m][0] for m in subset])
+            return run_subset(
+                subset,
+                python=p3_python,
+                sandloom=p3_sandloom,
+                root="sandloom_standard.main" if subset else "kernel",
+                cwd=p3_cwd,
+                env=probe_environment(extra),
+                help_result=p3_help,
+            )
+
+        p2_futs = {subset: pool.submit(run_p2, subset) for subset in SUBSETS}
+        p2_live_futs = {subset: pool.submit(run_p2_live, subset) for subset in SUBSETS}
+        p3_futs = {subset: pool.submit(run_p3, subset) for subset in SUBSETS}
+        return (
+            {subset: fut.result() for subset, fut in p2_futs.items()},
+            {subset: fut.result() for subset, fut in p2_live_futs.items()},
+            {subset: fut.result() for subset, fut in p3_futs.items()},
+        )
 
 
 @pytest.fixture(scope="module")
 def p2_runs(
-    tmp_path_factory: pytest.TempPathFactory, p2_venvs: dict[tuple[str, ...], Path]
+    _all_wheel_runs: tuple[
+        dict[tuple[str, ...], SubsetRun],
+        dict[tuple[str, ...], SubsetRun],
+        dict[tuple[str, ...], SubsetRun],
+    ],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    return _p2_runs(tmp_path_factory.mktemp("work-p2"), p2_venvs, None)
+    return _all_wheel_runs[0]
 
 
 @pytest.fixture(scope="module")
 def p2_unstubbed_runs(
-    tmp_path_factory: pytest.TempPathFactory, p2_venvs: dict[tuple[str, ...], Path]
+    _all_wheel_runs: tuple[
+        dict[tuple[str, ...], SubsetRun],
+        dict[tuple[str, ...], SubsetRun],
+        dict[tuple[str, ...], SubsetRun],
+    ],
 ) -> dict[tuple[str, ...], SubsetRun]:
     """The same venvs, the cache and taskqueue probes real (only ``db`` stubbed)."""
-    return _p2_runs(tmp_path_factory.mktemp("work-p2-live"), p2_venvs, {"stub": ["db"]})
+    return _all_wheel_runs[1]
 
 
 @pytest.fixture(scope="module")
 def p3_runs(
-    tmp_path_factory: pytest.TempPathFactory, wheels: dict[str, Path]
+    _all_wheel_runs: tuple[
+        dict[tuple[str, ...], SubsetRun],
+        dict[tuple[str, ...], SubsetRun],
+        dict[tuple[str, ...], SubsetRun],
+    ],
 ) -> dict[tuple[str, ...], SubsetRun]:
-    root = tmp_path_factory.mktemp("subsets-p3")
-    cwd = root / "work"
-    cwd.mkdir()
-    venv = root / "extras"
-    python = _venv(
-        venv,
-        f"sandloom[standard,admin] @ {wheels['sandloom'].resolve().as_uri()}",
-        *(str(w) for p, w in wheels.items() if p != "sandloom"),
-    )
-
-    def run(subset: tuple[str, ...]) -> SubsetRun:
-        # The extras venv has the Redis and Celery drivers: their instances
-        # state their urls (the probes are stubbed, nothing connects).
-        extra = {"INFRA": REDIS_INFRA}
-        if subset:
-            extra["SANDLOOM_MODULES"] = json.dumps([MODULES[m][0] for m in subset])
-        return run_subset(
-            subset,
-            python=python,
-            sandloom=_bin(venv, "sandloom"),
-            root="sandloom_standard.main" if subset else "kernel",
-            cwd=cwd,
-            env=probe_environment(extra),
-        )
-
-    return run_matrix(run)
+    return _all_wheel_runs[2]
 
 
 @pytest.mark.parametrize("subset", SUBSETS, ids=subset_id)
