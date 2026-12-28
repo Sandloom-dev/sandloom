@@ -217,10 +217,9 @@ async def clear_lock(subject: str, *, client_ip: str | None = None) -> None:
     # Runs after commit (``on_commit``): a cache outage is logged there, and
     # the lock expires on its own.
     provider = cache()
-    for key in keys:
-        await provider.delete(_LOCK_PREFIX + key)
-        await provider.delete(_FAIL_PREFIX + key)
-    await provider.delete(_GLOBAL_PREFIX + subject)
+    targets = [prefix + key for key in keys for prefix in (_LOCK_PREFIX, _FAIL_PREFIX)]
+    targets.append(_GLOBAL_PREFIX + subject)
+    await asyncio.gather(*(provider.delete(target) for target in targets))
 
 
 __all__ = [

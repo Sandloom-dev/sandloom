@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
+from sandloom_identity import integrations
 from sandloom_identity.integrations import (
     EmailSender,
     GitHubOAuthClient,
@@ -20,11 +21,18 @@ from sandloom_identity.integrations import (
     OAuthClient,
     OAuthClientFactory,
     TelegramOAuthClient,
+    aclose_oauth_http_clients,
     email_sender,
     make_pkce_pair,
     oauth_factory,
 )
 from sandloom_identity.models.external_identity import Provider
+
+
+def _mock_http_client() -> Mock:
+    integrations._shared_http_clients.clear()
+    inst = Mock(is_closed=False, post=AsyncMock(), get=AsyncMock(), aclose=AsyncMock())
+    return inst
 
 
 def _resp(data: Any) -> Mock:
@@ -185,8 +193,8 @@ class TestGoogleOAuthClient:
     async def test_exchange_uses_given_redirect_and_verifier(
         self, google_client
     ) -> None:
-        with patch("httpx.AsyncClient") as mock_client:
-            inst = mock_client.return_value.__aenter__.return_value
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst):
             inst.post.return_value = _resp({"access_token": "at"})
             inst.get.return_value = _resp(
                 {
@@ -201,6 +209,7 @@ class TestGoogleOAuthClient:
                 redirect_uri="https://custom.example.com/callback",
                 code_verifier="VER",
             )
+        integrations._shared_http_clients.clear()
         assert result == {
             "id": "g1",
             "email": "u@gmail.com",
@@ -222,17 +231,18 @@ class TestGoogleOAuthClient:
         ],
     )
     async def test_verified_flag(self, google_client, payload, expected) -> None:
-        with patch("httpx.AsyncClient") as mock_client:
-            inst = mock_client.return_value.__aenter__.return_value
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst):
             inst.post.return_value = _resp({"access_token": "at"})
             inst.get.return_value = _resp({"id": "g1", "email": "u@x.com", **payload})
             result = await google_client.exchange_code_for_user_info("code")
+        integrations._shared_http_clients.clear()
         assert result["email_verified"] is expected
 
     @pytest.mark.asyncio
     async def test_token_request_failure(self, google_client) -> None:
-        with patch("httpx.AsyncClient") as mock_client:
-            inst = mock_client.return_value.__aenter__.return_value
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst):
             bad = Mock()
             bad.raise_for_status.side_effect = httpx.HTTPStatusError(
                 "fail", request=Mock(), response=Mock()
@@ -240,6 +250,22 @@ class TestGoogleOAuthClient:
             inst.post.return_value = bad
             with pytest.raises(httpx.HTTPStatusError):
                 await google_client.exchange_code_for_user_info("x")
+        integrations._shared_http_clients.clear()
+
+    @pytest.mark.asyncio
+    async def test_exchanges_reuse_pooled_client_and_close_cleans_up(
+        self, google_client
+    ) -> None:
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst) as mock_cls:
+            inst.post.return_value = _resp({"access_token": "at"})
+            inst.get.return_value = _resp({"id": "g1", "email": "u@x.com"})
+            await google_client.exchange_code_for_user_info("c1")
+            await google_client.exchange_code_for_user_info("c2")
+            assert mock_cls.call_count == 1
+            await aclose_oauth_http_clients()
+            inst.aclose.assert_awaited_once()
+        integrations._shared_http_clients.clear()
 
 
 class TestGitHubOAuthClient:
@@ -258,11 +284,14 @@ class TestGitHubOAuthClient:
         assert q["code_challenge_method"] == ["S256"]
 
     async def _exchange(self, client, user_info, emails) -> dict[str, Any]:
-        with patch("httpx.AsyncClient") as mock_client:
-            inst = mock_client.return_value.__aenter__.return_value
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst):
             inst.post.return_value = _resp({"access_token": "t"})
             inst.get.side_effect = [_resp(user_info), _resp(emails)]
-            return await client.exchange_code_for_user_info("c")
+            try:
+                return await client.exchange_code_for_user_info("c")
+            finally:
+                integrations._shared_http_clients.clear()
 
     @pytest.mark.asyncio
     async def test_uses_verified_primary_email(self, github_client) -> None:
@@ -318,14 +347,17 @@ class TestMicrosoftOAuthClient:
         assert q["code_challenge"] == ["C"]
 
     async def _exchange(self, ms, claims, nonce="N") -> dict[str, Any]:
-        with patch("httpx.AsyncClient") as mock_client:
-            inst = mock_client.return_value.__aenter__.return_value
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst):
             inst.post.return_value = _resp(
                 {"access_token": "t", "id_token": _jwt(claims)}
             )
-            return await ms.exchange_code_for_user_info(
-                "c", code_verifier="V", nonce=nonce
-            )
+            try:
+                return await ms.exchange_code_for_user_info(
+                    "c", code_verifier="V", nonce=nonce
+                )
+            finally:
+                integrations._shared_http_clients.clear()
 
     @pytest.mark.asyncio
     async def test_identity_is_tid_oid_and_mail_not_trusted(self, ms) -> None:
@@ -387,8 +419,8 @@ class TestLinkedInOAuthClient:
 
     @pytest.mark.asyncio
     async def test_exchange_oidc_userinfo(self, li) -> None:
-        with patch("httpx.AsyncClient") as mock_client:
-            inst = mock_client.return_value.__aenter__.return_value
+        inst = _mock_http_client()
+        with patch("httpx.AsyncClient", return_value=inst):
             inst.post.return_value = _resp({"access_token": "t"})
             inst.get.return_value = _resp(
                 {
@@ -399,7 +431,10 @@ class TestLinkedInOAuthClient:
                     "family_name": "D",
                 }
             )
-            result = await li.exchange_code_for_user_info("c")
+            try:
+                result = await li.exchange_code_for_user_info("c")
+            finally:
+                integrations._shared_http_clients.clear()
         assert result == {
             "id": "li1",
             "email": "j@x.com",
