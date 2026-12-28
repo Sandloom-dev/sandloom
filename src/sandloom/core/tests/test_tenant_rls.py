@@ -81,56 +81,77 @@ class _Env:
         return [r[0] for r in rows]
 
 
-@pytest_asyncio.fixture
-async def rls() -> AsyncGenerator[_Env, None]:
+@pytest_asyncio.fixture(scope="module")
+async def _rls_schema() -> AsyncGenerator[_Env, None]:
     admin_url = _admin_url()
     suffix = uuid.uuid4().hex[:10]
     table = f"test_rls_notes_{suffix}"
     role = f"sandloom_rls_app_{suffix}"
     password = uuid.uuid4().hex
     admin = create_async_engine(admin_url)
-    async with admin.begin() as conn:
-        await conn.execute(
-            text(
-                f"CREATE TABLE {table} (id uuid PRIMARY KEY, "
-                "tenant_id uuid NOT NULL, name text NOT NULL)"
+    app_engine: AsyncEngine | None = None
+    unhooked: AsyncEngine | None = None
+    table_created = False
+    role_created = False
+    try:
+        async with admin.begin() as conn:
+            await conn.execute(
+                text(
+                    f"CREATE TABLE {table} (id uuid PRIMARY KEY, "
+                    "tenant_id uuid NOT NULL, name text NOT NULL)"
+                )
             )
-        )
-        for sql in enable_tenant_rls_statements(table, dialect=conn):
-            await conn.execute(text(sql))
-        await conn.execute(
-            text(
-                f"CREATE ROLE {role} LOGIN PASSWORD '{password}' "
-                "NOSUPERUSER NOBYPASSRLS"
+            table_created = True
+            for sql in enable_tenant_rls_statements(table, dialect=conn):
+                await conn.execute(text(sql))
+            await conn.execute(
+                text(
+                    f"CREATE ROLE {role} LOGIN PASSWORD '{password}' "
+                    "NOSUPERUSER NOBYPASSRLS"
+                )
             )
-        )
-        await conn.execute(
-            text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {role}")
-        )
+            role_created = True
+            await conn.execute(
+                text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {role}")
+            )
+        app_url = make_url(admin_url).set(username=role, password=password)
+        # pool_size=1 → every transaction reuses the SAME physical connection, so
+        # stale per-connection state would show up.
+        app_engine = create_async_engine(app_url, pool_size=1, max_overflow=0)
+        install_tenant_rls(app_engine)
+        env = _Env(table, app_engine, admin)
+        unhooked = create_async_engine(app_url)
+        env.unhooked = unhooked
+        yield env
+    finally:
+        if app_engine is not None:
+            await app_engine.dispose()
+        if unhooked is not None:
+            await unhooked.dispose()
+        try:
+            if table_created or role_created:
+                async with admin.begin() as conn:
+                    if table_created:
+                        await conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+                    if role_created:
+                        await conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
+        finally:
+            await admin.dispose()
+
+
+@pytest_asyncio.fixture
+async def rls(_rls_schema: _Env) -> AsyncGenerator[_Env, None]:
+    async with _rls_schema.admin.begin() as conn:
+        await conn.execute(text(f"TRUNCATE TABLE {_rls_schema.table}"))
         await conn.execute(
             text(
-                f"INSERT INTO {table} VALUES "
+                f"INSERT INTO {_rls_schema.table} VALUES "
                 f"(gen_random_uuid(), '{TENANT_A}', 'a1'), "
                 f"(gen_random_uuid(), '{TENANT_A}', 'a2'), "
                 f"(gen_random_uuid(), '{TENANT_B}', 'b1')"
             )
         )
-    app_url = make_url(admin_url).set(username=role, password=password)
-    # pool_size=1 → every transaction reuses the SAME physical connection, so
-    # stale per-connection state would show up.
-    app_engine = create_async_engine(app_url, pool_size=1, max_overflow=0)
-    install_tenant_rls(app_engine)
-    env = _Env(table, app_engine, admin)
-    env.unhooked = create_async_engine(app_url)
-    try:
-        yield env
-    finally:
-        await app_engine.dispose()
-        await env.unhooked.dispose()
-        async with admin.begin() as conn:
-            await conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
-            await conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
-        await admin.dispose()
+    yield _rls_schema
 
 
 @pytest.mark.asyncio
@@ -285,18 +306,26 @@ async def test_superuser_bypasses_rls_documented_caveat(rls: _Env) -> None:
 
 @pytest.mark.asyncio
 async def test_disable_reverts_policy(rls: _Env) -> None:
-    async with rls.admin.begin() as conn:
-        for sql in disable_tenant_rls_statements(rls.table, dialect=conn):
-            await conn.execute(text(sql))
-    async with rls.sessions() as s, s.begin():
-        assert len(await rls.names(s)) == 3
+    try:
+        async with rls.admin.begin() as conn:
+            for sql in disable_tenant_rls_statements(rls.table, dialect=conn):
+                await conn.execute(text(sql))
+        async with rls.sessions() as s, s.begin():
+            assert len(await rls.names(s)) == 3
+    finally:
+        async with rls.admin.begin() as conn:
+            for sql in enable_tenant_rls_statements(rls.table, dialect=conn):
+                await conn.execute(text(sql))
 
 
 def test_install_is_idempotent_and_postgres_only() -> None:
     engine = create_async_engine(_admin_url())
-    install_tenant_rls(engine)
-    install_tenant_rls(engine)
-    assert is_tenant_rls_installed(engine)
+    try:
+        install_tenant_rls(engine)
+        install_tenant_rls(engine)
+        assert is_tenant_rls_installed(engine)
+    finally:
+        engine.sync_engine.dispose()
 
     class _FakeDialect:
         name = "sqlite"

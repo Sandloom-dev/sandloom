@@ -54,26 +54,36 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def engine() -> AsyncIterator[AsyncEngine]:
+@pytest_asyncio.fixture(scope="module")
+async def _schema() -> AsyncIterator[AsyncEngine]:
     url = os.environ.get("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not set")
     eng = create_async_engine(url, pool_size=5, max_overflow=0)
-    async with eng.begin() as conn:
-        await conn.run_sync(_Base.metadata.create_all)
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(_Base.metadata.drop_all)
+            await conn.run_sync(_Base.metadata.create_all)
+        yield eng
+    finally:
+        try:
+            async with eng.begin() as conn:
+                await conn.run_sync(_Base.metadata.drop_all)
+        finally:
+            await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def engine(_schema: AsyncEngine) -> AsyncIterator[AsyncEngine]:
+    async with _schema.begin() as conn:
+        await conn.execute(text(f"TRUNCATE TABLE {_TABLE}"))
         await conn.execute(
             text(
                 f"INSERT INTO {_TABLE} (id, tenant_id, name) VALUES "
                 f"(1, '{A}', 'a1'), (2, '{A}', 'a2'), (3, '{B}', 'b1')"
             )
         )
-    try:
-        yield eng
-    finally:
-        async with eng.begin() as conn:
-            await conn.run_sync(_Base.metadata.drop_all)
-        await eng.dispose()
+    yield _schema
 
 
 async def _names(session: Any) -> list[str]:
@@ -100,13 +110,14 @@ async def test_concurrent_tasks_never_see_each_others_rows(engine: AsyncEngine) 
         await asyncio.gather(*(request(rng.choice((A, B))) for _ in range(16)))
 
 
-async def test_previous_requests_tenant_never_leaks_on_one_connection() -> None:
+async def test_previous_requests_tenant_never_leaks_on_one_connection(
+    _schema: AsyncEngine,
+) -> None:
     url = os.environ["DATABASE_URL"]
     eng = create_async_engine(url, pool_size=1, max_overflow=0)
     try:
         async with eng.begin() as conn:
-            await conn.run_sync(_Base.metadata.create_all)
-            await conn.execute(text(f"DELETE FROM {_TABLE}"))
+            await conn.execute(text(f"TRUNCATE TABLE {_TABLE}"))
             await conn.execute(
                 text(
                     f"INSERT INTO {_TABLE} (id, tenant_id, name) "
@@ -123,8 +134,6 @@ async def test_previous_requests_tenant_never_leaks_on_one_connection() -> None:
             with pytest.raises(MissingTenantError):
                 await _names(s)
     finally:
-        async with eng.begin() as conn:
-            await conn.run_sync(_Base.metadata.drop_all)
         await eng.dispose()
 
 

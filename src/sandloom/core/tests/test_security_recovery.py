@@ -28,7 +28,12 @@ import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import Table
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from sandloom.core.auth import blocks, marks, revocation, tokens
 from sandloom.core.auth.recovery import (
@@ -85,8 +90,8 @@ def security_store(monkeypatch: pytest.MonkeyPatch) -> InMemoryAtomicStore:
     return store
 
 
-@pytest_asyncio.fixture
-async def records_db() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+@pytest_asyncio.fixture(scope="module")
+async def _records_engine() -> AsyncIterator[AsyncEngine]:
     from sandloom.core.sql_alchemy.models.audit import AuditLogEntry
     from sandloom.core.sql_alchemy.models.outbox import OutboxMessage
 
@@ -100,10 +105,19 @@ async def records_db() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
         for table in tables:
             table.create(sync_conn, checkfirst=True)
 
-    async with engine.begin() as conn:
-        await conn.run_sync(_create)
-    yield async_sessionmaker(bind=engine, expire_on_commit=False)
-    await engine.dispose()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(_create)
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def records_db(
+    _records_engine: AsyncEngine,
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    yield async_sessionmaker(bind=_records_engine, expire_on_commit=False)
 
 
 def _probe_app() -> FastAPI:

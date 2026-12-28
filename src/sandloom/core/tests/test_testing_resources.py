@@ -65,15 +65,17 @@ def test_a_database_is_stamped_on_claim_and_never_dropped_while_connected(
     import psycopg2  # type: ignore[import-untyped]
 
     ownership._claimed.clear()
+    before = time.time()
     ownership.claim_database(scratch_db, owner="old-run")
+    after = time.time()
     name = scratch_db.rsplit("/", 1)[1]
     (seen,) = [r for r in resources.scan_databases(scratch_db) if r.name == name]
     assert seen.owner == "old-run"
     assert seen.source == "stamp"
-    assert seen.last_used is not None and seen.last_used >= time.time() - 60
-    assert resources.verdict(seen, now=time.time())[0] is False  # fresh
+    assert seen.last_used is not None and before - 5 <= seen.last_used <= after + 5
+    assert resources.verdict(seen, now=after)[0] is False  # fresh
     stale = resources.Resource(**{**seen.__dict__, "last_used": 0.0})
-    assert resources.verdict(stale, now=time.time())[0] is True
+    assert resources.verdict(stale, now=after)[0] is True
     dsn = scratch_db.replace("postgresql+asyncpg", "postgresql")
     conn = psycopg2.connect(dsn)
     try:
@@ -90,6 +92,16 @@ def test_a_database_is_stamped_on_claim_and_never_dropped_while_connected(
     assert name not in {r.name for r in resources.scan_databases(scratch_db)}
 
 
+def _env_for_url(url: str) -> dict[str, str]:
+    import json
+
+    # A database url is read from DATABASE_URL, a Redis one from its INFRA instance.
+    if url.startswith("postgresql"):
+        return {"DATABASE_URL": url}
+    infra = {"cache": {"default": {"driver": "redis", "url": url}}}
+    return {"INFRA": json.dumps(infra)}
+
+
 @pytest.mark.parametrize(
     ("url", "risky"),
     [
@@ -104,15 +116,8 @@ def test_a_database_is_stamped_on_claim_and_never_dropped_while_connected(
     ],
 )
 def test_a_url_that_can_connect_to_itself_is_found(url: str, risky: bool) -> None:
-    import json
-
-    # a database url is read from DATABASE_URL, a Redis one from its INFRA instance
-    if url.startswith("postgresql"):
-        values = {"DATABASE_URL": url}
-    else:
-        infra = {"cache": {"default": {"driver": "redis", "url": url}}}
-        values = {"INFRA": json.dumps(infra)}
-    assert bool(session_checks.self_connecting_urls(values)) is risky
+    found = session_checks.self_connecting_urls(_env_for_url(url))
+    assert (len(found) == 1) is risky, found
 
 
 def test_an_infra_url_that_can_connect_to_itself_is_found_and_named() -> None:

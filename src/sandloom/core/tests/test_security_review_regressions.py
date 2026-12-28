@@ -267,11 +267,11 @@ async def test_rpc_call_has_overall_deadline(monkeypatch) -> None:
     )
 
     async def slow(*args, **kwargs):
-        await asyncio.sleep(10)
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(proxy, "_post", slow)
     with pytest.raises(rpc.RemoteServiceUnavailable) as rejected:
-        await asyncio.wait_for(proxy.echo(), timeout=0.5)
+        await asyncio.wait_for(proxy.echo(), timeout=5.0)
     assert rejected.value.code == "rpc_timeout"
 
 

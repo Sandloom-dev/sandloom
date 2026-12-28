@@ -348,15 +348,18 @@ class _LeasedTransport(MemoryTransport):
     supported_features = MemoryTransport.supported_features | {"lease_renewal"}
 
     def renew_interval_seconds(self) -> float:
-        return 0.02
+        return 0.01
 
     def __init__(self) -> None:
         super().__init__()
         self.renewals: list[list[str]] = []
         self.lose_lease = False
+        self.on_renew: Any = None
 
     async def renew_pending(self, deliveries: Any, consumer: str) -> None:
         self.renewals.append([d.id for d in deliveries])
+        if self.on_renew is not None:
+            self.on_renew(len(self.renewals))
         if self.lose_lease:
             raise RuntimeError("Streams delivery lease lost; aborting active handler")
 
@@ -411,23 +414,32 @@ async def _noop_handler(_envelope: EventEnvelope) -> None:
 async def test_long_handler_is_renewed_until_the_batch_ends() -> None:
     transport = _LeasedTransport()
     seen: list[str] = []
+    two_renewals = asyncio.Event()
+    transport.on_renew = lambda count: two_renewals.set() if count >= 2 else None
 
     async def handler(envelope: EventEnvelope) -> None:
         seen.append(envelope["id"])
         if envelope["id"] == "e1":
-            await asyncio.sleep(0.15)
+            await asyncio.wait_for(two_renewals.wait(), timeout=5)
 
     bus, batch = await _leased_batch(transport, handler, n=2)
-    await _dispatch_leased(bus, batch)
+    lease = bus._batch_lease("core.test.v1", "g.lease", "c1")
+    assert lease is not None
+    tasks_before = len(asyncio.all_tasks())
+    await bus._dispatch_with_lease(
+        "core.test.v1", "g.lease", batch, ConsumerInbox("lease-test"), "c1", lease
+    )
 
     assert seen == ["e0", "e1"]
     assert len(transport.renewals) >= 2
     # Every renewal covers exactly the batch's still-unacked entries.
     assert all(batch[1].id in ids for ids in transport.renewals)
     assert all(set(ids) <= {d.id for d in batch} for ids in transport.renewals)
-    renewed = len(transport.renewals)
-    await asyncio.sleep(0.06)
-    assert len(transport.renewals) == renewed  # no timer outlives the batch
+    # No timer or renewal task outlives the batch.
+    assert lease.active is False
+    assert lease._timer is None
+    assert lease._renewal is None
+    assert len(asyncio.all_tasks()) == tasks_before
 
 
 @pytest.mark.asyncio
@@ -439,7 +451,7 @@ async def test_lost_lease_cancels_the_active_handler_and_raises(swallow: bool) -
 
     async def handler(_envelope: EventEnvelope) -> None:
         try:
-            await asyncio.sleep(10)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
             if not swallow:
@@ -447,7 +459,7 @@ async def test_lost_lease_cancels_the_active_handler_and_raises(swallow: bool) -
 
     bus, batch = await _leased_batch(transport, handler)
     with pytest.raises(RuntimeError, match="lease lost"):
-        await asyncio.wait_for(_dispatch_leased(bus, batch), timeout=2)
+        await asyncio.wait_for(_dispatch_leased(bus, batch), timeout=5)
 
     assert cancelled.is_set()
     task = asyncio.current_task()
@@ -460,19 +472,28 @@ async def test_lost_lease_cancels_the_active_handler_and_raises(swallow: bool) -
 async def test_stop_during_lost_lease_still_cancels_the_consume_loop() -> None:
     transport = _LeasedTransport()
     started = asyncio.Event()
+    lease_cancelled = asyncio.Event()
+    loop_task: asyncio.Task[None] | None = None
 
     async def handler(_envelope: EventEnvelope) -> None:
         started.set()
-        await asyncio.sleep(10)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Shutdown races the lease loss: cancel the owner while the lease
+            # cancellation is already unwinding the handler.
+            lease_cancelled.set()
+            assert loop_task is not None
+            loop_task.cancel()
+            raise
 
     bus, batch = await _leased_batch(transport, handler)
     loop_task = asyncio.create_task(_dispatch_leased(bus, batch))
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=5)
     transport.lose_lease = True
-    loop_task.cancel()  # shutdown races the lease loss
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(lease_cancelled.wait(), timeout=5)
     with pytest.raises(asyncio.CancelledError):
-        await loop_task
+        await asyncio.wait_for(loop_task, timeout=5)
 
 
 @pytest.mark.asyncio
@@ -488,7 +509,7 @@ async def test_lost_lease_skips_flush_of_prior_successes_and_preserves_error() -
         if envelope["id"] == "e1":
             second_started.set()
             transport.lose_lease = True
-            await asyncio.sleep(10)
+            await asyncio.Event().wait()
 
     class _RecordingInbox:
         async def processed_many(self, ids: list[str]) -> set[str]:

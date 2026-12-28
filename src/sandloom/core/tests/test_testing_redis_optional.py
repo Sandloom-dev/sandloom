@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from sandloom.core.testing import workers
 
 _SCRIPT = """
@@ -32,6 +34,7 @@ print("ok")
 """
 
 
+@pytest.mark.subprocess_probe
 def test_session_start_runs_without_the_redis_extra(tmp_path: Path) -> None:
     # A run with no database or Redis URL: neither the shell's nor the ones the
     # plugin seeded into this process from .env.test.
@@ -48,6 +51,7 @@ def test_session_start_runs_without_the_redis_extra(tmp_path: Path) -> None:
         env=env,
         cwd=tmp_path,
         check=False,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
