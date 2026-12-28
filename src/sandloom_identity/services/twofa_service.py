@@ -19,6 +19,7 @@ from sandloom.sdk import record_audit
 from sandloom.sdk.data import WallClock
 from sandloom.sdk.effects import sensitive_effect
 from sandloom.sdk.infra import settings
+from sandloom_identity import lockout
 from sandloom_identity.config import identity_settings
 from sandloom_identity.events import (
     EventActor,
@@ -212,11 +213,16 @@ class TwoFAService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="2FA must be enabled to regenerate backup codes",
             )
+        subject = lockout.subject_for_user(user.id, "2fa")
+        had_failures = await lockout.ensure_not_locked(subject)
         if not await TwoFAService.verify_2fa_code(user, otp, db):
+            await lockout.register_failure(subject)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid OTP code. Cannot regenerate backup codes.",
             )
+        if had_failures:
+            await lockout.reset_failures(subject)
 
         new_codes = TwoFAService._generate_backup_codes()
         await TwoFAService._save_backup_codes(user, new_codes, db)
@@ -435,10 +441,15 @@ class TwoFAService:
                 detail="2FA is not enabled for this user",
             )
 
+        subject = lockout.subject_for_user(user.id, "2fa")
+        had_failures = await lockout.ensure_not_locked(subject)
         if not await TwoFAService.verify_2fa_code(user, otp_code, db):
+            await lockout.register_failure(subject)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid OTP code"
             )
+        if had_failures:
+            await lockout.reset_failures(subject)
 
         await db.delete(twofa_secret)
         await db.execute(
@@ -514,7 +525,7 @@ class TwoFAService:
 
         is_enabled = bool(twofa_secret and twofa_secret.is_enabled)
 
-        if twofa_secret:
+        if is_enabled:
             backup_result = await db.execute(
                 select(TwoFABackupCode.id)
                 .where(
