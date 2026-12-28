@@ -8,6 +8,20 @@ services:
       POSTGRES_DB: sandloom_test
       POSTGRES_USER: test_user
       POSTGRES_PASSWORD: test_password
+    # Disposable test database: disable fsync/full_page_writes (keep server
+    # default synchronous_commit=on, which test_post_commit_dispatcher asserts).
+    command:
+      [
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "full_page_writes=off",
+        "-c",
+        "max_wal_size=2GB",
+        "-c",
+        "checkpoint_timeout=30min",
+      ]
     ports:
       - "5433:5432" # Используем порт 5433, чтобы не конфликтовать с основной БД
     volumes:
@@ -26,7 +40,7 @@ services:
       - "6380:6379" # Используем порт 6380 для тестов, чтобы не конфликтовать с основным Redis
     # pytest-xdist workers offset their Redis DB index by 16 * (N + 1)
     # (sandloom.core.testing.workers): 256 databases cover 15 workers.
-    command: ["redis-server", "--databases", "256"]
+    command: ["redis-server", "--databases", "256", "--save", "", "--appendonly", "no"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

@@ -78,6 +78,12 @@ the wait.
   - forced writes to disk (`fsync`, `synchronous`): test data doesn't need them.
     Keep them in checks of durability after a crash.
 
+  A wait that was switched off may still be there: the switch comes after the
+  first writes, or a setup script or a library sets it back.
+  Check: read the setting back at the point of use, after all setup, and compare
+  the CPU load of the run before and after. If the load didn't rise, the wait is
+  still there or it wasn't the cause. Keep the read-back as a test.
+
   If the fix changes behavior or goes beyond the task, propose it first.
 - **S4. Don't launch the program to check its decision.** Call its code inside
   the test, passing in the environment, folder, input and output. Keep a real
@@ -100,6 +106,12 @@ the wait.
     `-n auto` in pytest-xdist takes physical cores, `-n logical` takes threads.
   - In a container use its limit, not the machine's CPU count.
   - Use fewer threads if memory is short: workers × memory of one.
+  - Remove the waiting first: workers only hide it, and one test that waits 5 s
+    keeps the run at 5 s with any number of them.
+  - Then compare one worker with all threads and keep the faster. High CPU load
+    isn't the goal, a short run is. Write the run's time next to the setting and
+    compare again when the time has doubled: a small suite outgrows one worker
+    without anyone noticing.
 - **S7. Count the threads of all levels together:** several runners, workers,
   parallel tests inside them, threads of the program and of libraries. Usually
   one level is parallel.

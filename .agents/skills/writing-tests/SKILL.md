@@ -23,7 +23,7 @@ Before editing, open every file that fits the task:
 - checking, reviewing or cleaning up existing tests: [reviewing-tests.md](references/reviewing-tests.md);
 - a test fails now and then, or hangs: [unstable-tests.md](references/unstable-tests.md);
 - tests are slow: both files. The order of analysis and rules S1–S19 are in [fast-tests.md](references/fast-tests.md), architecture rules A1–A13 in [test-architecture.md](references/test-architecture.md). Always check the architecture, but name the main cause only from the data of this run;
-- a new test suite, a rig, fakes, CI: [test-architecture.md](references/test-architecture.md);
+- a new test suite, a rig, fakes, CI, or a decision to check in a project that has nothing to fake time or processes with: [test-architecture.md](references/test-architecture.md);
 - only threads, batches or the build: [fast-tests.md](references/fast-tests.md).
 
 ## Order of work
@@ -51,7 +51,14 @@ step 1 and then follow the order in reviewing-tests.md.
    Every promise needs a check, new or already existing. If the code disagrees
    with the documentation on something you weren't asked about, don't change it
    and don't lock it in with a test: report it.
-3. **Choose the place** from the table below.
+3. **Choose the place** from the table below, not from the neighbors. Neighbors
+   show the style; where they run isn't a rule unless the project wrote it down.
+   A suite becomes slow one normal-looking test at a time, when each launches
+   the real program because the previous one did.
+   If the place needs a fake the project doesn't have yet, add a small boundary
+   for what this task needs, usually time (A5, A9), and use it for the new
+   tests. Leave the old ones alone. If that goes beyond the task, say in the
+   report what is missing instead of silently adding another real launch.
 4. **Write the test** by rules T1–T18 and in the style of its neighbors. When
    editing existing tests, also follow T19–T21.
 5. **Make sure it can fail.** When fixing a bug, run the test before the fix.
@@ -186,7 +193,10 @@ that `ttl` is ignored.
 
 - Don't replace the project's settings with your own. Run a single file without
   parallel workers: starting them costs more.
-- The full run uses all available CPU threads, but no more.
+- The full run uses all available CPU threads, but no more. For a run of a few
+  seconds, starting the workers can cost more than it saves: compare one worker
+  with all threads and keep the faster (S6). If the runner can't run tests in
+  parallel, say so in the report and propose how to add it.
 - One heavy run at a time on a machine. Don't start a second while the first is
   running.
 
@@ -198,6 +208,7 @@ Write it in the language the user writes in.
 Test: <name> — catches <which bug>
 Can fail: <how it was checked, the failure text, or why it wasn't checked>
 Runs: <command> — <passed / failed / skipped>
+Real launches and waiting added: <how many tests and why, or "none">
 Not checked: <what and why, or "nothing">
 Departures from the rules: <number and reason, or "none">
 Removed and weakened checks: <which → replaced by what, or "none">

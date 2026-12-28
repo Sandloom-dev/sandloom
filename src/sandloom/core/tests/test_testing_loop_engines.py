@@ -188,3 +188,27 @@ async def test_a_kept_sqlite_connection_is_opened_anew_for_the_next_test(
         finally:
             for conn in held:
                 await conn.close()
+
+
+async def test_file_backed_sqlite_test_engine_disables_synchronous_disk_wait(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3 read-back check: file-backed SQLite test engines keep synchronous=OFF
+    after schema setup and on subsequent checkouts (production driver unchanged)."""
+    from sandloom.core.testing.database import open_test_engine
+
+    monkeypatch.delenv("SANDLOOM_TEST_DATABASE_URL", raising=False)
+    db_file = tmp_path / "sync_check_test.db"
+    url = f"sqlite+aiosqlite:///{db_file}"
+    async with open_test_engine(url, metadata=_SQLITE_PROBE) as engine:
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("PRAGMA synchronous"))).scalar_one() == 0
+    engines = LoopEngines(asyncio.get_running_loop())
+    try:
+        async with engines.test_engine(url, metadata=_SQLITE_PROBE) as engine:
+            async with engine.connect() as conn:
+                assert (
+                    await conn.execute(text("PRAGMA synchronous"))
+                ).scalar_one() == 0
+    finally:
+        await engines.aclose()

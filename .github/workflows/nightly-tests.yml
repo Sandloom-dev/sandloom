@@ -83,6 +83,40 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          uv run --no-sync python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
+
       - name: Run full non-slow suite in shuffled order
         id: shuffle
         env:
@@ -192,6 +226,40 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen
+
+      - name: Disable PostgreSQL fsync for disposable CI database
+        run: |
+          uv run --no-sync python - <<'PY'
+          import time
+          import psycopg2
+          conn = psycopg2.connect(
+              host="127.0.0.1",
+              port=5433,
+              user="test_user",
+              password="test_password",
+              dbname="postgres",
+          )
+          conn.autocommit = True
+          with conn.cursor() as cur:
+              cur.execute("ALTER SYSTEM SET fsync = off")
+              cur.execute("ALTER SYSTEM SET full_page_writes = off")
+              cur.execute("ALTER SYSTEM SET max_wal_size = '2GB'")
+              cur.execute("ALTER SYSTEM SET checkpoint_timeout = '30min'")
+              cur.execute("SELECT pg_reload_conf()")
+              for _ in range(40):
+                  cur.execute("SHOW fsync")
+                  fsync = cur.fetchone()[0]
+                  cur.execute("SHOW full_page_writes")
+                  fpw = cur.fetchone()[0]
+                  if fsync == "off" and fpw == "off":
+                      break
+                  time.sleep(0.05)
+              assert fsync == "off", fsync
+              assert fpw == "off", fpw
+              cur.execute("SHOW synchronous_commit")
+              assert cur.fetchone()[0] == "on"
+          conn.close()
+          PY
 
       - name: Write targeted mutmut configuration
         # mutmut 3.x reads [mutmut] from setup.cfg when pyproject.toml has no
