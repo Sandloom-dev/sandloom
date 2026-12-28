@@ -77,14 +77,21 @@ import sandloom.core.descriptors.release_marks as _release_marks
 import sandloom.core.route_snapshots as _route_snapshots
 import sandloom.core.testing.settings_gate as _settings_gate
 from sandloom.core.archcheck.manifest import ArchRules, load_rules
-from sandloom.core.archcheck.runner import run_checks
-from sandloom.core.composition import load_composition_app
 from sandloom.core.contracts.schema_compatibility import (
     schema_problems as schema_problems,
 )
 from sandloom.core.descriptors.module_names import module_name
 from sandloom.core.infra.config import InfraConfigError
 from sandloom.core.module_api import ContractMethodRuntime, contract_schema
+
+
+def __getattr__(name: str) -> Any:
+    if name == "load_composition_app":
+        return importlib.import_module("sandloom.core.composition").load_composition_app
+    if name == "run_checks":
+        return importlib.import_module("sandloom.core.archcheck.runner").run_checks
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 #: File name of a module's generated surface snapshot.
 MODULE_SNAPSHOT = "module.snapshot.json"
@@ -1800,7 +1807,7 @@ def _load_validated_app(
                 _write(item, rules.shared_dir)
         importlib.invalidate_caches()  # the loader must see the new files
     try:
-        app = load_composition_app(project_root=rules.root)
+        app = sys.modules[__name__].load_composition_app(project_root=rules.root)
     except InfraConfigError as exc:
         # The composition cannot be built from this INFRA (an instance that
         # names a url and no driver, the composition selecting none): a
@@ -1982,7 +1989,9 @@ def _warn_view_compat(rules: ArchRules, *, generated_ok: bool) -> None:
     at the next check. Never changes the exit status of ``sandloom generate``."""
     if not generated_ok:
         return
-    for violation in run_checks(rules, only=["event-view-compat"]):
+    for violation in sys.modules[__name__].run_checks(
+        rules, only=["event-view-compat"]
+    ):
         if violation.severity == "error":
             print(
                 f"warning: {violation.location(rules.root)}: {violation.message} "

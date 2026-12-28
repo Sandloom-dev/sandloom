@@ -58,32 +58,40 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import importlib
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-import sandloom.core.cli.generation_input as _generation_input
-import sandloom.core.cli.operator_owner as _operator_owner
 import sandloom.core.cli.ui as _ui
 from sandloom.core.cli._operator import _login_name, add_operator_arguments
-from sandloom.core.cli.dev import commands as _dev_commands
 from sandloom.core.cli.dev import errors as _dev_errors
-from sandloom.core.cli.dev.identity import app_name, project_root
-from sandloom.core.cli.operator_owner import (
-    OperatorCapabilityUnavailable,
-    OperatorOwner,
-    OperatorOwnerSubstitution,
-)
-from sandloom.core.composition import load_composition_core
-from sandloom.core.config.settings import settings
-from sandloom.core.module_api._errors import ContractCallError
-from sandloom.core.route_markers import route_module
-from sandloom.core.rpc.errors import RemoteServiceUnavailable
+
+if TYPE_CHECKING:
+    from sandloom.core.cli.operator_owner import OperatorOwner
+
+
+def _import(name: str) -> Any:
+    return importlib.import_module(name)
+
+
+def _settings() -> Any:
+    return _import("sandloom.core.config.settings").settings
+
+
+def _route_module(route: Any) -> Any:
+    return _import("sandloom.core.route_markers").route_module(route)
+
+
+def _contract_call_error() -> type[Exception]:
+    err: type[Exception] = _import("sandloom.core.module_api._errors").ContractCallError
+    return err
+
 
 #: Where the link points outside production when FRONTEND_URL is not set and
 #: neither a live ``dev run`` nor ``dev up``'s app port says otherwise.
@@ -105,7 +113,7 @@ class _Intent:
 
 
 def _build_core() -> Any:
-    return load_composition_core()
+    return _import("sandloom.core.composition").load_composition_core()
 
 
 def _stdout_is_tty() -> bool:
@@ -121,7 +129,7 @@ def _intent(args: argparse.Namespace, default_reason: str) -> _Intent:
     """Production needs the three flags; elsewhere the command acts at once."""
     reason = (args.reason or "").strip()
     operator = (args.operator or _login_name()).strip() or "cli"
-    if settings.is_prod and not (
+    if _settings().is_prod and not (
         args.apply and args.confirm_production and len(reason) >= 3
     ):
         raise SystemExit(
@@ -134,21 +142,26 @@ def _intent(args: argparse.Namespace, default_reason: str) -> _Intent:
 def _dev_run_base(root: Path) -> str | None:
     """Where this checkout's app answers: its live ``sandloom dev run``, else
     the port ``sandloom dev up`` chose for it (``dev run``'s default)."""
-    return _dev_commands.app_url(root, _dev_errors.environment())
+    url: str | None = _import("sandloom.core.cli.dev.commands").app_url(
+        root, _dev_errors.environment()
+    )
+    return url
 
 
 def _checkout_root() -> Path:
     """The app's checkout: the nearest directory above the working directory
     holding ``pyproject.toml`` (``sandloom dev run`` writes its run files
     there), else the working directory."""
-    return project_root(Path.cwd())
+    root: Path = _import("sandloom.core.cli.dev.identity").project_root(Path.cwd())
+    return root
 
 
 def _frontend_url() -> str | None:
     """``FRONTEND_URL`` when it was set to something other than its default."""
-    if "frontend_url" not in settings.model_fields_set:
+    cfg = _settings()
+    if "frontend_url" not in cfg.model_fields_set:
         return None
-    url = (settings.frontend_url or "").rstrip("/")
+    url = (cfg.frontend_url or "").rstrip("/")
     return url if url and url != _FRONTEND_DEFAULT else None
 
 
@@ -171,7 +184,7 @@ def _console_module(routes: Sequence[Any]) -> str | None:
     entry-point name the loader registered it under, stamped on each route it
     mounts), else ``None``: no module serves it, or more than one claims it."""
     owners = {
-        route_module(route)
+        _route_module(route)
         for route in routes
         if _gets(route) and str(getattr(route, "path", "")).rstrip("/") == CONSOLE_ENTRY
     }
@@ -195,7 +208,7 @@ def _page_path(core: Any) -> str | None:
         where = ", ".join(
             sorted(
                 f"{getattr(r, 'path', '?')} (mounted by "
-                f"{route_module(r) or 'the application'})"
+                f"{_route_module(r) or 'the application'})"
                 for r in named
             )
         )
@@ -209,7 +222,7 @@ def _page_path(core: Any) -> str | None:
         path = str(getattr(route, "path", ""))
         if (
             console is not None
-            and route_module(route) == console
+            and _route_module(route) == console
             and _gets(route)
             and "{" not in path
         ):
@@ -223,7 +236,7 @@ def _base_url() -> str:
     base = _frontend_url()
     if base is not None:
         return base
-    if settings.is_prod:
+    if _settings().is_prod:
         raise SystemExit(
             "error: set FRONTEND_URL (where this app is served) so the "
             "link points at the right host"
@@ -272,11 +285,16 @@ class _Side:
     async def call(self, core: Any, method: str, *args: Any) -> Any:
         """One call of a confirmed method; the provider's 403 of a caller its
         ``RPC_ALLOWED_CALLS`` does not list is named as the missing grant."""
+        _operator_owner = _import("sandloom.core.cli.operator_owner")
+        contract_err = _contract_call_error()
+        remote_err: type[Exception] = _import(
+            "sandloom.core.rpc.errors"
+        ).RemoteServiceUnavailable
         try:
             return await getattr(self.contract, method)(*args)
-        except (ContractCallError, RemoteServiceUnavailable) as exc:
+        except (contract_err, remote_err) as exc:
             if (
-                isinstance(exc, RemoteServiceUnavailable)
+                isinstance(exc, remote_err)
                 and getattr(exc, "code", None) == "rpc_caller_forbidden"
             ):
                 raise _operator_owner.forbidden_refusal(
@@ -337,12 +355,13 @@ async def admin_owners(
     of work; they need one module that is both owners (two owners: refused
     first, before any describe), and are confirmed on it.
     """
+    _operator_owner = _import("sandloom.core.cli.operator_owner")
     issuer_owner = _operator_owner.operator_owner(core, "user_lookup", command=command)
     roles_owner = _operator_owner.operator_owner(
         core, "platform_admin", command=command
     )
     if together and issuer_owner.path != roles_owner.path:
-        raise OperatorCapabilityUnavailable(
+        raise _operator_owner.OperatorCapabilityUnavailable(
             _two_owners(command, issuer_owner, roles_owner)
         )
     issued = await _operator_owner.confirm_operator_capability(
@@ -461,7 +480,7 @@ async def _read_password(
         if problem:
             raise SystemExit(f"error: {problem}")
         return password
-    app = app_name(_checkout_root())
+    app = _import("sandloom.core.cli.dev.identity").app_name(_checkout_root())
     prompt = f"Password for {email} (console administrator of {app}): "
     for _ in range(PROMPT_ATTEMPTS):
         password = ask(prompt)
@@ -533,8 +552,8 @@ async def _new_admin(
             intent.operator,
             _key("create"),
         )
-    except ContractCallError as exc:
-        if exc.status_code != 409:
+    except _contract_call_error() as exc:
+        if getattr(exc, "status_code", None) != 409:
             raise
         # Another run created it first (one user per address).
         raced = await account_standing(core, owners, email)
@@ -542,7 +561,7 @@ async def _new_admin(
             print(f"{email} is already an administrator; nothing changed.")
             return None
         raise _Refused(
-            _exists_message(email, raced) if raced else str(exc.detail)
+            _exists_message(email, raced) if raced else str(getattr(exc, "detail", exc))
         ) from exc
 
 
@@ -619,12 +638,12 @@ async def create_admin(
         await owners.issuer.call(
             core, "set_password_with_token", token, password, _key("password")
         )
-    except ContractCallError as exc:
+    except _contract_call_error() as exc:
         # No link here: the user did not ask for one (--invite), and a
         # terminal's scrollback is no place for a usable token.
         print(
-            f"{done} The password was not set ({exc.detail}). A set-password "
-            f"link: uv run sandloom admin invite --email {email}",
+            f"{done} The password was not set ({getattr(exc, 'detail', exc)}). "
+            f"A set-password link: uv run sandloom admin invite --email {email}",
             file=sys.stderr,
         )
         return 1
@@ -656,7 +675,7 @@ def mask_email(email: str) -> str:
 def _listing_intent(args: argparse.Namespace) -> _Intent | None:
     """Production: ``--confirm-production --reason`` (an audited read);
     elsewhere ``None`` (no flags, no audit)."""
-    if not settings.is_prod:
+    if not _settings().is_prod:
         return None
     reason = (args.reason or "").strip()
     if not (args.confirm_production and len(reason) >= 3):
@@ -772,8 +791,8 @@ async def invite_admin(core: Any, args: argparse.Namespace) -> int:
             intent.operator,
             _key("invite"),
         )
-    except ContractCallError as exc:
-        raise _Refused(f"{email}: {exc.detail}") from exc
+    except _contract_call_error() as exc:
+        raise _Refused(f"{email}: {getattr(exc, 'detail', exc)}") from exc
     token = await owners.issuer.call(core, "set_password_token", standing.user_id)
     if not token:
         raise _Refused(
@@ -788,7 +807,7 @@ async def invite_admin(core: Any, args: argparse.Namespace) -> int:
 def _exported(app: Any, name: str) -> str:
     """The text of the generated file the composition declares under ``name``,
     or of the only one it declares (the console's manifest)."""
-    files = _generation_input.declared(app)
+    files = _import("sandloom.core.cli.generation_input").declared(app)
     chosen = [f for f in files if f.name == name] or (files if len(files) == 1 else [])
     if not chosen:
         declared = ", ".join(sorted(f.name for f in files)) or "none"
@@ -799,7 +818,8 @@ def _exported(app: Any, name: str) -> str:
     [item] = chosen[:1]
     if item.problems:
         raise ValueError("; ".join(item.problems))
-    return item.content
+    content: str = item.content
+    return content
 
 
 def _export(args: argparse.Namespace) -> int:
@@ -893,6 +913,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "export":
         return _export(args)
+    owner_mod = _import("sandloom.core.cli.operator_owner")
+    unavailable: type[Exception] = owner_mod.OperatorCapabilityUnavailable
+    substitution: type[Exception] = owner_mod.OperatorOwnerSubstitution
+    contract_err = _contract_call_error()
     try:
         if args.command == "list":
             return asyncio.run(list_admins(_build_core(), args))
@@ -906,12 +930,14 @@ def main(argv: list[str] | None = None) -> int:
     except _Refused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    except (OperatorCapabilityUnavailable, OperatorOwnerSubstitution) as exc:
+    except (unavailable, substitution) as exc:
         # Refused before anything was done (exit 1, like sandloom security).
-        print(exc.code, file=sys.stderr)
+        print(getattr(exc, "code", str(exc)), file=sys.stderr)
         return 1
-    except ContractCallError as exc:
-        print(f"error: the owner refused: {exc.detail}", file=sys.stderr)
+    except contract_err as exc:
+        print(
+            f"error: the owner refused: {getattr(exc, 'detail', exc)}", file=sys.stderr
+        )
         return 1
     except SystemExit as exc:
         if isinstance(exc.code, str):

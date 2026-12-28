@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import importlib
 import importlib.util
 import os
 import random
@@ -91,22 +92,13 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-import sandloom.core.cli.generated as _generated_cli
-import sandloom.core.cli.migrate_drift as _migrate_drift
 import sandloom.core.cli.skills as _skills
 import sandloom.core.cli.tool_process as _tool_process
 import sandloom.core.testing.connections as _connections
-import sandloom.core.testing.static_checks as _static_checks_cli
 from sandloom.core.archcheck.manifest import ManifestError, load_rules
-from sandloom.core.cli import check as _check
-from sandloom.core.composition import (
-    COMPOSITION_ROOT_ENV,
-    CompositionRootError,
-    composition_root_name,
-)
 from sandloom.core.descriptors.module_names import installed_modules
-from sandloom.core.migrations.migrations import MigrationDependencyError
 from sandloom.core.testing.env import find_env_file, load_test_env
 from sandloom.core.testing.families import harness_families
 from sandloom.core.testing.slots import (
@@ -115,6 +107,21 @@ from sandloom.core.testing.slots import (
     acquire_test_slot,
     slot_lost,
 )
+
+
+def _import(name: str) -> Any:
+    return importlib.import_module(name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in {
+        "COMPOSITION_ROOT_ENV",
+        "CompositionRootError",
+        "composition_root_name",
+    }:
+        return getattr(_import("sandloom.core.composition"), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 #: Catalogue code a failing step points to (``sandloom explain <code>``).
 _STEP_CODES = {
@@ -163,9 +170,10 @@ def _exec_command(step: Step, root: Path, *, capture: bool = False) -> tuple[int
     for key, value in step.env.items():
         env.setdefault(key, value)
     if step.resolve_env is not None:
+        comp_error = sys.modules[__name__].CompositionRootError
         try:
             env.update(step.resolve_env())
-        except CompositionRootError as exc:  # a malformed composition root
+        except comp_error as exc:  # a malformed composition root
             message = f"sandloom test: {step.name}: {exc}\n"
             if capture:
                 return 1, message
@@ -371,7 +379,7 @@ def _in_process(fn: Callable[[list[str]], int], argv: list[str]) -> Callable[[],
 #: the ``sandloom check`` step of the same run recorded its violations (a
 #: directory this run creates): the architecture tests then reuse that rule
 #: run instead of repeating it.
-ARCH_RECORD_ENV = _check.RECORD_ENV
+ARCH_RECORD_ENV = "SANDLOOM_TEST_ARCH_RECORD"
 
 
 @dataclass
@@ -385,7 +393,8 @@ _ARCH_RECORD = _ArchRecord()
 
 
 def _sandloom_check(argv: list[str]) -> int:
-    return _check.main(argv, record=_ARCH_RECORD.path)
+    code: int = _import("sandloom.core.cli.check").main(argv, record=_ARCH_RECORD.path)
+    return code
 
 
 def _manifest_missing(root: Path) -> int:
@@ -409,25 +418,39 @@ def _contracts(argv: list[str]) -> int:
 
 
 def _generated(argv: list[str]) -> int:
-    return _generated_cli.main(argv)
+    code: int = _import("sandloom.core.cli.generated").main(argv)
+    return code
 
 
 def _static_checks(argv: list[str]) -> int:
-    return _static_checks_cli.main(argv)
+    code: int = _import("sandloom.core.testing.static_checks").main(argv)
+    return code
+
+
+def _static_checks_skip_note() -> str | None:
+    note: str | None = _import("sandloom.core.testing.static_checks").skip_note()
+    return note
 
 
 def _composition_env(root: Path) -> dict[str, str]:
     """``SANDLOOM_COMPOSITION_ROOT`` for a step that reads only the variable: the
     root the in-process steps build (:func:`composition_root_name` with the
     project root: env, ``.env``, then ``[tool.sandloom] composition-root``)."""
-    return {COMPOSITION_ROOT_ENV: composition_root_name(project_root=root)}
+    mod = sys.modules[__name__]
+    env_key: str = mod.COMPOSITION_ROOT_ENV
+    root_name = mod.composition_root_name
+    return {env_key: root_name(project_root=root)}
 
 
 def _drift_note() -> str | None:
     """ "skipped" on the drift step's summary line when it skipped itself."""
+    migrate_drift = _import("sandloom.core.cli.migrate_drift")
+    dep_error: type[BaseException] = _import(
+        "sandloom.core.migrations.migrations"
+    ).MigrationDependencyError
     try:
-        skipped = _migrate_drift.drift_supported() is not None
-    except MigrationDependencyError:  # no default database: the step said so
+        skipped = migrate_drift.drift_supported() is not None
+    except dep_error:  # no default database: the step said so
         return None
     return "skipped: no migration chains" if skipped else None
 
@@ -480,7 +503,7 @@ def plan(
             Step(
                 "schema & deploy",
                 call=_in_process(_static_checks, ["--root", str(root)]),
-                note=_static_checks_cli.skip_note,
+                note=_static_checks_skip_note,
             )
         )
     if module:
