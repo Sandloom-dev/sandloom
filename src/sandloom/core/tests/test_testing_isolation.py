@@ -9,8 +9,10 @@ routes answered 500 when a previous test's app stayed bound). Every module
 also STARTS from the harness app's runtime, so a test that resolves the
 active runtime without asking for ``sandloom_app`` passes alone and in any order.
 
-The "next test" cases run a real ``pytest`` subprocess on a tiny project in a
-fixed order, so they hold under the shuffled isolation gate too.
+The "next test" cases run together in one real ``pytest`` subprocess on a tiny
+project in a fixed order (``test_01_a_alone.py`` first, before any module asks
+for ``sandloom_app``), so they hold under the shuffled isolation gate too while
+paying only one framework boot.
 """
 
 from __future__ import annotations
@@ -57,6 +59,23 @@ def runtime():
 
     return runtime._process_core, active._active_infra, event_bus.event_bus
 """
+_PROBE_REPORT_PLUGIN = """
+import json
+from pathlib import Path
+
+_RESULTS: dict[str, dict[str, object]] = {}
+
+
+def pytest_runtest_logreport(report):
+    entry = _RESULTS.setdefault(report.nodeid, {"phases": {}, "detail": ""})
+    entry["phases"][report.when] = report.outcome
+    if report.failed and report.longreprtext:
+        entry["detail"] = (entry["detail"] + "\\n" + report.longreprtext).strip()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    Path("probe_report.json").write_text(json.dumps(_RESULTS), encoding="utf-8")
+"""
 
 
 def _run_project(root: Path, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -68,6 +87,7 @@ def _run_project(root: Path, files: dict[str, str]) -> subprocess.CompletedProce
     )
     (root / ".env.test").write_text(_ENV_TEST)
     (root / "probe.py").write_text(_RUNTIME)
+    (root / "probe_report.py").write_text(_PROBE_REPORT_PLUGIN)
     for rel, body in files.items():
         (root / rel).write_text(textwrap.dedent(body))
     env = {
@@ -80,6 +100,7 @@ def _run_project(root: Path, files: dict[str, str]) -> subprocess.CompletedProce
     # does, and its probes build apps through that root's factory (an issuer
     # needs its trust map, SANDLOOM-B035).
     env["SANDLOOM_COMPOSITION_ROOT"] = composition_root_name()
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     # A root that selects no driver (kernel-only venv), on the child's own URLs.
     own = {
         "DATABASE_URL": "postgresql+asyncpg://u:p@127.0.0.1:1/probe_test",
@@ -87,7 +108,16 @@ def _run_project(root: Path, files: dict[str, str]) -> subprocess.CompletedProce
     }
     env.update(suite_infra_env(own))
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:xdist", "-p", "no:randomly"],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "pytest_asyncio.plugin",
+            "-p",
+            "probe_report",
+        ],
         cwd=root,
         env=env,
         capture_output=True,
@@ -96,14 +126,65 @@ def _run_project(root: Path, files: dict[str, str]) -> subprocess.CompletedProce
     )
 
 
-@pytest.mark.subprocess_probe
-def test_step_1_a_test_builds_its_own_app(tmp_path: Path) -> None:
-    """``create_app`` in a test really rebinds the process (what used to leak),
-    and the harness hands the next test its runtime back."""
+def _assert_child_passed(
+    report: dict[str, dict[str, Any]],
+    output: str,
+    nodeids: tuple[str, ...],
+) -> None:
+    for nodeid in nodeids:
+        entry = report.get(nodeid)
+        assert entry is not None, f"missing child test {nodeid!r}:\n{output}"
+        phases = entry["phases"]
+        detail = entry.get("detail") or output
+        assert phases.get("setup") == "passed", f"{nodeid} setup failed:\n{detail}"
+        assert phases.get("call") == "passed", f"{nodeid} failed:\n{detail}"
+        assert phases.get("teardown") == "passed", (
+            f"{nodeid} teardown failed:\n{detail}"
+        )
+
+
+@pytest.fixture(scope="module")
+def _isolation_probe(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, dict[str, Any]]]:
+    """Run all three cross-test / cross-module isolation probes in one fresh
+    ``pytest`` process, with ``test_01_a_alone.py`` first before any module
+    builds an app or asks for ``sandloom_app``."""
+    root = tmp_path_factory.mktemp("isolation_probe") / "app"
     proc = _run_project(
-        tmp_path / "app",
+        root,
         {
-            "test_steps.py": """
+            "test_01_a_alone.py": """
+                from sandloom.core.infra.active import get_active_infra
+
+
+                def test_the_runtime_is_bound_without_asking_for_sandloom_app():
+                    # no sandloom_app / client fixture: the harness app is bound anyway
+                    get_active_infra()
+            """,
+            "test_02_b_own_app.py": """
+                import pytest
+                from probe import runtime
+
+
+                @pytest.fixture(scope="module")
+                def own_app():
+                    from sandloom.core.tests._root_support import create_root_app
+
+                    return create_root_app()
+
+
+                def test_the_module_sees_its_own_app(own_app):
+                    assert runtime()[0] is own_app.state.core
+            """,
+            "test_03_c_after.py": """
+                from probe import runtime
+
+
+                def test_the_next_module_gets_the_harness_app(sandloom_app):
+                    assert runtime()[0] is sandloom_app.state.core
+            """,
+            "test_04_steps.py": """
                 from sandloom.core.config.settings import settings
                 from probe import runtime
 
@@ -126,63 +207,7 @@ def test_step_1_a_test_builds_its_own_app(tmp_path: Path) -> None:
                     modules, content = seen["modules"]
                     assert settings.sandloom_modules is modules and settings.sandloom_modules == content
             """,
-        },
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "2 passed" in proc.stdout
-
-
-@pytest.mark.subprocess_probe
-def test_step_2_the_next_test_gets_the_previous_runtime_back(tmp_path: Path) -> None:
-    """Every module starts from the harness app's runtime: alone, first, or
-    after a module whose own module-scoped app was bound."""
-    proc = _run_project(
-        tmp_path / "app",
-        {
-            "test_a_alone.py": """
-                from sandloom.core.infra.active import get_active_infra
-
-
-                def test_the_runtime_is_bound_without_asking_for_sandloom_app():
-                    # no sandloom_app / client fixture: the harness app is bound anyway
-                    get_active_infra()
-            """,
-            "test_b_own_app.py": """
-                import pytest
-                from probe import runtime
-
-
-                @pytest.fixture(scope="module")
-                def own_app():
-                    from sandloom.core.tests._root_support import create_root_app
-
-                    return create_root_app()
-
-
-                def test_the_module_sees_its_own_app(own_app):
-                    assert runtime()[0] is own_app.state.core
-            """,
-            "test_c_after.py": """
-                from probe import runtime
-
-
-                def test_the_next_module_gets_the_harness_app(sandloom_app):
-                    assert runtime()[0] is sandloom_app.state.core
-            """,
-        },
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "3 passed" in proc.stdout
-
-
-@pytest.mark.subprocess_probe
-def test_a_registered_channel_is_gone_after_the_test(tmp_path: Path) -> None:
-    """A probe channel one test registers on the harness app's schema
-    registry is not there for the next test."""
-    proc = _run_project(
-        tmp_path / "app",
-        {
-            "test_schemas.py": """
+            "test_05_schemas.py": """
                 CHANNEL = "probe.thing.happened.v1"
                 SCHEMA = {"type": "object", "properties": {"id": {"type": "string"}}}
 
@@ -199,8 +224,74 @@ def test_a_registered_channel_is_gone_after_the_test(tmp_path: Path) -> None:
             """,
         },
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "2 passed" in proc.stdout
+    report_path = root / "probe_report.json"
+    report = (
+        json.loads(report_path.read_text(encoding="utf-8"))
+        if report_path.is_file()
+        else {}
+    )
+    return proc, report
+
+
+@pytest.mark.subprocess_probe
+def test_step_1_a_test_builds_its_own_app(
+    _isolation_probe: tuple[
+        subprocess.CompletedProcess[str], dict[str, dict[str, Any]]
+    ],
+) -> None:
+    """``create_app`` in a test really rebinds the process (what used to leak),
+    and the harness hands the next test its runtime back."""
+    proc, report = _isolation_probe
+    output = proc.stdout + proc.stderr
+    _assert_child_passed(
+        report,
+        output,
+        (
+            "test_04_steps.py::test_1_builds_an_app",
+            "test_04_steps.py::test_2_the_next_test_gets_the_runtime_back",
+        ),
+    )
+
+
+@pytest.mark.subprocess_probe
+def test_step_2_the_next_test_gets_the_previous_runtime_back(
+    _isolation_probe: tuple[
+        subprocess.CompletedProcess[str], dict[str, dict[str, Any]]
+    ],
+) -> None:
+    """Every module starts from the harness app's runtime: alone, first, or
+    after a module whose own module-scoped app was bound."""
+    proc, report = _isolation_probe
+    output = proc.stdout + proc.stderr
+    _assert_child_passed(
+        report,
+        output,
+        (
+            "test_01_a_alone.py::test_the_runtime_is_bound_without_asking_for_sandloom_app",
+            "test_02_b_own_app.py::test_the_module_sees_its_own_app",
+            "test_03_c_after.py::test_the_next_module_gets_the_harness_app",
+        ),
+    )
+
+
+@pytest.mark.subprocess_probe
+def test_a_registered_channel_is_gone_after_the_test(
+    _isolation_probe: tuple[
+        subprocess.CompletedProcess[str], dict[str, dict[str, Any]]
+    ],
+) -> None:
+    """A probe channel one test registers on the harness app's schema
+    registry is not there for the next test."""
+    proc, report = _isolation_probe
+    output = proc.stdout + proc.stderr
+    _assert_child_passed(
+        report,
+        output,
+        (
+            "test_05_schemas.py::test_1_registers_a_channel",
+            "test_05_schemas.py::test_2_the_next_test_does_not_see_it",
+        ),
+    )
 
 
 def test_restore_puts_back_identity_and_content() -> None:
