@@ -7,7 +7,6 @@ user rows, tokens minted through identity's login path, OAuth/SSO mocks and
 the per-test Redis that holds identity's security state.
 """
 
-import os
 from collections.abc import AsyncGenerator, Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -58,10 +57,12 @@ def _cheap_password_hashing() -> Iterator[None]:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _test_sso_credentials(sandloom_test_env: Any) -> None:
+def _test_sso_credentials(sandloom_test_env: Any) -> Iterator[None]:
     """Test SSO credentials win over whatever ``.env.test`` declares."""
-    os.environ["GOOGLE_CLIENT_ID"] = "test_google_client_id"
-    os.environ["GOOGLE_CLIENT_SECRET"] = "test_google_client_secret"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("GOOGLE_CLIENT_ID", "test_google_client_id")
+        mp.setenv("GOOGLE_CLIENT_SECRET", "test_google_client_secret")
+        yield
 
 
 @pytest_asyncio.fixture

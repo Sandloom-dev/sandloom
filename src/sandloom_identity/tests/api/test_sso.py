@@ -132,8 +132,9 @@ class TestSSOProviderManagement:
         # Act - try invalid provider
         response = await async_client.get("/auth/sso/invalid_provider/redirect")
 
-        # Assert - should return error
-        assert response.status_code in [400, 404]
+        # Assert - SSOService._provider rejects unknown providers with 400
+        assert response.status_code == 400, response.text
+        assert "unsupported provider" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
     async def test_unlink_sso_provider_integration(
@@ -151,17 +152,9 @@ class TestSSOProviderManagement:
             json={"current_password": "TestPassword123!"},
         )
 
-        # Assert - expect either success or appropriate error
-        assert response.status_code in [204, 404, 400]
-
-        if response.status_code == 404:
-            # Provider not linked - this is valid scenario
-            data = response.json()
-            assert "detail" in data
-        elif response.status_code == 400:
-            # Business logic error (e.g., last identity)
-            data = response.json()
-            assert "detail" in data
+        # Assert - test_user has no linked Google account
+        assert response.status_code == 404, response.text
+        assert "no google account linked" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
     async def test_unlink_sso_provider_unauthorized(
@@ -266,22 +259,19 @@ class TestSSOSecurityReal:
 
         print(f"✅ State {initial_state} correctly stored in Redis")
 
-        # Step 3: Try callback with CORRECT state - this should work but fail at OAuth level
-        # (since we don't have real OAuth credentials, but state validation should pass)
+        # Step 3: Try callback with CORRECT state - state validation must pass;
+        # mock_oauth_client_factory omits email_verified, so resolution rejects with 400.
         callback_response = await async_client.get(
             f"/auth/sso/google/callback?code=test_code&state={initial_state}"
         )
-
-        # We expect this to fail at OAuth level (400), not at state validation level (400 with specific message)
-        # The key is that it should NOT fail with "Invalid or expired state"
-        print(f"Response status: {callback_response.status_code}")
-        print(f"Response body: {callback_response.text}")
+        assert callback_response.status_code == 400, callback_response.text
+        callback_detail = callback_response.json()["detail"].lower()
+        assert "invalid or expired state" not in callback_detail
+        assert "verified email" in callback_detail
 
         # State should be consumed (deleted) after first use
         final_state = await test_redis.get(stored_state_key)
         assert final_state is None, "State should be deleted after use (one-time use)"
-
-        print("✅ State correctly consumed after use")
 
     @pytest.mark.asyncio
     async def test_invalid_state_rejection_real(
@@ -313,16 +303,16 @@ class TestSSOSecurityReal:
 
     @pytest.mark.asyncio
     async def test_state_reuse_protection_real(
-        self, async_client: AsyncClient, test_db: AsyncSession, test_redis
+        self,
+        async_client: AsyncClient,
+        test_db: AsyncSession,
+        test_redis,
+        mock_oauth_client_factory,
     ) -> None:
         """Test that state cannot be reused (one-time use protection) with real Redis."""
         # Step 1: Get a valid state
         response = await async_client.get("/auth/sso/google/redirect")
-        if response.status_code != 200:
-            # Skip test if redirect generation fails (rate limiting, etc.)
-            pytest.skip(
-                f"Redirect generation failed: {response.status_code} - {response.text}"
-            )
+        assert response.status_code == 200, response.text
         redirect_data = response.json()
         state = redirect_data["state"]
 
@@ -331,26 +321,23 @@ class TestSSOSecurityReal:
         stored_state = await test_redis.get(stored_state_key)
         assert stored_state is not None
 
-        # Step 2: Use the state once (this will consume it)
-        await async_client.get(
+        # Step 2: Use the state once (state validation passes; mock omits email_verified)
+        first_response = await async_client.get(
             f"/auth/sso/google/callback?code=test_code&state={state}"
         )
+        assert first_response.status_code == 400, first_response.text
+        assert "verified email" in first_response.json()["detail"].lower()
 
         # Step 3: Verify state was consumed
         consumed_state = await test_redis.get(stored_state_key)
         assert consumed_state is None, "State should be deleted after first use"
 
-        # Step 4: Try to reuse the same state - should fail
+        # Step 4: Try to reuse the same state - should fail with state error
         reuse_response = await async_client.get(
             f"/auth/sso/google/callback?code=test_code&state={state}"
         )
-        assert reuse_response.status_code == 400
-
-        response_data = reuse_response.json()
-        error_detail = response_data.get("detail", "").lower()
-        assert "invalid" in error_detail or "expired" in error_detail
-
-        print("✅ State reuse correctly prevented")
+        assert reuse_response.status_code == 400, reuse_response.text
+        assert "invalid or expired state" in reuse_response.json()["detail"].lower()
 
     @pytest.mark.asyncio
     async def test_sso_state_expiration_real(
@@ -359,11 +346,7 @@ class TestSSOSecurityReal:
         """Test that state expires after TTL using real Redis."""
         # Step 1: Get state and verify it's stored with TTL
         response = await async_client.get("/auth/sso/google/redirect")
-        if response.status_code != 200:
-            # Skip test if redirect generation fails (rate limiting, etc.)
-            pytest.skip(
-                f"Redirect generation failed: {response.status_code} - {response.text}"
-            )
+        assert response.status_code == 200, response.text
         initial_state = response.json()["state"]
 
         stored_state_key = f"sso_state:{initial_state}"
@@ -405,18 +388,17 @@ class TestSSOSecurityReal:
 
     @pytest.mark.asyncio
     async def test_concurrent_state_validation_real(
-        self, async_client: AsyncClient, test_db: AsyncSession
+        self,
+        async_client: AsyncClient,
+        test_db: AsyncSession,
+        mock_oauth_client_factory,
     ) -> None:
         """Test concurrent access to same state (race condition protection)."""
         import asyncio
 
         # Step 1: Get legitimate state
         response = await async_client.get("/auth/sso/google/redirect")
-        if response.status_code != 200:
-            # Skip test if redirect generation fails (rate limiting, etc.)
-            pytest.skip(
-                f"Redirect generation failed: {response.status_code} - {response.text}"
-            )
+        assert response.status_code == 200, response.text
         initial_state = response.json()["state"]
 
         # Step 2: Try to use the same state concurrently
@@ -428,49 +410,45 @@ class TestSSOSecurityReal:
 
         # Step 3: Launch concurrent requests
         tasks = [attempt_callback(initial_state, f"code_{i}") for i in range(3)]
-
         results = await asyncio.gather(*tasks)
 
-        # Step 4: Only one should succeed at state validation level
-        # Others should fail with state validation error
-        state_validation_failures = 0
-        for status_code, response_text in results:
-            if status_code == 400 and "Invalid or expired state" in response_text:
-                state_validation_failures += 1
-
-        # At least 2 should fail due to state being consumed by the first
-        assert state_validation_failures >= 2, (
-            f"Expected at least 2 state validation failures, got {state_validation_failures}"
+        # Step 4: Exactly one passes state validation (hits mock unverified email);
+        # the other two must be rejected as invalid/expired state.
+        assert all(status_code == 400 for status_code, _ in results), results
+        state_validation_failures = sum(
+            "Invalid or expired state" in response_text for _, response_text in results
         )
-
-        print(
-            f"✅ Concurrent access handled correctly: {state_validation_failures} failed due to state validation"
+        email_verification_rejections = sum(
+            "verified email" in response_text.lower() for _, response_text in results
         )
+        assert state_validation_failures == 2, results
+        assert email_verification_rejections == 1, results
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "malicious_state",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("a", id="too_short"),
+            pytest.param("../../../etc/passwd", id="path_traversal"),
+            pytest.param("SELECT * FROM users;", id="sql_statement"),
+            pytest.param("' OR '1'='1", id="sql_injection"),
+            pytest.param("<script>alert('xss')</script>", id="xss"),
+            pytest.param("state with spaces", id="spaces"),
+        ],
+    )
     async def test_state_format_validation_real(
-        self, async_client: AsyncClient, test_db: AsyncSession
+        self,
+        async_client: AsyncClient,
+        test_db: AsyncSession,
+        malicious_state: str,
     ) -> None:
         """Test validation of state parameter format."""
-        malicious_states = [
-            "",  # Empty
-            "a",  # Too short
-            "../../../etc/passwd",  # Path traversal
-            "SELECT * FROM users;",  # SQL injection attempt
-            "' OR '1'='1",  # SQL injection
-            "<script>alert('xss')</script>",  # XSS
-            "state with spaces",  # Invalid characters
-        ]
-
-        for malicious_state in malicious_states:
-            response = await async_client.get(
-                f"/auth/sso/google/callback?code=test&state={malicious_state}"
-            )
-
-            # Should fail (either 400 or 422 for validation)
-            assert response.status_code in [
-                400,
-                422,
-            ], f"Malicious state '{malicious_state}' should be rejected"
-
-            print(f"✅ Malicious state '{malicious_state}' correctly rejected")
+        response = await async_client.get(
+            "/auth/sso/google/callback",
+            params={"code": "test", "state": malicious_state},
+        )
+        assert response.status_code == 400, (
+            f"Malicious state {malicious_state!r} returned {response.status_code}: {response.text}"
+        )
+        assert "invalid or expired state" in response.json()["detail"].lower()

@@ -334,6 +334,8 @@ async def test_appointing_twice_keeps_one_assignment(
 async def test_appointing_needs_a_user_and_a_reason(
     sandloom_app: Any, test_db: AsyncSession, test_user: User
 ) -> None:
+    from sandloom.sdk.errors import ContractCallError
+
     contract = sandloom_app.state.core.get_service(SECURITY_SERVICE_V1)
     with bind_contract_session(test_db), bind_test_uow(test_db):
         assert (
@@ -342,10 +344,11 @@ async def test_appointing_needs_a_user_and_a_reason(
             )
             is False
         )
-        with pytest.raises(Exception, match="reason and operator"):
+        with pytest.raises(ContractCallError, match="reason and operator") as info:
             await contract.appoint_platform_admin(
                 test_user.id, " ", "alice", "op-admin-5"
             )
+        assert info.value.status_code == 422
 
 
 # ---------------------------------------- the two-step console sign-in signal --
