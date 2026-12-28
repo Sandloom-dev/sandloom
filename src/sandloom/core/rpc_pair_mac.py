@@ -34,12 +34,13 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import heapq
 import hmac
 import json
 import re
 import struct
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -539,31 +540,54 @@ class ReplayGuard:
     fails closed) instead of forgetting a nonce that could still be replayed.
     """
 
+    _SWEEP_BUDGET = 256
+
     def __init__(self, max_entries: int, per_caller: int | None = None) -> None:
         self.max_entries = max_entries
         self.per_caller = per_caller or max_entries
         self._seen: dict[str, int] = {}
         self._buckets: dict[int, list[str]] = {}
+        self._expiries: list[int] = []
         self._per_caller: dict[str, int] = {}
         self._swept = 0
 
     def __len__(self) -> int:
         return len(self._seen)
 
-    def _sweep(self, now_s: int) -> None:
-        if now_s <= self._swept:
+    def _evict_expired(self, key: str, second: int) -> None:
+        if self._seen.get(key) != second:
             return
+        del self._seen[key]
+        owner = key.partition("\x00")[0]
+        left = self._per_caller.get(owner, 1) - 1
+        if left > 0:
+            self._per_caller[owner] = left
+        else:
+            self._per_caller.pop(owner, None)
+
+    def _sweep(
+        self,
+        now_s: int,
+        *,
+        budget: int | None = _SWEEP_BUDGET,
+        stop_when: Callable[[], bool] | None = None,
+    ) -> None:
+        if budget is not None and now_s <= self._swept:
+            return
+        swept = 0
+        while self._expiries and self._expiries[0] < now_s:
+            second = self._expiries[0]
+            bucket = self._buckets.get(second)
+            while bucket:
+                if (budget is not None and swept >= budget) or (
+                    stop_when is not None and stop_when()
+                ):
+                    return
+                swept += 1
+                self._evict_expired(bucket.pop(), second)
+            self._buckets.pop(second, None)
+            heapq.heappop(self._expiries)
         self._swept = now_s
-        for second in [b for b in self._buckets if b < now_s]:
-            for key in self._buckets.pop(second):
-                if self._seen.get(key) == second:
-                    del self._seen[key]
-                    owner = key.partition("\x00")[0]
-                    left = self._per_caller.get(owner, 1) - 1
-                    if left > 0:
-                        self._per_caller[owner] = left
-                    else:
-                        self._per_caller.pop(owner, None)
 
     def add(self, caller: str, nonce: str, ttl: int, now: float | None = None) -> str:
         """``"ok"`` (first sight), ``"replay"``, ``"full"`` (the table) or
@@ -572,18 +596,43 @@ class ReplayGuard:
         now_s = int(time.time() if now is None else now)
         self._sweep(now_s)
         key = f"{caller}\x00{nonce}"  # one str per entry (memory)
-        expiry = self._seen.get(key)
-        if expiry is not None and expiry >= now_s:
-            return "replay"
-        if len(self._seen) >= self.max_entries:
-            return "full"
-        held = self._per_caller.get(caller, 0)
-        if held >= self.per_caller:
-            return "quota"
+        old_expiry = self._seen.get(key)
+        if old_expiry is not None:
+            if old_expiry >= now_s:
+                return "replay"
+            # Expired entry not yet swept: replace in place so caller/table
+            # counts stay exact (the stale bucket entry becomes a no-op).
+            held_delta = 0
+        else:
+            held_delta = 1
+            if len(self._seen) >= self.max_entries:
+                self._sweep(
+                    now_s,
+                    budget=None,
+                    stop_when=lambda: len(self._seen) < self.max_entries,
+                )
+                if len(self._seen) >= self.max_entries:
+                    return "full"
+            held = self._per_caller.get(caller, 0)
+            if held >= self.per_caller:
+                self._sweep(
+                    now_s,
+                    budget=None,
+                    stop_when=lambda: self._per_caller.get(caller, 0) < self.per_caller,
+                )
+                held = self._per_caller.get(caller, 0)
+                if held >= self.per_caller:
+                    return "quota"
         expiry = now_s + ttl
         self._seen[key] = expiry
-        self._per_caller[caller] = held + 1
-        self._buckets.setdefault(expiry, []).append(key)
+        if held_delta:
+            self._per_caller[caller] = held + 1
+        bucket = self._buckets.get(expiry)
+        if bucket is None:
+            self._buckets[expiry] = [key]
+            heapq.heappush(self._expiries, expiry)
+        else:
+            bucket.append(key)
         return "ok"
 
 

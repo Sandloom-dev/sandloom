@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -31,9 +32,27 @@ from sandloom_redis.eventbus.streams_transport_base import (
     _is_nogroup,
     _mapped,
     _PendingEntry,
+    _redis_exceptions,
     _reraise_unless_absent,
     _stream_id_key,
 )
+
+_RENEW_PENDING_LUA = """
+local group, owner = ARGV[1], ARGV[2]
+local lost = 0
+for i=3,#ARGV do
+  local p = redis.call('XPENDING', KEYS[1], group, ARGV[i], ARGV[i], 1)
+  if #p > 0 and p[1][2] == owner then
+    redis.call('XCLAIM', KEYS[1], group, owner, 0, ARGV[i], 'JUSTID')
+  else
+    lost = lost + 1
+  end
+end
+return lost
+"""
+_RENEW_PENDING_SHA = hashlib.sha1(  # Redis EVALSHA key, not security
+    _RENEW_PENDING_LUA.encode("utf-8"), usedforsecurity=False
+).hexdigest()
 
 logger = logging.getLogger("sandloom.core.eventing.transport")
 
@@ -440,16 +459,19 @@ class _StreamsConsume(_StreamsGroups):
         """
         deliveries: list[Delivery] = []
         next_due_ms: int | None = None
+        exhausted: list[_PendingEntry] = []
+        due: list[tuple[_PendingEntry, int]] = []
+        dead_letter_by_count = self.dead_letters_by_count(stream, group)
         for entry in pending:
             delay = self._retry_delay(entry.times)
             backing_off = entry.idle_ms < delay
             if (
                 entry.times >= self._max_deliveries
                 and not backing_off
-                and self.dead_letters_by_count(stream, group)
+                and dead_letter_by_count
             ):
                 # Delivered the full budget and not in flight: poison.
-                await self._dead_letter_exhausted(client, key, stream, group, entry)
+                exhausted.append(entry)
                 continue
             if entry.consumer != consumer:
                 continue  # another live consumer's in-flight entry
@@ -457,30 +479,117 @@ class _StreamsConsume(_StreamsGroups):
                 wait = delay - entry.idle_ms
                 next_due_ms = wait if next_due_ms is None else min(next_due_ms, wait)
                 continue
-            if len(deliveries) >= count:
-                continue
-            # Atomic, backoff-respecting redelivery: XCLAIM only succeeds if the
-            # entry is still idle >= delay (another replica cannot double-take
-            # it) and bumps its delivery counter (a real handler attempt).
-            claimed = await client.xclaim(
-                key, group, consumer, min_idle_time=delay, message_ids=[entry.msg_id]
+            due.append((entry, delay))
+
+        if exhausted:
+            await self._dead_letter_exhausted_batch(
+                client, key, stream, group, exhausted
             )
-            if claimed:
-                self._track(stream, group, consumer, (str(m) for m, _f in claimed))
-            for msg_id, fields in claimed or []:
-                msg_id = str(msg_id)
+
+        idx = 0
+        while idx < len(due) and len(deliveries) < count:
+            remaining = count - len(deliveries)
+            batch = due[idx : idx + remaining]
+            idx += len(batch)
+            claimed_items = await self._claim_due_batch(
+                client, key, stream, group, consumer, batch
+            )
+            for msg_id, fields, times in claimed_items:
                 delivery = await self._decode_entry(
-                    client, stream, group, msg_id, fields, entry.times + 1
+                    client, stream, group, msg_id, fields, times + 1
                 )
                 if delivery is not None:
                     deliveries.append(delivery)
         return deliveries, next_due_ms
+
+    async def _dead_letter_exhausted_batch(
+        self,
+        client: Any,
+        key: str,
+        stream: str,
+        group: str,
+        exhausted: list[_PendingEntry],
+    ) -> None:
+        """Read and dead-letter exhausted poison entries, pipelining ``XRANGE``."""
+        if len(exhausted) == 1:
+            await self._dead_letter_exhausted(client, key, stream, group, exhausted[0])
+            return
+        async with client.pipeline(transaction=False) as pipe:
+            for entry in exhausted:
+                pipe.xrange(key, min=entry.msg_id, max=entry.msg_id, count=1)
+            frame_batches = await pipe.execute()
+        for entry, frames in zip(exhausted, frame_batches, strict=True):
+            await self._dead_letter_exhausted_frames(
+                client, stream, group, entry, frames
+            )
+
+    async def _claim_due_batch(
+        self,
+        client: Any,
+        key: str,
+        stream: str,
+        group: str,
+        consumer: str,
+        batch: list[tuple[_PendingEntry, int]],
+    ) -> list[tuple[str, Any, int]]:
+        """Claim ``batch`` grouped by ``delay`` in one round trip.
+
+        ``XCLAIM`` checks ``min_idle_time`` atomically per message id on Redis,
+        so grouping by exact delay preserves backoff atomicity across replicas.
+        """
+        by_delay: dict[int, list[_PendingEntry]] = {}
+        for entry, delay in batch:
+            by_delay.setdefault(delay, []).append(entry)
+        if len(by_delay) == 1:
+            ((delay, entries),) = by_delay.items()
+            responses: list[Any] = [
+                await client.xclaim(
+                    key,
+                    group,
+                    consumer,
+                    min_idle_time=delay,
+                    message_ids=[e.msg_id for e in entries],
+                )
+            ]
+        else:
+            async with client.pipeline(transaction=False) as pipe:
+                for delay, entries in by_delay.items():
+                    pipe.xclaim(
+                        key,
+                        group,
+                        consumer,
+                        min_idle_time=delay,
+                        message_ids=[e.msg_id for e in entries],
+                    )
+                responses = await pipe.execute()
+        claimed_items: list[tuple[str, Any, int]] = []
+        for entries, claimed in zip(by_delay.values(), responses, strict=True):
+            if not claimed:
+                continue
+            times_by_id = {e.msg_id: e.times for e in entries}
+            default_times = entries[0].times
+            self._track(stream, group, consumer, (str(m) for m, _f in claimed))
+            for msg_id, fields in claimed:
+                mid = str(msg_id)
+                claimed_items.append((mid, fields, times_by_id.get(mid, default_times)))
+        return claimed_items
 
     async def _dead_letter_exhausted(
         self, client: Any, key: str, stream: str, group: str, entry: _PendingEntry
     ) -> None:
         """Move an entry that used its whole delivery budget to the DLQ."""
         frames = await client.xrange(key, min=entry.msg_id, max=entry.msg_id, count=1)
+        await self._dead_letter_exhausted_frames(client, stream, group, entry, frames)
+
+    async def _dead_letter_exhausted_frames(
+        self,
+        client: Any,
+        stream: str,
+        group: str,
+        entry: _PendingEntry,
+        frames: Any,
+    ) -> None:
+        """Process already-fetched ``XRANGE`` frames for an exhausted entry."""
         raw: str | None = None
         if frames:
             fields = frames[0][1]
@@ -575,29 +684,15 @@ class _StreamsConsume(_StreamsGroups):
         """
         if not deliveries:
             return
-        script = """
-local group, owner = ARGV[1], ARGV[2]
-local lost = 0
-for i=3,#ARGV do
-  local p = redis.call('XPENDING', KEYS[1], group, ARGV[i], ARGV[i], 1)
-  if #p > 0 and p[1][2] == owner then
-    redis.call('XCLAIM', KEYS[1], group, owner, 0, ARGV[i], 'JUSTID')
-  else
-    lost = lost + 1
-  end
-end
-return lost
-"""
         client = await self._client()
         first = deliveries[0]
-        lost = await client.eval(
-            script,
-            1,
-            self.key(first.stream),
-            first.group,
-            consumer,
-            *(delivery.id for delivery in deliveries),
-        )
+        key = self.key(first.stream)
+        args = (first.group, consumer, *(delivery.id for delivery in deliveries))
+        try:
+            lost = await client.evalsha(_RENEW_PENDING_SHA, 1, key, *args)
+        except _redis_exceptions().NoScriptError:
+            await client.script_load(_RENEW_PENDING_LUA)
+            lost = await client.evalsha(_RENEW_PENDING_SHA, 1, key, *args)
         if lost:
             raise RuntimeError("Streams delivery lease lost; aborting active handler")
 

@@ -10,6 +10,7 @@ from dataclasses import replace
 from typing import (
     Any,
 )
+from weakref import WeakKeyDictionary
 
 from prometheus_client import Counter, Gauge
 
@@ -55,6 +56,11 @@ def _channel_base(channel: str) -> str | None:
     """``billing.paid.v2`` -> ``billing.paid`` (``None`` if unversioned)."""
     match = _VERSION_SUFFIX_RE.match(channel)
     return match.group("base") if match else None
+
+
+_CONSUMERS_CACHE: WeakKeyDictionary[Any, tuple[float, list[ConsumerInfo]]] = (
+    WeakKeyDictionary()
+)
 
 
 class _StreamsInventory(BaseEventBus):
@@ -107,7 +113,7 @@ class _StreamsInventory(BaseEventBus):
         now = time.monotonic()
         window = self._AUDIENCE_CHECK_SECONDS
         try:
-            consumers = await self._transport.list_consumers()
+            consumers = await self._list_consumers_cached(now, window)
         except Exception:  # noqa: BLE001 - diagnostics only
             return
         if not consumers:
@@ -144,20 +150,47 @@ class _StreamsInventory(BaseEventBus):
                 stream,
             )
 
+    async def _list_consumers_cached(
+        self, now: float, window: float
+    ) -> list[ConsumerInfo]:
+        """Process-wide 60s snapshot of ``list_consumers()`` per transport."""
+        transport = self._transport
+        try:
+            cached = _CONSUMERS_CACHE.get(transport)
+        except TypeError:
+            return list(await transport.list_consumers())
+        if cached is not None and now - cached[0] < window:
+            return cached[1]
+        consumers = list(await transport.list_consumers())
+        _CONSUMERS_CACHE[transport] = (now, consumers)
+        return consumers
+
     def group_stats(self, channel: str, group: str) -> dict[str, Any] | None:
         """Last observed lag / pending of a local subscription's group."""
         stats = self._group_stats.get((channel, group))
         return dict(stats) if stats is not None else None
 
-    async def _observe_oldest_age(self, channel: str, group: str) -> None:
-        """Refresh the group's oldest-unacked age (one extra command / beat)."""
+    async def _observe_oldest_age(
+        self, channel: str, group: str, group_info: GroupInfo | None = None
+    ) -> None:
+        """Refresh the group's oldest-unacked age.
+
+        When the already-fetched ``GroupInfo`` shows both ``pending == 0`` and
+        ``lag == 0``, the age is known to be ``0.0`` without calling the
+        transport. (Eliminating the duplicate ``XINFO GROUPS`` on non-idle
+        groups requires an optional ``group_info`` parameter on
+        ``EventTransport.oldest_unacked_age_seconds``.)
+        """
         if "inspection" not in self._features:
             return
-        try:
-            age = await self._transport.oldest_unacked_age_seconds(channel, group)
-        except Exception:  # diagnostics only
-            logger.debug("oldest-unacked age probe failed", exc_info=True)
-            return
+        if group_info is not None and group_info.pending == 0 and group_info.lag == 0:
+            age: float | None = 0.0
+        else:
+            try:
+                age = await self._transport.oldest_unacked_age_seconds(channel, group)
+            except Exception:  # diagnostics only
+                logger.debug("oldest-unacked age probe failed", exc_info=True)
+                return
         if age is not None:
             _GAUGE_GROUP_OLDEST_AGE.labels(stream=channel, group=group).set(age)
             stats = self._group_stats.get((channel, group))
@@ -191,7 +224,7 @@ class _StreamsInventory(BaseEventBus):
                 _GAUGE_GROUP_LAG.labels(stream=channel, group=group).set(lag)
             if pending is not None:
                 _GAUGE_GROUP_PENDING.labels(stream=channel, group=group).set(pending)
-            await self._observe_oldest_age(channel, group)
+            await self._observe_oldest_age(channel, group, item)
             if info is not None and item.last_delivered_id:
                 info = replace(info, last_delivered_id=item.last_delivered_id)
                 self._inventory_info[(channel, group)] = info
