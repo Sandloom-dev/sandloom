@@ -395,6 +395,38 @@ def test_c033_reads_a_hand_written_descriptor(tmp_path: Path) -> None:
     assert "taskqueue" in message
 
 
+def test_c033_scans_tasks_package_submodules(tmp_path: Path) -> None:
+    directory = tmp_path / "pkgmod"
+    (directory / "tasks").mkdir(parents=True)
+    init = directory / "__init__.py"
+    init.write_text('register = define_module(__name__, capabilities=["taskqueue"])\n')
+    tasks_init = directory / "tasks" / "__init__.py"
+    tasks_init.write_text("")
+    jobs = directory / "tasks" / "jobs.py"
+    jobs.write_text(_TASK + _HOOK)
+    ((path, message),) = find_undeclared_capabilities(
+        directory, [init, tasks_init, jobs]
+    )
+    assert path == jobs
+    assert "feature 'periodic'" in message
+
+
+def test_c033_reports_aliased_task_import_in_tasks_submodule(tmp_path: Path) -> None:
+    directory = tmp_path / "aliasmod"
+    (directory / "tasks").mkdir(parents=True)
+    init = directory / "__init__.py"
+    init.write_text('register = define_module(__name__, capabilities=["taskqueue"])\n')
+    tasks_init = directory / "tasks" / "__init__.py"
+    tasks_init.write_text("")
+    jobs = directory / "tasks" / "jobs.py"
+    jobs.write_text("from sandloom.sdk.tasks import periodic as p\n")
+    ((path, message),) = find_undeclared_capabilities(
+        directory, [init, tasks_init, jobs]
+    )
+    assert path == jobs
+    assert "periodic as p" in message
+
+
 def test_c033_is_a_catalogued_check_rule() -> None:
     from sandloom.core import error_codes
     from sandloom.core.archcheck.runner import RULES

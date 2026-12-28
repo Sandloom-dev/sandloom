@@ -700,6 +700,7 @@ def _load_entry_points(core: CoreFacade, summary: ModuleLoadSummary) -> None:  #
                 if desc and any(d.name == desc.name for d in summary.loaded):
                     raise _DuplicateModule(desc.name)
                 if desc:
+                    _merge_saga_requirements(desc, api)
                     # Entry points load after the explicit list: nothing is
                     # pending, so a dependency either loaded, failed or is
                     # absent from this process.
