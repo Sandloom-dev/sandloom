@@ -7,9 +7,11 @@ runs in a child process: importing it seeds environment variables.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -25,15 +27,18 @@ pytest.importorskip(
 REPO = Path(__file__).resolve().parents[2]
 PAGE = "reference/configuration.md"
 
-_RENDER = (
-    "import sys; sys.path.insert(0, 'tools/docs'); "
-    "import gen_config_reference as g; "
-    f"sys.stdout.write(g.render_pages()[{PAGE!r}])"
+_CATEGORY_PROBES = (
+    "NO_RULE_PLACES_THIS",
+    "RPC_TRANSPORT",
+    "CONTRACT_DB_POOL_SIZE",
 )
-_CATEGORY = (
-    "import sys; sys.path.insert(0, 'tools/docs'); "
+_BATCH = (
+    "import json, sys; sys.path.insert(0, 'tools/docs'); "
     "import gen_config_reference as g; "
-    "sys.stdout.write(g._category(sys.argv[1]))"
+    "sys.stdout.write(json.dumps({"
+    f"'page': g.render_pages()[{PAGE!r}], "
+    f"'categories': {{k: g._category(k) for k in {_CATEGORY_PROBES!r}}}"
+    "}))"
 )
 
 
@@ -50,8 +55,15 @@ def _run(code: str, *args: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def page() -> str:
-    return _run(_RENDER)
+def generated() -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(_run(_BATCH))
+    return data
+
+
+@pytest.fixture(scope="module")
+def page(generated: dict[str, Any]) -> str:
+    rendered: str = generated["page"]
+    return rendered
 
 
 def test_the_committed_page_is_what_the_generator_writes(page: str) -> None:
@@ -65,11 +77,14 @@ def test_no_setting_is_left_under_other(page: str) -> None:
     assert "\n## Other\n" not in page, "place the new setting in gen_config_reference"
 
 
-def test_a_setting_no_rule_places_stays_under_other() -> None:
+def test_a_setting_no_rule_places_stays_under_other(
+    generated: dict[str, Any],
+) -> None:
     """The check above bites: an unplaced name does land in ``Other``."""
-    assert _run(_CATEGORY, "NO_RULE_PLACES_THIS") == "Other"
-    assert _run(_CATEGORY, "RPC_TRANSPORT") == "Service Registry & RPC"
-    assert _run(_CATEGORY, "CONTRACT_DB_POOL_SIZE") == "Database"
+    categories: dict[str, str] = generated["categories"]
+    assert categories["NO_RULE_PLACES_THIS"] == "Other"
+    assert categories["RPC_TRANSPORT"] == "Service Registry & RPC"
+    assert categories["CONTRACT_DB_POOL_SIZE"] == "Database"
 
 
 def test_types_read_as_values_not_as_python_reprs(page: str) -> None:

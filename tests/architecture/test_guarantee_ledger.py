@@ -22,15 +22,22 @@ enforcing tests passing: ``uv run pytest -m guarantees`` with the paths of
 
 from __future__ import annotations
 
+import ast
 import copy
+import functools
 import importlib.util
 import shutil
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _repo_scan as repo_scan
 
 BACKEND = Path(__file__).resolve().parents[2]
 SCRIPT = BACKEND / "tools" / "checks" / "guarantees.py"
@@ -46,6 +53,128 @@ def _load_module() -> ModuleType:
 
 
 ledger_mod = _load_module()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cache_immutable_ledger_lookups() -> Iterator[None]:
+    """Cache read-only repo lookups across the ~17 ``check()`` calls in this module.
+
+    Paths outside ``ledger_mod.REPO`` (such as mutated ADR copies in ``tmp_path``)
+    always bypass the heading cache, and all monkeypatches are restored on teardown.
+    """
+    saved = {
+        name: getattr(ledger_mod, name)
+        for name in (
+            "load",
+            "render_pages",
+            "_module_tree",
+            "_top_level_names",
+            "nodeid_problem",
+            "headings",
+            "all_headings",
+            "_source_problems",
+            "known_rules",
+            "known_import_contracts",
+            "capability_features",
+            "capability_operations",
+            "capability_instances",
+        )
+    }
+    orig_load = saved["load"]
+    orig_render_pages = saved["render_pages"]
+    orig_top_level_names = saved["_top_level_names"]
+    orig_nodeid_problem = saved["nodeid_problem"]
+    orig_headings = saved["headings"]
+    orig_all_headings = saved["all_headings"]
+    repo_root = ledger_mod.REPO
+
+    @functools.cache
+    def _default_ledger() -> Any:
+        return orig_load(ledger_mod.LEDGER)
+
+    def _cached_load(path: Path = ledger_mod.LEDGER) -> Any:
+        if path == ledger_mod.LEDGER:
+            return _default_ledger()
+        return orig_load(path)
+
+    @functools.cache
+    def _default_pages() -> dict[Path, str]:
+        return orig_render_pages(_default_ledger())  # type: ignore[no-any-return]
+
+    def _cached_render_pages(ledger: Any = None) -> dict[Path, str]:
+        if ledger is None:
+            return _default_pages()
+        return orig_render_pages(ledger)  # type: ignore[no-any-return]
+
+    top_names_by_tree: dict[int, dict[str, ast.AST]] = {}
+
+    def _cached_module_tree(path: Path) -> ast.Module:
+        return cast(ast.Module, repo_scan.parse(path))
+
+    def _cached_top_level_names(tree: ast.Module) -> dict[str, ast.AST]:
+        key = id(tree)
+        if key not in top_names_by_tree:
+            top_names_by_tree[key] = orig_top_level_names(tree)
+        return top_names_by_tree[key]
+
+    @functools.lru_cache(maxsize=4096)
+    def _cached_nodeid_problem(nodeid: str) -> str | None:
+        return orig_nodeid_problem(nodeid)  # type: ignore[no-any-return]
+
+    @functools.lru_cache(maxsize=256)
+    def _repo_headings(path: Path, levels: tuple[int, ...]) -> list[str]:
+        return orig_headings(path, levels=levels)  # type: ignore[no-any-return]
+
+    def _cached_headings(path: Path, levels: tuple[int, ...] = (2, 3)) -> list[str]:
+        if path.is_relative_to(repo_root):
+            return _repo_headings(path, levels)
+        return orig_headings(path, levels=levels)  # type: ignore[no-any-return]
+
+    @functools.lru_cache(maxsize=256)
+    def _repo_all_headings(path: Path) -> frozenset[str]:
+        return frozenset(_repo_headings(path, (1, 2, 3, 4, 5, 6)))
+
+    def _cached_all_headings(path: Path) -> set[str] | frozenset[str]:
+        if path.is_relative_to(repo_root):
+            return _repo_all_headings(path)
+        return orig_all_headings(path)  # type: ignore[no-any-return]
+
+    @functools.lru_cache(maxsize=2048)
+    def _source_error_suffix(source: str) -> str | None:
+        rel, _, heading = source.partition("#")
+        path = repo_root / rel
+        if not path.is_file():
+            return f"source file {rel} does not exist"
+        if (
+            heading
+            and path.parent == ledger_mod.ADR_DIR
+            and heading not in _cached_all_headings(path)
+        ):
+            return f"source heading {heading!r} not found in {rel}"
+        return None
+
+    def _cached_source_problems(where: str, source: str) -> list[str]:
+        err = _source_error_suffix(source)
+        return [] if err is None else [f"{where}: {err}"]
+
+    ledger_mod.load = _cached_load  # type: ignore[attr-defined]
+    ledger_mod.render_pages = _cached_render_pages  # type: ignore[attr-defined]
+    ledger_mod._module_tree = _cached_module_tree  # type: ignore[attr-defined]
+    ledger_mod._top_level_names = _cached_top_level_names  # type: ignore[attr-defined]
+    ledger_mod.nodeid_problem = _cached_nodeid_problem  # type: ignore[attr-defined]
+    ledger_mod.headings = _cached_headings  # type: ignore[attr-defined]
+    ledger_mod.all_headings = _cached_all_headings  # type: ignore[attr-defined]
+    ledger_mod._source_problems = _cached_source_problems  # type: ignore[attr-defined]
+    ledger_mod.known_rules = functools.cache(saved["known_rules"])  # type: ignore[attr-defined]
+    ledger_mod.known_import_contracts = functools.cache(saved["known_import_contracts"])  # type: ignore[attr-defined]
+    ledger_mod.capability_features = functools.cache(saved["capability_features"])  # type: ignore[attr-defined]
+    ledger_mod.capability_operations = functools.cache(saved["capability_operations"])  # type: ignore[attr-defined]
+    ledger_mod.capability_instances = functools.cache(saved["capability_instances"])  # type: ignore[attr-defined]
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(ledger_mod, name, value)
 
 
 @pytest.fixture(scope="module")
