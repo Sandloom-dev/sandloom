@@ -34,6 +34,7 @@ from tests.sdk._generators_helpers import (
     isolate_probe_app,
     provider_app,
     run,
+    run_generate,
     set_redis_free_infra_env,
     snapshot,
 )
@@ -293,12 +294,12 @@ def test_the_scaffold_ignores_a_machine_that_says_single_tenant(
     monkeypatch.delenv("SINGLE_TENANT_ID", raising=False)
     plain = tmp_path / "plain"
     plain.mkdir()
-    reference = app(plain, everything=False)
+    reference = app(plain, everything=False, fresh=True)
     _cli(reference, "module", "board")
     _cli(reference, "event", "notes", "NoteShared")
     says = tmp_path / "says"
     says.mkdir()
-    root = app(says, everything=False)
+    root = app(says, everything=False, fresh=True)
     _says_single_everywhere(root, monkeypatch)
     assert add.layout(root).tenant_scoped
     _cli(root, "module", "board")
@@ -324,7 +325,7 @@ def test_the_sample_module_of_a_new_app_is_tenant_scoped_on_any_machine(
     same generator: it never follows the environment either."""
     monkeypatch.setenv("TENANCY_MODE", "single")
     monkeypatch.setenv("SINGLE_TENANT_ID", "00000000-0000-0000-0000-000000000001")
-    root = app(tmp_path, everything=False)
+    root = app(tmp_path, everything=False, fresh=True)
     files = _files(root / "probe" / "modules" / "notes")
     assert "class NotesItem(TenantScoped, Base):" in files["models/item.py"]
     assert "tenant_id" in files["events.py"]
@@ -476,7 +477,7 @@ def test_sandloom_add_with_no_tenant_generates_and_checks_clean(
     exported = root / "probe" / "shared" / "events" / "board.item.archived.v1.json"
     schema = json.loads(exported.read_text(encoding="utf-8"))
     assert list(schema["properties"]) == ["item_id"]
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 0, output
 
 
@@ -500,7 +501,7 @@ def test_sandloom_add_module_takes_entity_empty_and_settings(tmp_path: Path) -> 
         == 1
     )
     assert not (modules / "both").exists()
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 0, output
 
 
@@ -584,7 +585,7 @@ def test_generate_warns_about_a_consumer_view_its_producer_no_longer_matches(
     """``sandloom generate`` reports SANDLOOM-C025 as a warning (exit 0); only
     ``sandloom check`` fails on it."""
     root = app(tmp_path)
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert "C025" not in output  # a view that matches says nothing
     consumers = root / "probe" / "modules" / "stats" / "consumers.py"
@@ -593,11 +594,11 @@ def test_generate_warns_about_a_consumer_view_its_producer_no_longer_matches(
     consumers.write_text(
         source.replace("    tenant_id: UUID\n", "    tenant_id: UUID\n    ghost: str\n")
     )
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output  # a warning, never a failure
     assert "warning:" in output and "SANDLOOM-C025" in output, output
     assert "ghost" in output and "stats/consumers.py" in output, output
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert "C025" not in output  # --check writes nothing and leaves it to the check
     rules = load_rules(root / "architecture_rules.yml")
     failing = run_checks(rules, only=["event-view-compat"])
