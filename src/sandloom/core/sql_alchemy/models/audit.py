@@ -15,6 +15,7 @@ from sqlalchemy import JSON, Index, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sandloom.core.sql_alchemy.base import Base
+from sandloom.core.sql_alchemy.portable import prefix_index
 
 
 def _utc_naive_now() -> datetime:  # pragma: no cover - trivial
@@ -25,11 +26,7 @@ class AuditLogEntry(Base):
     __tablename__ = "audit_log"
     __table_args__ = (
         Index("ix_audit_log_occurred_at_id", "occurred_at", "id"),
-        Index(
-            "ix_audit_log_action_pattern",
-            "action",
-            postgresql_ops={"action": "varchar_pattern_ops"},
-        ).ddl_if(dialect="postgresql"),
+        prefix_index("ix_audit_log_action_pattern", "action"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=uuid.uuid4)

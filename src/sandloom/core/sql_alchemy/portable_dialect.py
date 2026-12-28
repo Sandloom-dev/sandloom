@@ -48,9 +48,11 @@ SQL_DIALECTS_GROUP = "sandloom.sql_dialects"
 PARTIAL_WHERE = "sandloom.partial_where"
 RENDERED_ON = "sandloom.rendered_on"
 #: The form that made an index whose options come from the renderer's
-#: ``<form>_options`` (``"fulltext_index"``, ``"search_index"``); a partial
-#: index is known by its condition.
+#: ``<form>_options`` (``"fulltext_index"``, ``"prefix_index"``,
+#: ``"search_index"``); a partial index is known by its condition.
 INDEX_FORM = "sandloom.index_form"
+#: Column names passed to a renderer's ``prefix_index_options``.
+PREFIX_COLUMNS = "sandloom.prefix_columns"
 
 
 class UnsupportedSqlForm(NotImplementedError):
@@ -514,6 +516,10 @@ def _apply_options(index: Index, renderers: dict[str, SqlDialect]) -> None:
             continue
         if where is not None:
             options = renderer.partial_index_options(where)
+        elif form == "prefix_index":
+            member = getattr(renderer, "prefix_index_options", None)
+            cols = index.info.get(PREFIX_COLUMNS, ())
+            options = None if member is None else member(cols)
         elif form is not None:
             member = getattr(renderer, f"{form}_options", None)
             options = None if member is None else member()

@@ -59,7 +59,6 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
-from sqlalchemy.exc import SQLAlchemyError
 
 import sandloom.core.observability.metrics as _metrics
 import sandloom.core.observability.request_context as _request_context
@@ -697,26 +696,32 @@ class _Transition:
         )
 
     async def _claim_lease(self) -> bool:
-        """Claim ``row`` for one unlocked command step and COMMIT immediately
-        so ``FOR UPDATE`` and the pooled DB connection are released before I/O.
+        """Claim ``row`` for one unlocked command step in a short Unit of Work.
+
+        Releases ``FOR UPDATE`` and the caller's DB connection before claiming
+        the lease so the lease write commits through :class:`UnitOfWorkContract`
+        rather than a direct ``session.commit()`` and no row lock is held
+        across durable-marker or step I/O.
         """
         row = self.row
         token = uuid.uuid4()
         until = self.now + timedelta(seconds=claim_lease_seconds(self.settings))
-        claimed = await _store.claim_instance_lease(
-            self.session,
-            row.id,
-            expected_version=self.expected_version,
-            claim_token=token,
-            claimed_until=until,
-            now=self.now,
-        )
+        # Release the caller's read/FOR UPDATE lock before opening the lease UoW.
+        await self.session.rollback()
+        async with db_session(self.reg.database) as lease_session:
+            claimed = await _store.claim_instance_lease(
+                lease_session,
+                row.id,
+                expected_version=self.expected_version,
+                claim_token=token,
+                claimed_until=until,
+                now=self.now,
+            )
         if not claimed:
             return False
         row.claimed_until = until
         row.claim_token = token
         self.claim_token = token
-        await self.session.commit()
         return True
 
     async def _reacquire_lease(self) -> bool:
@@ -761,7 +766,7 @@ class _Transition:
                 await _store.release_instance_lease(
                     release_session, self.row.id, claim_token=token
                 )
-        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError):
+        except _store.LEASE_RELEASE_ERRORS:
             logger.warning(
                 "failed to release saga lease after error; it will expire",
                 extra={

@@ -36,6 +36,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sandloom.core.sql_alchemy.models.saga import (
@@ -56,6 +57,14 @@ STEPS = cast(Table, SagaStepRecord.__table__)
 
 #: Terminal statuses the retention purge removes (``parked`` never).
 PURGEABLE_STATUSES = ("completed", "compensated")
+
+#: Exceptions caught on best-effort lease release.
+LEASE_RELEASE_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    SQLAlchemyError,
+    OSError,
+    RuntimeError,
+    TimeoutError,
+)
 
 
 class _Tenants(enum.Enum):

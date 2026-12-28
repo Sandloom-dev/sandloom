@@ -26,6 +26,7 @@ from sqlalchemy.sql.elements import ColumnClause
 from sandloom.core.sql_alchemy.portable_dialect import (
     INDEX_FORM,
     PARTIAL_WHERE,
+    PREFIX_COLUMNS,
     ArrayInsert,
     ConflictInsert,
     LockKey,
@@ -137,6 +138,25 @@ def _compile_search_operand(
     if sql is None:
         raise UnsupportedSqlForm("search_index", dialect)
     return sql
+
+
+def _creates_prefix_index(*_args: Any, dialect: Dialect, **_kw: Any) -> bool:
+    renderer = sql_dialect(dialect.name)
+    member = getattr(renderer, "prefix_index_options", None)
+    return member is not None and member(()) is not None
+
+
+def prefix_index(name: str, *columns: str) -> Index:
+    """An index serving left-anchored ``LIKE 'prefix%'`` scans.
+
+    Created only on databases whose renderer declares ``prefix_index_options``
+    (PostgreSQL: ``varchar_pattern_ops`` so prefix scans use the index on
+    non-C locales); skipped elsewhere (SQLite skips it via ``ddl_if``).
+    """
+    index = Index(name, *columns).ddl_if(callable_=_creates_prefix_index)
+    index.info[INDEX_FORM] = "prefix_index"
+    index.info[PREFIX_COLUMNS] = tuple(columns)
+    return _track(index)
 
 
 def _creates_search_index(*_args: Any, dialect: Dialect, **_kw: Any) -> bool:
