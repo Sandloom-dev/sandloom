@@ -1339,9 +1339,9 @@ jobs:
           log_dir="${{ runner.temp }}/example-sqlite-logs"
           mkdir -p "$log_dir"
           run_example() {
-            local app="$1" cache_db="$2" broker_db="$3"
+            local app="$1" slot="$2" cache_db="$3" broker_db="$4"
             (cd "examples/$app" && \
-              SANDLOOM_TEST_OWNER="ci-second-db-example-$app" \
+              SANDLOOM_TEST_OWNER="ci-second-db-slot-${slot}" \
               SANDLOOM_TEST_DATABASE_URL="sqlite+aiosqlite:///${{ runner.temp }}/sandloom-sqlite/${app}_test.db" \
               SANDLOOM_TEST_CACHE_URL="redis://127.0.0.1:6380/${cache_db}" \
               SANDLOOM_TEST_BROKER_URL="redis://127.0.0.1:6380/${broker_db}" \
@@ -1354,9 +1354,9 @@ jobs:
           run_pair() {
             local a="$1" b="$2"
             local pid_a pid_b rc=0
-            run_example "$a" 81 80 &
+            run_example "$a" a 81 80 &
             pid_a=$!
-            run_example "$b" 161 160 &
+            run_example "$b" b 161 160 &
             pid_b=$!
             wait "$pid_a" || rc=1
             wait "$pid_b" || rc=1
