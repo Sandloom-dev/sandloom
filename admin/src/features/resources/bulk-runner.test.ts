@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it, vi } from 'vitest';
 import { HttpError } from '@/api/client';
 import { bulkRunner } from './bulk-runner';
