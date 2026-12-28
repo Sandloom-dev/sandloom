@@ -119,17 +119,27 @@ async def test_a_lost_subscription_logs_the_type_only(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     bus = BroadcastEventBus(InMemorySchemaRegistry(), broadcast=_FailingSubscribe())
+    logged = asyncio.Event()
+
+    class _SignalHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "lost the subscription" in record.getMessage():
+                logged.set()
+
+    handler = _SignalHandler()
+    logger = logging.getLogger(LOGGER)
+    logger.addHandler(handler)
 
     async def callback(_envelope: EventEnvelope) -> None:
         return None
 
-    with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        await bus.subscribe("core.thing.v1", callback)
-        for _ in range(100):  # the loop logs, then sleeps its backoff
-            if any("lost the subscription" in r.getMessage() for r in caplog.records):
-                break
-            await asyncio.sleep(0.01)
-        await bus.close()
+    try:
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            await bus.subscribe("core.thing.v1", callback)
+            await asyncio.wait_for(logged.wait(), timeout=5.0)
+            await bus.close()
+    finally:
+        logger.removeHandler(handler)
     lost = [r for r in caplog.records if "lost the subscription" in r.getMessage()]
     assert lost, "the lost subscription was not logged"
     _assert_type_only(caplog, "ConnectionError")

@@ -20,9 +20,14 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import ForeignKey, Text, exists, select, update
+from sqlalchemy import ForeignKey, Text, exists, select, text, update
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlalchemy.ext.asyncio import AsyncAttrs, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncAttrs,
+    AsyncEngine,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -76,19 +81,40 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def docs() -> AsyncGenerator[dict[str, Any], None]:
+@pytest_asyncio.fixture(scope="module")
+async def _docs_schema() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL not set")
     engine = create_async_engine(database_url, echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(_Base.metadata.drop_all)
-        await conn.run_sync(_Base.metadata.create_all)
+    try:
+        with unscoped():
+            async with engine.begin() as conn:
+                await conn.run_sync(_Base.metadata.drop_all)
+                await conn.run_sync(_Base.metadata.create_all)
+        yield engine
+    finally:
+        try:
+            with unscoped():
+                async with engine.begin() as conn:
+                    await conn.run_sync(_Base.metadata.drop_all)
+        finally:
+            await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def docs(_docs_schema: AsyncEngine) -> AsyncGenerator[dict[str, Any], None]:
+    tables = list(reversed(_Base.metadata.sorted_tables))
+    with unscoped():
+        async with _docs_schema.begin() as conn:
+            names = ", ".join(
+                conn.dialect.identifier_preparer.quote(t.name) for t in tables
+            )
+            await conn.execute(text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE"))
     tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
     folder = _Folder(name="shared")
     doc_b = _Doc(tenant_id=tenant_b, name="b-secret", folder=folder)
-    sm = async_sessionmaker(engine, expire_on_commit=False)
+    sm = async_sessionmaker(_docs_schema, expire_on_commit=False)
     with unscoped():
         async with sm() as session:
             session.add_all(
@@ -102,9 +128,6 @@ async def docs() -> AsyncGenerator[dict[str, Any], None]:
         "folder_id": folder.id,
         "doc_b_id": doc_b.id,
     }
-    async with engine.begin() as conn:
-        await conn.run_sync(_Base.metadata.drop_all)
-    await engine.dispose()
 
 
 # --------------------------------------------------------------------- M1 ---

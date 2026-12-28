@@ -77,16 +77,22 @@ async def test_poison_consumer_is_dead_lettered_not_swallowed() -> None:
 @pytest.mark.asyncio
 async def test_publisher_timeout_does_not_cancel_long_handler() -> None:
     bus = _bus()
+    started = asyncio.Event()
+    release = asyncio.Event()
     finished = asyncio.Event()
 
     async def slow(_env: Any) -> None:
-        await asyncio.sleep(0.1)
+        started.set()
+        await release.wait()
         finished.set()
 
     await bus.subscribe("core.test.slow.v1", slow)
     # The post-commit dispatcher bounds publish with a short budget; publish
-    # must return promptly and the handler must still run to completion.
-    await asyncio.wait_for(bus.publish_event("core.test.slow.v1", {}), timeout=0.05)
+    # must return promptly while the handler is blocked on ``release``, and the
+    # handler must still run to completion once released.
+    await asyncio.wait_for(bus.publish_event("core.test.slow.v1", {}), timeout=5.0)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     assert not finished.is_set()
-    await bus.drain()
+    release.set()
+    await asyncio.wait_for(bus.drain(), timeout=5.0)
     assert finished.is_set()

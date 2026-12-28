@@ -57,15 +57,20 @@ async def test_hash_pool_is_bounded() -> None:
     active = 0
     peak = 0
     lock = threading.Lock()
+    saturated = threading.Event()
 
     def _work() -> int:
         nonlocal active, peak
         with lock:
             active += 1
             peak = max(peak, active)
-        time.sleep(0.01)
-        with lock:
-            active -= 1
+            if active >= limit:
+                saturated.set()
+        try:
+            saturated.wait(timeout=0.05)
+        finally:
+            with lock:
+                active -= 1
         return 1
 
     results = await asyncio.gather(

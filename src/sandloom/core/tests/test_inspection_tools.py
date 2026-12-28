@@ -10,6 +10,7 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -1101,6 +1102,31 @@ def test_compact_topology_defers_route_policy_to_explicit_detail(
     assert full["processes"][0]["policy"] == {"session": "live"}
 
 
+def _mutate_receipt(receipt: dict[str, Any], mutation: str) -> None:
+    def _set_field(target: dict[str, Any], key: str, value: Any) -> None:
+        target[key] = value
+
+    mutators = {
+        "future": lambda: _set_field(receipt, "schema_version", 999),
+        "boolean_version": lambda: _set_field(receipt, "schema_version", True),
+        "schema": lambda: _set_field(receipt, "schema", "unknown"),
+        "modules": lambda: _set_field(receipt, "modules", []),
+        "basis": lambda: _set_field(receipt["modules"], "module:notes", []),
+        "source": lambda: _set_field(receipt["modules"]["module:notes"], "source", []),
+        "wire": lambda: _set_field(
+            receipt["modules"]["module:notes"], "wire", {"file": 42}
+        ),
+        "digest": lambda: _set_field(
+            receipt["modules"]["module:notes"], "semantic_digest", "invalid"
+        ),
+        "distributions": lambda: _set_field(
+            receipt["modules"]["module:notes"], "distributions", []
+        ),
+        "issues": lambda: _set_field(receipt, "issues", []),
+    }
+    mutators[mutation]()
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -1123,26 +1149,7 @@ def test_invalid_receipt_returns_typed_error_without_verification_or_writes(
 ) -> None:
     path = project.root / RECEIPT
     receipt = json.loads(path.read_text())
-    if mutation == "future":
-        receipt["schema_version"] = 999
-    elif mutation == "boolean_version":
-        receipt["schema_version"] = True
-    elif mutation == "schema":
-        receipt["schema"] = "unknown"
-    elif mutation == "modules":
-        receipt["modules"] = []
-    elif mutation == "basis":
-        receipt["modules"]["module:notes"] = []
-    elif mutation == "source":
-        receipt["modules"]["module:notes"]["source"] = []
-    elif mutation == "wire":
-        receipt["modules"]["module:notes"]["wire"] = {"file": 42}
-    elif mutation == "digest":
-        receipt["modules"]["module:notes"]["semantic_digest"] = "invalid"
-    elif mutation == "distributions":
-        receipt["modules"]["module:notes"]["distributions"] = []
-    else:
-        receipt["issues"] = []
+    _mutate_receipt(receipt, mutation)
     path.write_text(encode(receipt))
     destination = project.root / "existing.json"
     destination.write_text("preserve previous file\n")
@@ -2373,6 +2380,7 @@ def test_project_overview_uses_purposes_and_module_connections(
     }
 
 
+@pytest.mark.subprocess_probe
 def test_graph_piped_to_cat_is_text_without_application_imports(
     project: SimpleNamespace,
 ) -> None:
@@ -2394,12 +2402,21 @@ raise SystemExit(main('graph', []))
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    assert producer.stdout is not None
-    copied = subprocess.run(
-        ["/bin/cat"], stdin=producer.stdout, capture_output=True, timeout=30
-    )
-    producer.stdout.close()
-    _, err = producer.communicate(timeout=30)
+    try:
+        assert producer.stdout is not None
+        copied = subprocess.run(
+            ["/bin/cat"], stdin=producer.stdout, capture_output=True, timeout=30
+        )
+        producer.stdout.close()
+        _, err = producer.communicate(timeout=30)
+    finally:
+        if producer.poll() is None:
+            producer.kill()
+            producer.wait(timeout=5)
+        if producer.stdout is not None and not producer.stdout.closed:
+            producer.stdout.close()
+        if producer.stderr is not None and not producer.stderr.closed:
+            producer.stderr.close()
     assert producer.returncode == 0 and copied.returncode == 0 and not err
     assert b"notes: Notes purpose." in copied.stdout
     assert not copied.stdout.startswith(b"{")

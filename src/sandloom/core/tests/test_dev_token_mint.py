@@ -454,9 +454,13 @@ def test_a_token_without_the_marker_is_unaffected_in_production(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The refusal is the marker's, not a production rule on every token."""
-    plain = tokens.create_service_token({"sub": str(uuid4()), "token_type": "access"})
+    sub = str(uuid4())
+    plain = tokens.create_service_token({"sub": sub, "token_type": "access"})
     monkeypatch.setattr(settings, "environment", Environment.prod)
-    assert tokens.decode_token(plain) is not None
+    decoded = tokens.decode_token(plain)
+    assert decoded is not None
+    assert decoded["sub"] == sub
+    assert decoded["token_type"] == "access"
 
 
 @pytest.mark.parametrize("value", [True, False, None, 0, "", "no"])
@@ -465,7 +469,10 @@ def test_the_marker_refuses_whatever_its_value(
 ) -> None:
     """Presence decides, not truthiness: no spelling of the claim slips through."""
     token = _marked(value)
-    assert tokens.decode_token(token) is not None  # dev/test: a plain token
+    decoded = tokens.decode_token(token)  # dev/test: a plain token
+    assert decoded is not None
+    assert decoded[DEV_MINT_CLAIM] == value
+    assert decoded["token_type"] == "access"
     with process_environment(None):
         assert tokens.decode_token(token) is None  # nor with it unset
     monkeypatch.setattr(settings, "environment", Environment.prod)

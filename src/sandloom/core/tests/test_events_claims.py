@@ -165,27 +165,43 @@ def _load_test_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+@pytest_asyncio.fixture(scope="module")
+async def _claims_engine() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.fail("DATABASE_URL not configured for tests")
     engine: AsyncEngine = create_async_engine(database_url)
-    async with engine.begin() as conn:
-        await conn.run_sync(
-            lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
-        )
-    factory = async_sessionmaker(
-        bind=engine, class_=AsyncSession, expire_on_commit=False
-    )
-    yield factory
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
+            )
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+async def _clear_evclaims(factory: async_sessionmaker[AsyncSession]) -> None:
     async with factory() as session, session.begin():
         await session.execute(
             ConsumerInboxEntry.__table__.delete().where(
                 ConsumerInboxEntry.consumer.like("evclaims%")
             )
         )
-    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def sessionmaker(
+    _claims_engine: AsyncEngine,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    factory = async_sessionmaker(
+        bind=_claims_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    await _clear_evclaims(factory)
+    try:
+        yield factory
+    finally:
+        await _clear_evclaims(factory)
 
 
 async def _inbox_rows(

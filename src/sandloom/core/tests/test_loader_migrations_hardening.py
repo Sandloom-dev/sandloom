@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import threading
-import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from itertools import permutations
 from typing import Any
 
@@ -276,23 +276,37 @@ def test_migration_lock_serialises_concurrent_runs() -> None:
 
         # A second runner waits for the first to finish.
         order: list[str] = []
+        acquired = threading.Event()
         release = threading.Event()
 
         def first() -> None:
-            with migration_lock([url]):
-                order.append("first-acquired")
-                release.wait(5)
-                order.append("first-released")
+            try:
+                with migration_lock([url]):
+                    order.append("first-acquired")
+                    acquired.set()
+                    release.wait(10)
+                    order.append("first-released")
+            finally:
+                acquired.set()
 
-        t = threading.Thread(target=first)
-        t.start()
-        while "first-acquired" not in order:
-            time.sleep(0.01)
         timer = threading.Timer(0.3, release.set)
-        timer.start()
-        with migration_lock([url]):
-            order.append("second-acquired")
-        t.join()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            fut = executor.submit(first)
+            try:
+                assert acquired.wait(10), (
+                    "first runner never acquired the migration lock"
+                )
+                if fut.done():
+                    fut.result(timeout=10)
+                timer.start()
+                with migration_lock([url]):
+                    order.append("second-acquired")
+            finally:
+                timer.cancel()
+                timer.join(timeout=10)
+                release.set()
+                assert not timer.is_alive()
+            fut.result(timeout=10)
         assert order == ["first-acquired", "first-released", "second-acquired"]
     finally:
         probe.dispose()

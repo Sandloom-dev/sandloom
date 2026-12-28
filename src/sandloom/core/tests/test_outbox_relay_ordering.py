@@ -58,19 +58,35 @@ def _reset_circuit() -> Any:
     relay.broker_circuit().reset()
 
 
-@pytest_asyncio.fixture
-async def engine() -> AsyncGenerator[AsyncEngine, None]:
+@pytest_asyncio.fixture(scope="module")
+async def _engine_schema() -> AsyncGenerator[AsyncEngine, None]:
     url = os.getenv("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not configured for tests")
     eng = create_async_engine(url, echo=False)
-    async with eng.begin() as conn:
-        await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
-        await conn.run_sync(OutboxMessage.metadata.create_all)
-    yield eng
-    async with eng.begin() as conn:
-        await conn.execute(text("DELETE FROM outbox_messages"))
-    await eng.dispose()
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(
+                lambda c: OutboxMessage.__table__.drop(c, checkfirst=True)
+            )
+            await conn.run_sync(OutboxMessage.metadata.create_all)
+        yield eng
+    finally:
+        await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def engine(_engine_schema: AsyncEngine) -> AsyncGenerator[AsyncEngine, None]:
+    try:
+        yield _engine_schema
+    finally:
+        async with _engine_schema.begin() as conn:
+            if _engine_schema.dialect.name == "postgresql":
+                await conn.execute(
+                    text("TRUNCATE TABLE outbox_messages RESTART IDENTITY CASCADE")
+                )
+            else:
+                await conn.execute(text("DELETE FROM outbox_messages"))
 
 
 @pytest_asyncio.fixture

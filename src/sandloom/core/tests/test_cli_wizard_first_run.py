@@ -308,7 +308,9 @@ def test_no_git_identity_keeps_the_repository_and_says_how(tmp_path: Path) -> No
     assert 'git -c user.name="Your Name" -c user.email=you@example.com commit' in hint
     assert "git config --global user.name" in hint
     assert (root / ".git").is_dir()
-    log = subprocess.run(["git", "log"], cwd=root, env=env, capture_output=True)
+    log = subprocess.run(
+        ["git", "log"], cwd=root, env=env, capture_output=True, timeout=30
+    )
     assert log.returncode != 0  # no commit
 
 
@@ -622,5 +624,6 @@ def test_the_generated_asgi_passes_the_apps_format_gate(
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert check.returncode == 0, check.stdout + asgi.read_text()

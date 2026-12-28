@@ -326,7 +326,8 @@ def test_verify_only_process_cannot_mint(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(tokens.TokenIssuanceUnavailable):
         tokens.create_access_token({"sub": "u", "token_type": "access"})
     # ...but it verifies the issuer's tokens.
-    assert tokens.decode_token(issued) is not None
+    claims = tokens.decode_token(issued)
+    assert claims is not None and claims["sub"] == "u"
 
 
 def test_verify_only_process_may_not_hold_a_symmetric_secret() -> None:

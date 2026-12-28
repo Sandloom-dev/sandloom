@@ -8,7 +8,9 @@ transport in ``src/sandloom/core/tests/test_revocation_never_dead_lettered.py``.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -28,10 +30,16 @@ OLD_BUDGET = 5
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
-    env_test = Path(__file__).resolve().parents[3] / ".env.test"
-    if env_test.exists():
-        reload_test_env(env_test)
+def _load_test_env() -> Iterator[None]:
+    saved = dict(os.environ)
+    try:
+        env_test = Path(__file__).resolve().parents[3] / ".env.test"
+        if env_test.exists():
+            reload_test_env(env_test)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 def _envelope(payload: dict[str, Any]) -> dict[str, Any]:
@@ -71,10 +79,16 @@ async def test_redis_streams_never_dead_letter_group_survives_the_old_budget() -
         await transport.publish(stream, _envelope({"n": 1}))  # type: ignore[arg-type]
         attempts = 0
         consumer = "c1"
-        while attempts < OLD_BUDGET * 3:  # the handler keeps failing
+        attempts_deadline = time.monotonic() + 10
+        while (
+            attempts < OLD_BUDGET * 3 and time.monotonic() < attempts_deadline
+        ):  # the handler keeps failing
             for _ in await transport.consume(stream, group=group, consumer=consumer):
                 attempts += 1
             await asyncio.sleep(0.01)
+        assert attempts >= OLD_BUDGET * 3, (
+            f"expected {OLD_BUDGET * 3} delivery attempts before deadline, got {attempts}"
+        )
         assert await transport.list_dlq(stream) == []
         delivered: list[Any] = []
         deadline = time.monotonic() + 5

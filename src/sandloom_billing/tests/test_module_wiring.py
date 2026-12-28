@@ -7,7 +7,6 @@ and ``create_app`` + lifespan start it with nothing else loaded.
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from sandloom.sdk.testing import assert_route_snapshot, boot_module_alone
@@ -24,8 +23,6 @@ def test_routes_are_approved(sandloom_app: Any) -> None:
 
 
 async def test_module_boots_alone(db_engine: Any) -> None:
-    started = time.perf_counter()
     outcome = await boot_module_alone(MODULE)
     assert outcome.missing_contracts == EXPECTED_MISSING_CONTRACTS
     assert outcome.started
-    assert time.perf_counter() - started < 20

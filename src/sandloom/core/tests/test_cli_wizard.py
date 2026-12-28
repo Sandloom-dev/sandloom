@@ -655,11 +655,21 @@ def test_the_initial_commit_holds_everything_but_env(tmp_path: Path) -> None:
     assert wizard.git_init(root, env)
     assert wizard.initial_commit(root, env) is None
     log = subprocess.run(
-        ["git", "log", "--format=%s"], cwd=root, env=env, capture_output=True, text=True
+        ["git", "log", "--format=%s"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert log.stdout.strip() == "Initial commit from sandloom new"
     tracked = subprocess.run(
-        ["git", "ls-files"], cwd=root, env=env, capture_output=True, text=True
+        ["git", "ls-files"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     ).stdout.split()
     assert "pyproject.toml" in tracked and ".env.example" in tracked
     assert ".env" not in tracked
@@ -669,6 +679,7 @@ def test_the_initial_commit_holds_everything_but_env(tmp_path: Path) -> None:
         env=env,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert status.stdout == ""
 
@@ -679,7 +690,9 @@ def test_a_hooks_git_dir_never_receives_the_app(tmp_path: Path) -> None:
     repository: the app still gets its own, and theirs gets no commit."""
     env = _git_identity(tmp_path, name=True)
     theirs = tmp_path / "theirs"
-    subprocess.run(["git", "init", "--quiet", str(theirs)], env=env, check=True)
+    subprocess.run(
+        ["git", "init", "--quiet", str(theirs)], env=env, check=True, timeout=30
+    )
     hooked = {**env, "GIT_DIR": str(theirs / ".git"), "GIT_WORK_TREE": str(theirs)}
     root = tmp_path / "shop"
     root.mkdir()
@@ -688,7 +701,7 @@ def test_a_hooks_git_dir_never_receives_the_app(tmp_path: Path) -> None:
     assert wizard.initial_commit(root, hooked) is None
     assert (root / ".git").is_dir()
     theirs_log = subprocess.run(
-        ["git", "log"], cwd=theirs, env=env, capture_output=True
+        ["git", "log"], cwd=theirs, env=env, capture_output=True, timeout=30
     )
     assert theirs_log.returncode != 0  # still no commit in theirs
 
@@ -702,7 +715,9 @@ def test_no_git_identity_skips_the_commit_with_a_hint(tmp_path: Path) -> None:
     assert wizard.git_init(root, env)
     hint = wizard.initial_commit(root, env)
     assert hint is not None and "user.name" in hint and "git commit" in hint
-    log = subprocess.run(["git", "log"], cwd=root, env=env, capture_output=True)
+    log = subprocess.run(
+        ["git", "log"], cwd=root, env=env, capture_output=True, timeout=30
+    )
     assert log.returncode != 0  # no commit
 
 

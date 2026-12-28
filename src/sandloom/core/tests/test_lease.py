@@ -12,7 +12,6 @@ by default are in ``packages/sandloom-redis/tests/test_lease_registry.py``.
 from __future__ import annotations
 
 import asyncio
-import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
@@ -423,10 +422,17 @@ async def test_the_kits_ttl_waits_go_through_pass_time(
         await provider.aclose()
 
 
-async def test_the_default_pass_time_waits_for_real() -> None:
-    started = time.monotonic()
-    await LeaseConformance().pass_time(0.05)
-    assert time.monotonic() - started >= 0.04
+async def test_the_default_pass_time_waits_for_real(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    await LeaseConformance().pass_time(7.5)
+    assert slept == [7.5]
 
 
 @pytest.mark.parametrize(

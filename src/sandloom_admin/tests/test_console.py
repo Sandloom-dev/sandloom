@@ -166,6 +166,7 @@ async def test_nothing_outside_the_console_is_served(
     client: AsyncClient, path: str
 ) -> None:
     response = await client.get(path)
+    assert response.status_code == 404
     assert "import" not in response.text.split("<")[0]
     assert "define_module" not in response.text
     assert "module_router" not in response.text

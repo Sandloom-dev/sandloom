@@ -25,6 +25,7 @@ from sqlalchemy import (
     Integer,
     MetaData,
     Table,
+    event,
     insert,
     select,
     text,
@@ -179,14 +180,25 @@ async def test_a_harness_session_reads_every_commit_until_it_writes(lite: Any) -
         assert (await db.execute(select(parents.c.id))).scalars().all() == [1]
         await db.execute(insert(parents).values(id=2))  # takes the write lock
 
+        caller = reset.caller_engine(lite)
+        loop = asyncio.get_running_loop()
+        other_started = asyncio.Event()
+
+        def _on_other_cursor(*_a: Any) -> None:
+            loop.call_soon_threadsafe(other_started.set)
+
         async def other_writer() -> None:
-            async with reset.caller_engine(lite).begin() as conn:
+            async with caller.begin() as conn:
                 await conn.execute(insert(parents).values(id=3))
 
-        waiting = asyncio.create_task(other_writer())
-        await asyncio.sleep(0.2)
-        assert not waiting.done()  # one writer: it waits for the session
-        await db.commit()
+        event.listen(caller.sync_engine, "before_cursor_execute", _on_other_cursor)
+        try:
+            waiting = asyncio.create_task(other_writer())
+            await asyncio.wait_for(other_started.wait(), timeout=5)
+            assert not waiting.done()  # one writer: it waits for the session
+            await db.commit()
+        finally:
+            event.remove(caller.sync_engine, "before_cursor_execute", _on_other_cursor)
         await asyncio.wait_for(waiting, 10)
     async with lite.connect() as conn:
         ids = (await conn.execute(select(parents.c.id))).scalars().all()

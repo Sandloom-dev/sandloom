@@ -7,7 +7,6 @@ the kernel's ``never_evicts_check=assume`` policy through the registry) live in
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import Callable
 from typing import Any
@@ -72,13 +71,19 @@ async def test_the_memory_driver_declares_what_it_is() -> None:
     assert (await provider.isolation_identity() or "").startswith("memory:")
 
 
-async def test_the_memory_driver_expires_a_key_in_real_time() -> None:
+async def test_the_memory_driver_expires_a_key_in_real_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     provider = MemoryAtomicStoreProvider.from_config(
         InstanceConfig("atomic_store", "default", "memory", {})
     )
     await provider.set("k", "v", ttl_seconds=1)
     assert await provider.get("k") == "v"
-    await asyncio.sleep(1.1)
+    now = 100.999
+    assert await provider.get("k") == "v"
+    now = 101.0
     assert await provider.get("k") is None
 
 

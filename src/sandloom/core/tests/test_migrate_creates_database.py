@@ -13,6 +13,7 @@ import os
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -105,27 +106,34 @@ def test_a_concurrent_caller_never_sees_an_uninitialized_database(
             resume.wait(10)
 
     monkeypatch.setattr(migrations.logger, "info", info)
-    seen: dict[str, tuple[bool, set[str]]] = {}
 
-    def ensure(label: str) -> None:
-        created = ensure_database(target)
-        seen[label] = (created, _extensions(target))
+    def ensure(*, signal_on_exit: bool = False) -> tuple[bool, set[str]]:
+        try:
+            return (ensure_database(target), _extensions(target))
+        finally:
+            if signal_on_exit:
+                paused.set()
 
-    a = threading.Thread(target=ensure, args=("a",))
-    b = threading.Thread(target=ensure, args=("b",))
     try:
-        a.start()
-        assert paused.wait(10), "creator A never reached CREATE DATABASE"
-        b.start()
-        for _ in range(200):
-            if "b" in seen or _waits_on_advisory(admin):
-                break
-            time.sleep(0.02)
-        resume.set()
-        a.join(10)
-        b.join(10)
-        assert seen["a"][0] is True and seen["b"][0] is False
-        for created, extensions in seen.values():
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut_a = executor.submit(ensure, signal_on_exit=True)
+            try:
+                assert paused.wait(10), "creator A never reached CREATE DATABASE"
+                if fut_a.done():
+                    fut_a.result(timeout=10)
+                fut_b = executor.submit(ensure)
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if fut_b.done() or fut_a.done() or _waits_on_advisory(admin):
+                        break
+                    time.sleep(0.02)
+                resume.set()
+                created_a, ext_a = fut_a.result(timeout=10)
+                created_b, ext_b = fut_b.result(timeout=10)
+            finally:
+                resume.set()
+        assert created_a is True and created_b is False
+        for created, extensions in ((created_a, ext_a), (created_b, ext_b)):
             assert {"citext", "pg_trgm"} <= extensions, (created, extensions)
     finally:
         resume.set()

@@ -3,6 +3,7 @@ only when a FULL local CI run passed on the exact tree being pushed."""
 
 from __future__ import annotations
 
+import functools
 import os
 import subprocess
 from pathlib import Path
@@ -12,16 +13,25 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "tools" / "ci" / "unless_ci_passed.sh"
 
-# CI tests a `git archive` export (no .git): nothing to resolve a tree from.
-pytestmark = pytest.mark.skipif(
-    subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],
-        cwd=REPO,
-        capture_output=True,
-    ).returncode
-    != 0,
-    reason="needs a git checkout with history",
-)
+
+@functools.lru_cache(maxsize=1)
+def _has_git_history() -> bool:
+    """CI tests a ``git archive`` export (no .git): nothing to resolve a tree from."""
+    return (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],
+            cwd=REPO,
+            capture_output=True,
+            timeout=15,
+        ).returncode
+        == 0
+    )
+
+
+@pytest.fixture(autouse=True)
+def _require_git_history() -> None:
+    if not _has_git_history():
+        pytest.skip("needs a git checkout with history")
 
 
 def _run(tmp_path: Path, *, ref: str | None, ignore: bool = False) -> str:
@@ -38,6 +48,7 @@ def _run(tmp_path: Path, *, ref: str | None, ignore: bool = False) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     return out.stdout
 
@@ -49,6 +60,7 @@ def _tree(ref: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=15,
     ).stdout.strip()
 
 
@@ -63,9 +75,10 @@ def test_skips_when_the_pushed_tree_passed(tmp_path: Path) -> None:
 
 
 def test_other_tree_marker_does_not_skip(tmp_path: Path) -> None:
-    (tmp_path / _tree("HEAD~1")).write_text("run_id=x\n")
-    if _tree("HEAD~1") == _tree("HEAD"):  # pragma: no cover - empty commit
-        return
+    prev_tree = _tree("HEAD~1")
+    if prev_tree == _tree("HEAD"):  # pragma: no cover - empty commit
+        pytest.skip("HEAD~1 has the same tree as HEAD")
+    (tmp_path / prev_tree).write_text("run_id=x\n")
     assert "RAN" in _run(tmp_path, ref="HEAD")
 
 

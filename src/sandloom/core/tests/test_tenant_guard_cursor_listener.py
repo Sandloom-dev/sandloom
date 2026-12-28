@@ -42,7 +42,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import Text, Uuid, event, insert, select
+from sqlalchemy import Text, Uuid, delete, event, insert, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -90,12 +90,29 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
-async def env(
-    request: pytest.FixtureRequest, tmp_path: Path
-) -> AsyncGenerator[_Env, None]:
+async def _clear_rows(engine: AsyncEngine) -> None:
+    """Empty every table of ``_Base.metadata`` without dropping the schema."""
+    tables = list(reversed(_Base.metadata.sorted_tables))
+    with unscoped():
+        async with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                names = ", ".join(
+                    conn.dialect.identifier_preparer.quote(t.name) for t in tables
+                )
+                await conn.execute(
+                    text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE")
+                )
+            else:
+                for table_obj in tables:
+                    await conn.execute(delete(table_obj))
+
+
+@pytest_asyncio.fixture(scope="module", params=["sqlite", "postgresql"])
+async def _env_schema(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> AsyncGenerator[AsyncEngine, None]:
     if request.param == "sqlite":
-        url = f"sqlite+aiosqlite:///{tmp_path / 'listener.db'}"
+        url = f"sqlite+aiosqlite:///{tmp_path_factory.mktemp('tgcl') / 'listener.db'}"
     else:
         url = settings.database_url
         if not url.startswith("postgresql"):
@@ -107,18 +124,7 @@ async def env(
             async with engine.begin() as conn:
                 await conn.run_sync(_Base.metadata.drop_all)
                 await conn.run_sync(_Base.metadata.create_all)
-        maker = async_sessionmaker(engine, expire_on_commit=False)
-        tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
-        async with maker() as session:
-            with unscoped():
-                session.add_all(
-                    [
-                        _Note(id=1, tenant_id=tenant_a, body="a-note"),
-                        _Note(id=2, tenant_id=tenant_b, body="b-secret"),
-                    ]
-                )
-                await session.commit()
-        yield _Env(engine=engine, maker=maker, a=tenant_a, b=tenant_b)
+        yield engine
     finally:
         try:
             with unscoped():
@@ -126,6 +132,24 @@ async def env(
                     await conn.run_sync(_Base.metadata.drop_all)
         finally:
             await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def env(_env_schema: AsyncEngine) -> AsyncGenerator[_Env, None]:
+    _env_schema.sync_engine.clear_compiled_cache()
+    await _clear_rows(_env_schema)
+    maker = async_sessionmaker(_env_schema, expire_on_commit=False)
+    tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
+    async with maker() as session:
+        with unscoped():
+            session.add_all(
+                [
+                    _Note(id=1, tenant_id=tenant_a, body="a-note"),
+                    _Note(id=2, tenant_id=tenant_b, body="b-secret"),
+                ]
+            )
+            await session.commit()
+    yield _Env(engine=_env_schema, maker=maker, a=tenant_a, b=tenant_b)
 
 
 async def _bodies_read_as(env: _Env, tenant: uuid.UUID) -> list[str]:

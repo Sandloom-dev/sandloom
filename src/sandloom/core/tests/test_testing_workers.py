@@ -516,6 +516,7 @@ def test_generate_opens_no_database_for_an_explicit_test_url() -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=120,
     )
     assert done.returncode == 0, done.stderr
 

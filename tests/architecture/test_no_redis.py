@@ -19,6 +19,10 @@ from typing import Any
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _repo_scan as repo_scan
+
 from tools.ci import no_redis
 
 REPO = Path(__file__).resolve().parents[2]
@@ -78,7 +82,7 @@ def redis_stack_importers(files: list[Path], root: Path = REPO) -> dict[str, lis
     found: dict[str, list[str]] = {}
     for path in files:
         names = set()
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        for node in ast.walk(repo_scan.parse(path)):
             if isinstance(node, ast.Import):
                 names.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
@@ -104,7 +108,9 @@ def test_only_pending_kernel_tests_import_the_redis_stack() -> None:
     the driver package's tests."""
     files, tests = no_redis.load_pending()
     pending = set(files) | {test.split("::", 1)[0] for test in tests}
-    sources = [path for suite in KERNEL_SUITES for path in (REPO / suite).rglob("*.py")]
+    sources = [
+        path for suite in KERNEL_SUITES for path in repo_scan.py_files(REPO / suite)
+    ]
     assert sources
     importers = redis_stack_importers(sources)
     assert sorted(set(importers) - pending) == []

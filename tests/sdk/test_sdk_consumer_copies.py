@@ -350,6 +350,7 @@ def test_generation_is_byte_identical_across_seeds_orders_and_formatters(
                 text=True,
                 env=env,
                 check=False,
+                timeout=60,
             )
             assert proc.returncode == 0, proc.stderr
             digests.add(proc.stdout.strip())

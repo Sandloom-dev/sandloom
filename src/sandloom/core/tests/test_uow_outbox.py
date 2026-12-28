@@ -10,6 +10,7 @@ Covers the Wave-3 contract:
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -22,7 +23,6 @@ from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
 from sandloom.core import di
@@ -31,6 +31,7 @@ from sandloom.core.sql_alchemy.models.outbox import OutboxMessage
 from sandloom.core.sql_alchemy.outbox_store import sql_alchemy_outbox_store
 from sandloom.core.sql_alchemy.uow import SQLAlchemyUnitOfWork
 from sandloom.core.testing import reload_test_env
+from sandloom.core.testing.database import loop_engines
 from sandloom.core.unit_of_work import dispatch as uow_mod_dispatch
 from sandloom.core.unit_of_work import scope as uow_mod_scope
 
@@ -48,17 +49,12 @@ async def outbox_engine() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL not configured for tests")
-    engine = create_async_engine(database_url, echo=False)
-    async with engine.begin() as conn:
-        # Recreate the outbox table so a DB left by an older schema revision
-        # (create_all never ALTERs) picks up new columns.
-        await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
-        await conn.run_sync(OutboxMessage.metadata.create_all)
-        await conn.execute(text("DELETE FROM outbox_messages"))
-    yield engine
-    async with engine.begin() as conn:
-        await conn.execute(text("DELETE FROM outbox_messages"))
-    await engine.dispose()
+    async with loop_engines(asyncio.get_running_loop()).test_engine(
+        database_url, metadata=OutboxMessage.metadata
+    ) as engine:
+        yield engine
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM outbox_messages"))
 
 
 @pytest_asyncio.fixture
@@ -300,7 +296,7 @@ async def test_publish_event_best_effort_outside_uow_is_preflighted(
         real(channel, payload)
 
     monkeypatch.setattr(bus, "preflight", spy)
-    with pytest.raises((ContractValidationError, ValueError)):
+    with pytest.raises(ContractValidationError):
         await di.publish_event("Not A Channel!", {"n": 1}, required=False)
     assert preflights == ["Not A Channel!"]
 
@@ -360,6 +356,11 @@ async def test_post_commit_dispatch_preserves_unit_of_work_order(
     import asyncio
 
     class _SlowFirstBus(RecordingBus):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_flight = 0
+            self.max_in_flight = 0
+
         async def publish_event(
             self,
             channel: str,
@@ -367,10 +368,19 @@ async def test_post_commit_dispatch_preserves_unit_of_work_order(
             schema_version: str = "v1",
             event_id: str | None = None,
         ) -> None:
-            await asyncio.sleep(0.05 if payload["n"] == 0 else 0)
-            if payload["n"] == 3:
-                raise RuntimeError("broker hiccup")
-            self.published.append((channel, payload))
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            try:
+                if payload["n"] == 0:
+                    # Yield once so concurrent dispatch would let later events overtake.
+                    release = asyncio.Event()
+                    asyncio.get_running_loop().call_soon(release.set)
+                    await release.wait()
+                if payload["n"] == 3:
+                    raise RuntimeError("broker hiccup")
+                self.published.append((channel, payload))
+            finally:
+                self.in_flight -= 1
 
     bus = _SlowFirstBus()
     _use_bus(monkeypatch, bus)
@@ -388,6 +398,7 @@ async def test_post_commit_dispatch_preserves_unit_of_work_order(
     await uow_mod._dispatch_outbox_after_commit(session)
     await uow_mod_dispatch.drain_post_commit()  # background coalescer
     assert [p["n"] for _c, p in bus.published] == [0, 1, 2]
+    assert bus.max_in_flight == 1
 
     verify = SQLAlchemyUnitOfWork(session_factory=session_factory)
     async with verify:

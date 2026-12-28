@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import types
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -79,13 +80,15 @@ async def _terminate(admin: Any, pid: int) -> None:
 async def test_killed_idle_connection_is_transparently_replaced(
     monkeypatch: pytest.MonkeyPatch, admin: Any
 ) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(driver, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
     provider = await _provider(monkeypatch, idle=0.2)
     try:
         engine = provider.engine
         assert engine.pool._pre_ping is False
         first = await _pid(engine)
         await _terminate(admin, first)
-        await asyncio.sleep(0.3)  # idle past the ping threshold
+        now[0] += 0.25  # idle past the ping threshold
         # The checkout pings the dead connection, the pool reconnects, and the
         # caller never sees the failure.
         second = await _pid(engine)

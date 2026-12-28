@@ -327,19 +327,30 @@ async def test_a_unit_begins_immediate_even_when_it_reads_first(
 
 @pytest.mark.asyncio
 async def test_a_second_writer_waits_then_succeeds(
-    sessions: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
+    loop = asyncio.get_running_loop()
+    second_begun = asyncio.Event()
+
+    def _on_begin(_conn: Any, _cursor: Any, stmt: str, *_a: Any) -> None:
+        if stmt == "BEGIN IMMEDIATE":
+            loop.call_soon_threadsafe(second_begun.set)
+
     async def write(n: int) -> None:
         async with sessions() as session, session.begin():
             await session.execute(insert(ITEMS).values(id=n))
 
     async with sessions() as first, first.begin():
         await _count(first)  # holds the write lock from its BEGIN
-        second = asyncio.create_task(write(2))
-        await asyncio.sleep(0.3)
-        assert not second.done()
-        await first.execute(insert(ITEMS).values(id=1))
-    await second
+        event.listen(engine.sync_engine, "before_cursor_execute", _on_begin)
+        try:
+            second = asyncio.create_task(write(2))
+            await asyncio.wait_for(second_begun.wait(), timeout=5)
+            assert not second.done()
+            await first.execute(insert(ITEMS).values(id=1))
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _on_begin)
+    await asyncio.wait_for(second, timeout=10)
     async with sessions() as session:
         assert await _count(session) == 2
 

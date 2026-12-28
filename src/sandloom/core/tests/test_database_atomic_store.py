@@ -202,21 +202,21 @@ def test_only_the_one_statement_operations_are_hinted() -> None:
 
 
 def test_the_driver_options_reject_unknown_keys_and_bad_bounds() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="ur1"):
         DatabaseAtomicStoreOptions(ur1="x")  # type: ignore[call-arg]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="greater than or equal to 2"):
         DatabaseAtomicStoreOptions(max_attempts=1)
 
 
 async def test_an_instance_without_a_url_is_invalid() -> None:
     provider = DatabaseAtomicStoreProvider(name="s", driver="database", options={})
-    with pytest.raises(InvalidArgument):
+    with pytest.raises(InvalidArgument, match="no 'url' option"):
         await provider.aopen()
 
 
 async def test_another_dialect_is_refused() -> None:
     provider = _provider("mysql+aiomysql://u:p@db/x")
-    with pytest.raises(InvalidArgument):
+    with pytest.raises(InvalidArgument, match="not 'mysql'"):
         await provider.aopen()
 
 
@@ -304,10 +304,10 @@ async def test_a_refused_table_fails_health_and_every_operation(
     pg_scratch_url: Callable[..., Any],
 ) -> None:
     provider = _provider(await pg_scratch_url(unlogged=True))
-    with pytest.raises(InvalidArgument):
+    with pytest.raises(InvalidArgument, match="not a logged table"):
         await provider.aopen()
     assert (await provider.health()).details == {"reason": "table_not_logged"}
-    with pytest.raises(InvalidArgument):
+    with pytest.raises(InvalidArgument, match="not a logged table"):
         await provider.set_subject_state("k", "v1:after:1")
     await provider.aclose()
 
@@ -327,9 +327,9 @@ async def test_a_table_made_unlogged_after_open_fails_health(
         await engine.dispose()
         assert (await provider.health()).details == {"reason": "table_not_logged"}
         # Fail closed: the check that found the table unlogged refuses every operation.
-        with pytest.raises(InvalidArgument):
+        with pytest.raises(InvalidArgument, match="not a logged table"):
             await provider.get("k")
-        with pytest.raises(InvalidArgument):
+        with pytest.raises(InvalidArgument, match="not a logged table"):
             await provider.set_subject_state("k", "v1:after:1")
     finally:
         await provider.aclose()
@@ -842,15 +842,22 @@ async def test_the_purge_task_deletes_expired_rows_and_stops_on_close(
     sqlite_url: str,
 ) -> None:
     provider = _provider(sqlite_url, purge_interval_seconds=0.02, purge_grace_seconds=0)
+    await _insert_expired(sqlite_url, {"old": 100})
+    purged = asyncio.Event()
+    real_purge = provider.purge_expired
+
+    async def watching_purge() -> int:
+        deleted = await real_purge()
+        if deleted > 0:
+            purged.set()
+        return deleted
+
+    provider.purge_expired = watching_purge  # type: ignore[method-assign]
     await provider.aopen()
     task = provider._purge_task
     assert task is not None and not task.done()
     try:
-        await _insert_expired(sqlite_url, {"old": 100})
-        for _ in range(250):
-            if not await _keys(sqlite_url):
-                break
-            await asyncio.sleep(0.02)
+        await asyncio.wait_for(purged.wait(), 5)
         assert await _keys(sqlite_url) == set()
     finally:
         await provider.aclose()
@@ -868,10 +875,13 @@ async def test_a_failing_purge_is_logged_counted_and_does_not_stop_the_loop(
     before = REGISTRY.get_sample_value(name, labels) or 0.0
     provider = _provider(sqlite_url, purge_interval_seconds=0.01)
     calls = 0
+    enough_calls = asyncio.Event()
 
     async def failing() -> int:
         nonlocal calls
         calls += 1
+        if calls >= 3:
+            enough_calls.set()
         if calls == 1:
             raise ConnectionResetError("secret detail")
         raise Unavailable("down", capability="atomic_store", instance="security")
@@ -882,10 +892,7 @@ async def test_a_failing_purge_is_logged_counted_and_does_not_stop_the_loop(
     task = provider._purge_task
     assert task is not None
     try:
-        for _ in range(250):
-            if calls >= 3:
-                break
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(enough_calls.wait(), 5)
         assert calls >= 3 and not task.done()
     finally:
         await provider.aclose()

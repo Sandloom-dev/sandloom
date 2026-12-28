@@ -27,7 +27,7 @@ async def test_validation_failure_lists_every_violation(
             "required": ["a", "b", "c"],
         },
     )
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(ValueError, match="Schema validation failed") as excinfo:
         await bus.publish_event(channel, {"a": "x", "b": 1})
     message = str(excinfo.value)
     assert "is a required property" in message and "c" in message
@@ -51,11 +51,16 @@ async def test_schema_validation_success(
         },
     )
 
-    async def nop(_: dict[str, object]):
-        return None
+    received: list[dict[str, object]] = []
 
-    await bus.subscribe(channel, nop)
-    await bus.publish_event(channel, {"a": 10})  # should not raise
+    async def capture(msg: dict[str, object]) -> None:
+        received.append(msg)
+
+    await bus.subscribe(channel, capture)
+    await bus.publish_event(channel, {"a": 10})
+    await bus.drain()
+    assert len(received) == 1
+    assert received[0]["payload"] == {"a": 10}
 
 
 @pytest.mark.asyncio
@@ -74,12 +79,16 @@ async def test_schema_validation_failure(
         },
     )
 
-    async def nop(_: dict[str, object]):
-        return None
+    received: list[dict[str, object]] = []
 
-    await bus.subscribe(channel, nop)
-    with pytest.raises(ValueError):
+    async def capture(msg: dict[str, object]) -> None:
+        received.append(msg)
+
+    await bus.subscribe(channel, capture)
+    with pytest.raises(ValueError, match="Schema validation failed"):
         await bus.publish_event(channel, {"wrong": 1})
+    await bus.drain()
+    assert received == []
 
 
 @pytest.mark.asyncio
@@ -119,7 +128,7 @@ async def test_schema_validation_metrics_success_and_failure(
     # Success publish
     await bus.publish_event(success_channel, {"x": 1})
     # Failure publish
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Schema validation failed"):
         await bus.publish_event(fail_channel, {"wrong": 1})
     after = get_event_bus_metrics()
     assert after["schema_validation_success"] - before["schema_validation_success"] >= 1

@@ -118,9 +118,9 @@ def test_the_answers_are_precomputed() -> None:
 
 def test_a_writing_read_only_unit_is_refused() -> None:
     for renderer in (POSTGRESQL, SQLITE):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="cannot be read-only"):
             renderer.begin_statement(write=True, read_only=True, snapshot=False)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="cannot be read-only"):
         portable.begin_statement_for(
             "postgresql", write=True, read_only=True, snapshot=False
         )
@@ -221,7 +221,9 @@ def test_adapter_on_sqlite_sets_the_read_only_begin() -> None:
     assert [dict(c) for c in sync.calls] == [
         {"sandloom_sqlite_begin": "BEGIN DEFERRED", "sandloom_sqlite_query_only": True}
     ]
-    assert adapter.read_unit(snapshot=True) is not None
+    unit = adapter.read_unit(snapshot=True)
+    assert unit is not None
+    assert unit._snapshot is True
 
 
 @pytest.mark.usefixtures("plain_sqlite")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from typing import Any
 
@@ -95,7 +96,9 @@ async def test_pipeline_matches_legacy_headers_stream_and_context(
             assert request_id_var.get() == "outer-context"
             raw = sent[0]["headers"]
             elapsed = [v for k, v in raw if k == b"x-process-time"]
-            assert len(elapsed) == 1 and float(elapsed[0]) >= 0
+            assert len(elapsed) == 1
+            elapsed_seconds = float(elapsed[0])
+            assert math.isfinite(elapsed_seconds) and elapsed_seconds >= 0
             sent[0]["headers"] = [(k, v) for k, v in raw if k != b"x-process-time"]
             assert [v for k, v in raw if k == b"set-cookie"] == [b"a=1", b"b=2"]
             seen.append((sent, context))

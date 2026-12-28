@@ -148,7 +148,10 @@ def _servers() -> tuple[str, str]:
 
 
 def test_external_services_end_to_end(
-    tmp_path: Path, environ: dict[str, str], no_docker: list[str]
+    tmp_path: Path,
+    environ: dict[str, str],
+    no_docker: list[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database, redis = _servers()
     name = f"ux_ext_{uuid.uuid4().hex[:8]}"
@@ -191,12 +194,10 @@ def test_external_services_end_to_end(
 
         served: list[list[str]] = []
         runner = _ctx(root, environ)
-        commands_serve = commands._serve
-        try:
-            commands._serve = lambda c, argv, env, **kw: served.append(argv) or 0  # type: ignore[assignment]
-            assert commands.run(runner, port="auto", reload=False) == 0
-        finally:
-            commands._serve = commands_serve  # type: ignore[assignment]
+        monkeypatch.setattr(
+            commands, "_serve", lambda c, argv, env, **kw: served.append(argv) or 0
+        )
+        assert commands.run(runner, port="auto", reload=False) == 0
         assert served and no_docker == []
     finally:
         services.drop_database(pg, name)
@@ -1031,6 +1032,8 @@ def test_the_banner_lists_what_is_running_once_the_app_answers() -> None:
         )
     finally:
         server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
     assert shown
     text = out.getvalue()
     assert "shop is running" in text

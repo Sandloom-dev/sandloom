@@ -7,8 +7,6 @@ a forged header answered 500 instead of the signature error.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from sandloom_billing.psp import (
@@ -17,14 +15,16 @@ from sandloom_billing.psp import (
     verify_stripe_signature,
 )
 
+_FIXED_TS = 1_700_000_000
+
 
 def test_non_ascii_signature_candidate_is_a_mismatch() -> None:
     forged = "\xe9" * 64
-    header = f"t={int(time.time())},v1={forged}"
+    header = f"t={_FIXED_TS},v1={forged}"
     with pytest.raises(StripeSignatureError, match="mismatch"):
-        verify_stripe_signature(b"{}", header, "whsec_test")
+        verify_stripe_signature(b"{}", header, "whsec_test", now=_FIXED_TS)
 
 
 def test_valid_signature_still_verifies() -> None:
-    header = sign_stripe_payload(b"{}", "whsec_test")
-    verify_stripe_signature(b"{}", header, "whsec_test")
+    header = sign_stripe_payload(b"{}", "whsec_test", timestamp=_FIXED_TS)
+    verify_stripe_signature(b"{}", header, "whsec_test", now=_FIXED_TS)

@@ -38,8 +38,8 @@ from sandloom_billing.tests.test_operation_intents import (
     sessions,  # noqa: F401 - fixture
 )
 from sandloom_billing.tests.test_webhook_hardening import (
-    NOW,
     _customer,
+    _now,
     _post,
     _sub_event,
 )
@@ -83,7 +83,7 @@ async def test_intentless_subscription_is_synced_but_grants_nothing_by_default(
 ) -> None:
     customer = await _customer(test_db)
     resp = await _post(
-        async_client, _sub_event("customer.subscription.created", created=NOW)
+        async_client, _sub_event("customer.subscription.created", created=_now())
     )
     assert resp.json()["status"] == "processed", resp.text
     sub = await _sub(test_db)
@@ -96,7 +96,9 @@ async def test_intentless_subscription_grants_when_the_policy_allows(
 ) -> None:
     intentless(True)
     customer = await _customer(test_db)
-    await _post(async_client, _sub_event("customer.subscription.created", created=NOW))
+    await _post(
+        async_client, _sub_event("customer.subscription.created", created=_now())
+    )
     assert await BillingService.check_subscription_active(customer.id, test_db)
 
 
@@ -206,11 +208,12 @@ async def test_subscription_events_carry_whether_the_subscription_grants(
 ) -> None:
     """``billing.subscription.*.v1`` carry ``data.grants_access`` (additive in
     .v1): consumers must use it, never derive entitlements from ``status``."""
+    now = _now()
     await _customer(test_db)
-    await _post(async_client, _sub_event("customer.subscription.created", created=NOW))
+    await _post(async_client, _sub_event("customer.subscription.created", created=now))
     intentless(True)
     await _post(
-        async_client, _sub_event("customer.subscription.updated", created=NOW + 1)
+        async_client, _sub_event("customer.subscription.updated", created=now + 1)
     )
     rows = (
         await test_db.execute(

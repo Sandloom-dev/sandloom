@@ -104,95 +104,124 @@ def _url(admin_url: str, role: str, password: str) -> str:
     )
 
 
-@pytest_asyncio.fixture
-async def env() -> AsyncGenerator[_Env, None]:
+@pytest_asyncio.fixture(scope="module")
+async def _rls_schema() -> AsyncGenerator[_Env, None]:
     admin_url = _admin_url()
     sfx = uuid.uuid4().hex[:10]
     table, plain = f"test_rlsx_{sfx}", f"test_rlsx_plain_{sfx}"
     app_role, sys_role = f"sandloom_rlsx_app_{sfx}", f"sandloom_rlsx_sys_{sfx}"
     app_pw, sys_pw = uuid.uuid4().hex, uuid.uuid4().hex
+    instance = f"rlsx_{sfx}"
     admin = create_async_engine(admin_url)
-    async with admin.begin() as conn:
-        await conn.run_sync(
-            lambda c: AuditLogEntry.__table__.create(c, checkfirst=True)  # type: ignore[attr-defined]
+    app: AsyncEngine | None = None
+    provider: SQLAlchemyDatabaseProvider | None = None
+    created_roles: list[str] = []
+    created_tables: list[str] = []
+    try:
+        async with admin.begin() as conn:
+            await conn.run_sync(
+                lambda c: AuditLogEntry.__table__.create(c, checkfirst=True)  # type: ignore[attr-defined]
+            )
+            for role, pw in ((app_role, app_pw), (sys_role, sys_pw)):
+                await conn.execute(
+                    text(
+                        f"CREATE ROLE {role} LOGIN PASSWORD '{pw}' "
+                        "NOSUPERUSER NOBYPASSRLS NOCREATEROLE"
+                    )
+                )
+                created_roles.append(role)
+            for t in (table, plain):
+                await conn.execute(
+                    text(
+                        f"CREATE TABLE {t} (id uuid PRIMARY KEY DEFAULT "
+                        "gen_random_uuid(), tenant_id uuid NOT NULL, name text NOT NULL)"
+                    )
+                )
+                created_tables.append(t)
+                await conn.execute(
+                    text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {t} TO {app_role}")
+                )
+            # `table` grants the system channel cross-tenant access; `plain` not.
+            for sql in enable_tenant_rls_statements(
+                table, dialect=conn, system_access=True, system_role=sys_role
+            ):
+                await conn.execute(text(sql))
+            for sql in enable_tenant_rls_statements(plain, dialect=conn):
+                await conn.execute(text(sql))
+            await conn.execute(text(f"GRANT SELECT ON {plain} TO {sys_role}"))
+            await conn.execute(text(f"GRANT INSERT ON audit_log TO {sys_role}"))
+        app_url, sys_url = (
+            _url(admin_url, app_role, app_pw),
+            _url(admin_url, sys_role, sys_pw),
         )
-        for role, pw in ((app_role, app_pw), (sys_role, sys_pw)):
-            await conn.execute(
-                text(
-                    f"CREATE ROLE {role} LOGIN PASSWORD '{pw}' "
-                    "NOSUPERUSER NOBYPASSRLS NOCREATEROLE"
+        # pool_size=1: every transaction reuses ONE physical connection, so any
+        # setting leaking across transactions/tenants would show up.
+        app = create_async_engine(app_url, pool_size=1, max_overflow=0)
+        install_tenant_rls(app)
+        provider = create_sqlalchemy_database(
+            InstanceConfig(
+                capability="database",
+                name=instance,
+                driver="sqlalchemy",
+                options={"url": app_url, "tenant_rls": True, "system_url": sys_url},
+            )
+        )
+        e = _Env(
+            table=table,
+            plain_table=plain,
+            app_role=app_role,
+            sys_role=sys_role,
+            app_url=app_url,
+            sys_url=sys_url,
+            app=app,
+            admin=admin,
+            instance=instance,
+            provider=provider,
+        )
+        yield e
+    finally:
+        if app is not None:
+            await app.dispose()
+        if provider is not None:
+            await provider.aclose()
+        try:
+            async with admin.begin() as conn:
+                await conn.execute(
+                    text(
+                        "DELETE FROM audit_log WHERE action = :a AND resource_id = :r"
+                    ),
+                    {"a": AUDIT_ACTION, "r": instance},
                 )
-            )
-        for t in (table, plain):
-            await conn.execute(
-                text(
-                    f"CREATE TABLE {t} (id uuid PRIMARY KEY DEFAULT "
-                    "gen_random_uuid(), tenant_id uuid NOT NULL, name text NOT NULL)"
-                )
-            )
-            await conn.execute(
-                text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {t} TO {app_role}")
-            )
+                for t in created_tables:
+                    await conn.execute(text(f"DROP TABLE IF EXISTS {t}"))
+                for role in created_roles:
+                    await conn.execute(text(f"DROP OWNED BY {role}"))
+                    await conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
+        finally:
+            await admin.dispose()
+
+
+@pytest_asyncio.fixture
+async def env(_rls_schema: _Env) -> AsyncGenerator[_Env, None]:
+    from sandloom.core.sql_alchemy.tenant_rls import _WARNED_KEY, _info
+
+    async with _rls_schema.admin.begin() as conn:
+        await conn.execute(
+            text("DELETE FROM audit_log WHERE action = :a AND resource_id = :r"),
+            {"a": AUDIT_ACTION, "r": _rls_schema.instance},
+        )
+        for t in (_rls_schema.table, _rls_schema.plain_table):
+            await conn.execute(text(f"TRUNCATE TABLE {t}"))
             await conn.execute(
                 text(
                     f"INSERT INTO {t} (tenant_id, name) VALUES "
                     f"('{A}', 'a1'), ('{A}', 'a2'), ('{B}', 'b1')"
                 )
             )
-        # `table` grants the system channel cross-tenant access; `plain` not.
-        for sql in enable_tenant_rls_statements(
-            table, dialect=conn, system_access=True, system_role=sys_role
-        ):
-            await conn.execute(text(sql))
-        for sql in enable_tenant_rls_statements(plain, dialect=conn):
-            await conn.execute(text(sql))
-        await conn.execute(text(f"GRANT SELECT ON {plain} TO {sys_role}"))
-        await conn.execute(text(f"GRANT INSERT ON audit_log TO {sys_role}"))
-    app_url, sys_url = (
-        _url(admin_url, app_role, app_pw),
-        _url(admin_url, sys_role, sys_pw),
-    )
-    # pool_size=1: every transaction reuses ONE physical connection, so any
-    # setting leaking across transactions/tenants would show up.
-    app = create_async_engine(app_url, pool_size=1, max_overflow=0)
-    install_tenant_rls(app)
-    instance = f"rlsx_{sfx}"
-    provider = create_sqlalchemy_database(
-        InstanceConfig(
-            capability="database",
-            name=instance,
-            driver="sqlalchemy",
-            options={"url": app_url, "tenant_rls": True, "system_url": sys_url},
-        )
-    )
-    e = _Env(
-        table=table,
-        plain_table=plain,
-        app_role=app_role,
-        sys_role=sys_role,
-        app_url=app_url,
-        sys_url=sys_url,
-        app=app,
-        admin=admin,
-        instance=instance,
-        provider=provider,
-    )
-    try:
-        yield e
-    finally:
-        await app.dispose()
-        await provider.aclose()
-        async with admin.begin() as conn:
-            await conn.execute(
-                text("DELETE FROM audit_log WHERE action = :a AND resource_id = :r"),
-                {"a": AUDIT_ACTION, "r": instance},
-            )
-            for t in (table, plain):
-                await conn.execute(text(f"DROP TABLE IF EXISTS {t}"))
-            for role in (app_role, sys_role):
-                await conn.execute(text(f"DROP OWNED BY {role}"))
-                await conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
-        await admin.dispose()
+    async with _rls_schema.app.connect() as conn:
+        # Clear the per-connection warn-once flag between tests.
+        await conn.run_sync(lambda sc: _info(sc.connection).pop(_WARNED_KEY, None))
+    yield _rls_schema
 
 
 # --- (a) the bypass setting no longer opens anything ----------------------
@@ -440,28 +469,41 @@ async def test_verification_refuses_superuser_app_role(env: _Env) -> None:
 
 @pytest.mark.asyncio
 async def test_verification_refuses_owner_and_member(env: _Env) -> None:
-    async with env.admin.begin() as conn:
-        await conn.execute(
-            text(f"ALTER TABLE {env.plain_table} OWNER TO {env.app_role}")
-        )
-    async with env.app.connect() as conn:
-        with pytest.raises(TenantRLSConfigError, match="owns RLS table"):
-            await verify_tenant_rls_roles(conn)
-    async with env.admin.begin() as conn:
-        await conn.execute(text(f"ALTER TABLE {env.plain_table} OWNER TO CURRENT_USER"))
-        # The ownership round trip folded the app role's grants into the owner's.
-        await conn.execute(
-            text(
-                f"GRANT SELECT, INSERT, UPDATE, DELETE ON {env.plain_table} "
-                f"TO {env.app_role}"
+    try:
+        async with env.admin.begin() as conn:
+            await conn.execute(
+                text(f"ALTER TABLE {env.plain_table} OWNER TO {env.app_role}")
             )
-        )
-        await conn.execute(text(f"GRANT {env.sys_role} TO {env.app_role}"))
-    async with env.app.connect() as conn:
-        with pytest.raises(TenantRLSConfigError, match="unconditional policies"):
-            await verify_tenant_rls_roles(conn)
-    async with env.admin.begin() as conn:
-        await conn.execute(text(f"REVOKE {env.sys_role} FROM {env.app_role}"))
+        async with env.app.connect() as conn:
+            with pytest.raises(TenantRLSConfigError, match="owns RLS table"):
+                await verify_tenant_rls_roles(conn)
+        async with env.admin.begin() as conn:
+            await conn.execute(
+                text(f"ALTER TABLE {env.plain_table} OWNER TO CURRENT_USER")
+            )
+            # The ownership round trip folded the app role's grants into the owner's.
+            await conn.execute(
+                text(
+                    f"GRANT SELECT, INSERT, UPDATE, DELETE ON {env.plain_table} "
+                    f"TO {env.app_role}"
+                )
+            )
+            await conn.execute(text(f"GRANT {env.sys_role} TO {env.app_role}"))
+        async with env.app.connect() as conn:
+            with pytest.raises(TenantRLSConfigError, match="unconditional policies"):
+                await verify_tenant_rls_roles(conn)
+    finally:
+        async with env.admin.begin() as conn:
+            await conn.execute(
+                text(f"ALTER TABLE {env.plain_table} OWNER TO CURRENT_USER")
+            )
+            await conn.execute(
+                text(
+                    f"GRANT SELECT, INSERT, UPDATE, DELETE ON {env.plain_table} "
+                    f"TO {env.app_role}"
+                )
+            )
+            await conn.execute(text(f"REVOKE {env.sys_role} FROM {env.app_role}"))
 
 
 @pytest.mark.asyncio

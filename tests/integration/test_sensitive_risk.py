@@ -412,7 +412,8 @@ async def test_a_money_effect_needs_a_dedupe_record_or_answers_428(
     mount(router)
     uid, headers = _headers()
     missing = await real_uow_client.post(f"{PREFIX}/charge-guarded", headers=headers)
-    assert missing.status_code in (400, 428)  # the guard's own key check, or 428
+    assert missing.status_code == 400
+    assert missing.json()["detail"] == "Idempotency-Key header is required"
     no_key = await real_uow_client.post(f"{PREFIX}/charge-unguarded", headers=headers)
     assert no_key.status_code == 428
     assert no_key.json()["detail"] == "Idempotency-Key required for this operation"

@@ -626,8 +626,11 @@ async def _audit_in(db: AsyncSession, action: str) -> int:
 
 
 @pytest.mark.parametrize(
-    "outage",
-    ["remote_unavailable", "provider_crash"],
+    ("outage", "expected_status"),
+    [
+        pytest.param("remote_unavailable", 503, id="remote_unavailable"),
+        pytest.param("provider_crash", 500, id="provider_crash"),
+    ],
 )
 @pytest.mark.sandloom_allow_server_errors  # asserts the masked 500 itself
 async def test_owner_unreachable_at_the_recheck_revokes_and_expires(
@@ -638,10 +641,11 @@ async def test_owner_unreachable_at_the_recheck_revokes_and_expires(
     monkeypatch: pytest.MonkeyPatch,
     sessions: async_sessionmaker[AsyncSession],
     outage: str,
+    expected_status: int,
 ) -> None:
     """Tenancy answers at authorize, then cannot answer the re-check (RPC
-    peer unreachable -> 503, or a provider failure): fail closed — the intent
-    is not issued (revoked), the checkout session is expired, no URL."""
+    peer unreachable -> 503, or a provider failure -> 500): fail closed — the
+    intent is not issued (revoked), the checkout session is expired, no URL."""
     from sandloom.sdk.errors import RemoteServiceUnavailable
     from sandloom_billing.services import tenant_resolver
 
@@ -664,7 +668,7 @@ async def test_owner_unreachable_at_the_recheck_revokes_and_expires(
         headers=_idem(admin_headers),
     )
 
-    assert resp.status_code in (500, 503), resp.text
+    assert resp.status_code == expected_status, resp.text
     [session] = fake_psp.checkout_sessions
     assert session["url"] not in resp.text
     [intent] = await _intents(sessions)

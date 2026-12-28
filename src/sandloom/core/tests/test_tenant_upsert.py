@@ -1725,7 +1725,7 @@ async def _forge(
 
 async def _assert_refused_and_untouched(env: _Env, run: Any) -> None:
     before = await _snapshot(env)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises((UnsafeTenantOperationError, StatementError)) as caught:
         await run()
     assert _is_refusal(caught.value), repr(caught.value)
     assert await _snapshot(env) == before
@@ -2071,7 +2071,9 @@ async def test_a_tenant_id_swapped_in_a_late_before_insert_is_refused_at_the_cur
             session.add(_Item(id=55, key="planted", name="x"))
             event.listen(_Item, "before_insert", swap)
             try:
-                with pytest.raises(Exception) as caught:
+                with pytest.raises(
+                    (UnsafeTenantOperationError, StatementError)
+                ) as caught:
                     await session.commit()
             finally:
                 event.remove(_Item, "before_insert", swap)
@@ -2099,7 +2101,9 @@ async def test_a_tenant_id_swapped_in_a_late_before_update_is_refused_at_the_cur
             item.name = "moved"
             event.listen(_Item, "before_update", swap)
             try:
-                with pytest.raises(Exception) as caught:
+                with pytest.raises(
+                    (UnsafeTenantOperationError, StatementError)
+                ) as caught:
                     await session.commit()
             finally:
                 event.remove(_Item, "before_update", swap)

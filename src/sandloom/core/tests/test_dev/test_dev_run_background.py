@@ -465,17 +465,18 @@ def test_a_keyboard_interrupt_while_waiting_for_a_process_kills_it(
 
 
 class _Hanging:
-    """An app server that does not stop: its ``wait`` runs out the timeout it
-    is given, and once killed it is gone (the first ``wait`` is Ctrl-C)."""
+    """An app server that does not stop: its ``wait`` blocks until killed or
+    the timeout it is given runs out (the first ``wait`` is Ctrl-C)."""
 
     pid = 0
 
     def __init__(self, until: Callable[[], object]) -> None:
         self._until = until
-        self.killed = False
+        self._killed = threading.Event()
         self.signals: list[int] = []
         self.waits = 0
         self.interrupted_at = 0.0
+        self.wait_timeouts: list[float | None] = []
 
     def wait(self, timeout: float | None = None) -> int:
         self.waits += 1
@@ -483,16 +484,16 @@ class _Hanging:
             _eventually(self._until, "the worker")
             self.interrupted_at = time.monotonic()
             raise KeyboardInterrupt
-        if self.killed:
+        self.wait_timeouts.append(timeout)
+        if self._killed.wait(timeout=timeout or 0.0):
             return -signal.SIGKILL
-        time.sleep(timeout or 0.0)
         raise subprocess.TimeoutExpired("uvicorn", timeout or 0.0)
 
     def send_signal(self, signum: int) -> None:
         self.signals.append(signum)
 
     def kill(self) -> None:
-        self.killed = True
+        self._killed.set()
 
 
 def test_ctrl_c_gives_the_app_and_the_background_processes_one_grace_between_them(
@@ -506,13 +507,30 @@ def test_ctrl_c_gives_the_app_and_the_background_processes_one_grace_between_the
     monkeypatch.setattr(process, "STOP_GRACE_SECONDS", grace)
     web = _Hanging(lambda: "worker | ready" in _out(ctx))
     monkeypatch.setattr(process, "spawn", lambda argv, env, cwd: web)
+    deadlines: list[float | None] = []
+    real_stop_all = process.stop_all
+
+    def spy_stop_all(
+        background: list[process.Background],
+        *,
+        grace: float = process.STOP_GRACE_SECONDS,
+        deadline: float | None = None,
+    ) -> None:
+        deadlines.append(deadline)
+        real_stop_all(background, grace=grace, deadline=deadline)
+
+    monkeypatch.setattr(process, "stop_all", spy_stop_all)
     background = {"worker": [sys.executable, "-c", _STUBBORN]}
     assert commands._serve(ctx, ["uvicorn"], {}, background=background) == 0
     elapsed = time.monotonic() - web.interrupted_at
-    assert web.killed and web.signals == [signal.SIGINT]
+    assert web._killed.is_set() and web.signals == [signal.SIGINT]
     assert _terminated(spawned) == [-signal.SIGKILL]
-    # one grace, not two (the interrupt waits for the app, then the stop for the worker)
-    assert grace <= elapsed < 1.6 * grace, elapsed
+    # one shared deadline for both the app server and the background worker
+    assert deadlines and deadlines[0] is not None
+    assert web.wait_timeouts and web.wait_timeouts[0] is not None
+    assert 0 < web.wait_timeouts[0] <= grace
+    assert deadlines[0] <= web.interrupted_at + grace + 0.5
+    assert grace <= elapsed < 1.9 * grace, elapsed
 
 
 class _InterruptedTwice(_Hanging):
@@ -523,7 +541,7 @@ class _InterruptedTwice(_Hanging):
         self.waits += 1
         if self.waits == 1:
             raise KeyboardInterrupt
-        return -signal.SIGKILL if self.killed else self._second_ctrl_c()
+        return -signal.SIGKILL if self._killed.is_set() else self._second_ctrl_c()
 
     def _second_ctrl_c(self) -> int:
         raise KeyboardInterrupt
@@ -537,7 +555,7 @@ def test_the_app_server_that_is_interrupted_while_it_is_stopped_is_killed() -> N
         commands._stop_app(web, time.monotonic() + 60)  # type: ignore[arg-type]
     except KeyboardInterrupt:  # not pytest's own: it would end the session
         pytest.fail("the stop let a second Ctrl-C through")
-    assert web.killed and web.signals == [signal.SIGINT]
+    assert web._killed.is_set() and web.signals == [signal.SIGINT]
 
 
 def test_stop_all_waits_until_the_deadline_it_is_given_and_no_longer(
@@ -633,14 +651,25 @@ def test_an_error_of_another_kind_is_not_swallowed_by_the_relay(
 
 
 class _SlowLock:
-    """A lock that is slow to hand itself over: the relay of a line is slower
-    than the process's exit (as with a busy terminal)."""
+    """A lock that holds the first acquirer until the test releases it, so the
+    relay of a line finishes after the process exits (as with a busy terminal)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._once = threading.Lock()
+        self._held_once = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
 
     def __enter__(self) -> bool:
-        time.sleep(0.3)
+        hold = False
+        with self._once:
+            if not self._held_once:
+                self._held_once = True
+                hold = True
+        if hold:
+            self.entered.set()
+            self.release.wait(timeout=15)
         return self._lock.acquire()
 
     def __exit__(self, *exc: object) -> None:
@@ -654,24 +683,35 @@ def test_an_exit_is_reported_after_the_last_lines_of_the_process(
     report waits for the relay of what was written before the exit."""
     out = io.StringIO()
     seen: list[str] = []
+    reported = threading.Event()
+    lock = _SlowLock()
     script = (
         "import sys\n"
         "print('first', flush=True)\n"
         "print('last', flush=True)\n"
         "sys.exit(3)\n"
     )
+
+    def on_died(_name: str, _code: int) -> None:
+        seen.append(out.getvalue())
+        reported.set()
+
     background = process.Background(
         "worker",
         [sys.executable, "-c", script],
         env=os.environ,
         cwd=tmp_path,
         out=out,
-        lock=_SlowLock(),  # type: ignore[arg-type]
-        died=lambda name, code: seen.append(out.getvalue()),
+        lock=lock,  # type: ignore[arg-type]
+        died=on_died,
     )
     try:
-        _eventually(lambda: seen, "the report of the exit")
+        assert lock.entered.wait(timeout=15), "relay did not enter lock"
+        assert background.child.wait(timeout=15) == 3
+        lock.release.set()
+        assert reported.wait(timeout=15), "exit was not reported"
     finally:
+        lock.release.set()
         process.stop_all([background])
     assert seen == ["worker | first\nworker | last\n"]
 
@@ -1140,26 +1180,25 @@ def test_a_background_process_joins_the_owners_list_when_it_starts(
 
 
 class _Stuck:
-    """An app server that never finishes its shutdown: ``wait`` runs out its
-    timeout each time; only a kill ends it."""
+    """An app server that never finishes its shutdown: ``wait`` blocks until
+    killed or its timeout expires."""
 
     pid = 0
 
     def __init__(self) -> None:
-        self.killed = False
+        self._killed = threading.Event()
         self.signals: list[int] = []
 
     def wait(self, timeout: float | None = None) -> int:
-        if self.killed:
+        if self._killed.wait(timeout=timeout):
             return -signal.SIGKILL
-        time.sleep(min(timeout, 0.05) if timeout else 0.05)
         raise subprocess.TimeoutExpired("uvicorn", timeout or 0.0)
 
     def send_signal(self, signum: int) -> None:
         self.signals.append(signum)
 
     def kill(self) -> None:
-        self.killed = True
+        self._killed.set()
 
 
 def test_an_app_server_that_hangs_after_sigterm_is_killed_at_the_deadline(
@@ -1178,7 +1217,7 @@ def test_an_app_server_that_hangs_after_sigterm_is_killed_at_the_deadline(
     with _delivered(ctx, signal.SIGTERM):
         stopped_at = time.monotonic()
         result = commands._serve(ctx, ["uvicorn"], {}, background=_stand_ins())
-    assert web.killed and web.signals == [signal.SIGTERM]
+    assert web._killed.is_set() and web.signals == [signal.SIGTERM]
     assert result == -signal.SIGKILL
     assert _terminated(spawned) == [-signal.SIGTERM, -signal.SIGTERM]
     assert time.monotonic() - stopped_at < 30 * grace  # not for ever

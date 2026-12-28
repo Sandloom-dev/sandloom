@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from fastapi import FastAPI
 
@@ -74,14 +76,19 @@ def _core_with_cache(*, supports=("get", "set")) -> CoreFacade:  # type: ignore[
     return core
 
 
-def test_preflight_passes_for_satisfiable_requirement() -> None:
+def test_preflight_passes_for_satisfiable_requirement(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     core = _core_with_cache(supports=("get", "set", "incr"))
     desc = ModuleDescriptor(
         name="m",
         version="1.0",
         capabilities=[CapabilityRequirement("cache", features=frozenset({"incr"}))],
     )
-    _preflight_capabilities(core, desc)  # no raise
+    with caplog.at_level(logging.WARNING):
+        result = _preflight_capabilities(core, desc)
+    assert result is None
+    assert caplog.records == []
 
 
 def test_preflight_fails_for_unsupported_feature() -> None:
@@ -106,24 +113,34 @@ def test_preflight_unknown_capability_raises() -> None:
         _preflight_capabilities(core, desc)
 
 
-def test_optional_requirement_does_not_raise() -> None:
+def test_optional_requirement_does_not_raise(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     core = _core_with_cache()
     desc = ModuleDescriptor(
         name="m",
         version="1.0",
         capabilities=[CapabilityRequirement("graph_store", required=False)],
     )
-    _preflight_capabilities(core, desc)  # warns, no raise
+    with caplog.at_level(logging.WARNING):
+        result = _preflight_capabilities(core, desc)
+    assert result is None
+    assert [r.getMessage() for r in caplog.records if "graph_store" in r.getMessage()]
 
 
-def test_preflight_skipped_without_infra() -> None:
+def test_preflight_skipped_without_infra(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     core = CoreFacade(app=FastAPI())  # no set_infra
     desc = ModuleDescriptor(
         name="m",
         version="1.0",
         capabilities=[CapabilityRequirement("graph_store")],
     )
-    _preflight_capabilities(core, desc)  # no infra → skipped
+    with caplog.at_level(logging.WARNING):
+        result = _preflight_capabilities(core, desc)
+    assert result is None
+    assert caplog.records == []
 
 
 def test_database_instances_from_capability() -> None:

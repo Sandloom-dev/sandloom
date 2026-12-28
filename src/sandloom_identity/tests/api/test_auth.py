@@ -201,19 +201,35 @@ class TestAuthAPIComprehensive:
         assert "account is not active" in data["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_login_with_2fa(self, async_client: AsyncClient, test_user: User):
-        """Test login that requires 2FA."""
-        # TODO: Implement when 2FA is fully set up
+    async def test_login_with_2fa(
+        self, async_client: AsyncClient, test_user: User, test_db: AsyncSession
+    ):
+        """Test login succeeds with a valid 2FA OTP when 2FA is enabled."""
+        import pyotp
+
+        from sandloom_identity.services.twofa_service import TwoFAService
+        from sandloom_identity.tests.utils.totp import enable_2fa
+
+        init = await TwoFAService.init_2fa(
+            test_user, test_db, current_password="TestPassword123!"
+        )
+        await enable_2fa(
+            test_user, init.secret, test_db, current_password="TestPassword123!"
+        )
+        await test_db.commit()
+
         login_data = {
             "email": test_user.email,
             "password": "TestPassword123!",
-            "otp": "123456",
+            "otp": pyotp.TOTP(init.secret).now(),
         }
 
         response = await async_client.post("/auth/login", json=login_data)
 
-        # Should still work for now (2FA not enforced)
-        assert response.status_code in [200, 400, 401]
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert "access_token" in data
+        assert "refresh_token" in data
 
     @pytest.mark.asyncio
     async def test_login_malformed_request(self, async_client: AsyncClient):
@@ -646,30 +662,26 @@ class TestAuthAPIComprehensive:
         assert logout_response.status_code == 204
 
     @pytest.mark.asyncio
-    async def test_concurrent_operations(self, async_client: AsyncClient):
-        """Test concurrent operations don't interfere."""
+    async def test_concurrent_operations(
+        self, real_uow_client: AsyncClient, test_redis
+    ):
+        """Test concurrent registrations succeed without interfering."""
         import asyncio
 
-        # Concurrent registrations
-        tasks: list = []
-        for i in range(5):
-            user_data = {
-                "email": f"concurrent{i}@example.com",
-                "full_name": f"Concurrent User {i}",
-                "password": "SecurePassword123!",
-            }
-            task = async_client.post("/auth/register", json=user_data)
-            tasks.append(task)
+        # real_uow_client gives each request its own DB session (as in production).
+        tasks = [
+            real_uow_client.post(
+                "/auth/register",
+                json={
+                    "email": f"concurrent{i}@example.com",
+                    "full_name": f"Concurrent User {i}",
+                    "password": "SecurePassword123!",
+                },
+            )
+            for i in range(5)
+        ]
 
-        responses = await asyncio.gather(*tasks, return_exceptions=True)
+        responses = await asyncio.gather(*tasks)
 
-        # All should succeed (or fail gracefully)
-        for response in responses:
-            if hasattr(response, "status_code"):
-                assert response.status_code in [
-                    202,
-                    400,
-                    422,
-                    429,
-                    500,
-                ]  # Include 500 for concurrent db issues
+        assert [response.status_code for response in responses] == [202] * 5
+        assert all(set(response.json()) == {"message"} for response in responses)

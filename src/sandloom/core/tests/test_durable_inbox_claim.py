@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -39,26 +40,69 @@ def _load_test_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def sessionmaker() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+@pytest_asyncio.fixture(scope="module")
+async def _inbox_engine() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL not configured for tests")
-    eng: AsyncEngine = create_async_engine(database_url, echo=False)
-    async with eng.begin() as conn:
-        await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
-        await conn.run_sync(
-            lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
+    if make_url(database_url).get_backend_name() == "postgresql":
+        schema = f"durable_inbox_{uuid.uuid4().hex[:10]}"
+        admin = create_async_engine(database_url, isolation_level="AUTOCOMMIT")
+        async with admin.connect() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        eng: AsyncEngine = create_async_engine(
+            database_url,
+            echo=False,
+            connect_args={"server_settings": {"search_path": schema}},
         )
-        await conn.run_sync(
-            lambda c: OutboxMessage.__table__.create(c, checkfirst=True)
+        try:
+            async with eng.begin() as conn:
+                await conn.run_sync(
+                    lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
+                )
+                await conn.run_sync(
+                    lambda c: OutboxMessage.__table__.create(c, checkfirst=True)
+                )
+            yield eng
+        finally:
+            await eng.dispose()
+            async with admin.connect() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            await admin.dispose()
+    else:
+        eng = create_async_engine(database_url, echo=False)
+        try:
+            async with eng.begin() as conn:
+                await conn.run_sync(
+                    lambda c: ConsumerInboxEntry.__table__.create(c, checkfirst=True)
+                )
+                await conn.run_sync(
+                    lambda c: OutboxMessage.__table__.create(c, checkfirst=True)
+                )
+            yield eng
+        finally:
+            await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def sessionmaker(
+    _inbox_engine: AsyncEngine,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    async with _inbox_engine.begin() as conn:
+        await conn.execute(
+            text("DELETE FROM consumer_inbox WHERE consumer LIKE 'test@%'")
         )
-        await conn.execute(text("DELETE FROM consumer_inbox"))
-    yield async_sessionmaker(bind=eng, expire_on_commit=False)
-    async with eng.begin() as conn:
-        await conn.execute(text("DELETE FROM consumer_inbox"))
-        await conn.execute(text("DELETE FROM outbox_messages"))
-    await eng.dispose()
+        await conn.execute(
+            text("DELETE FROM outbox_messages WHERE channel = 'core.x.v1'")
+        )
+    yield async_sessionmaker(bind=_inbox_engine, expire_on_commit=False)
+    async with _inbox_engine.begin() as conn:
+        await conn.execute(
+            text("DELETE FROM consumer_inbox WHERE consumer LIKE 'test@%'")
+        )
+        await conn.execute(
+            text("DELETE FROM outbox_messages WHERE channel = 'core.x.v1'")
+        )
 
 
 @pytest.mark.asyncio
@@ -232,7 +276,7 @@ async def test_inbox_purge_cli_loops_batches_in_separate_units_of_work(
     # 2 + 2 + 1: the short last batch ends the loop; each batch committed alone.
     assert units == 3
     assert await _remaining(sessionmaker, "test@cli") == ["e5"]
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="--batch must be > 0"):
         await inbox_purge(core, days=30, batch=0)
 
 

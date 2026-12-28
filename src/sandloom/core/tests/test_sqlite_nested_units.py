@@ -551,9 +551,11 @@ async def test_a_read_only_unit_is_no_writer_of_the_admission_scope(
     assert reader is not None
     with fresh_admission_scope(WriteAdmission()):
         async with reader() as unit:
-            await unit.session.execute(select(ITEMS.c.id))
+            assert (await unit.session.execute(select(ITEMS.c.id))).all() == []
         async with provider.uow_factory()() as writer:
             await writer.session.execute(insert(ITEMS).values(id=1))
+    async with reader() as unit:
+        assert (await unit.session.execute(select(ITEMS.c.id))).scalars().all() == [1]
 
 
 @pytest.mark.asyncio

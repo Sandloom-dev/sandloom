@@ -341,8 +341,13 @@ async def test_request_on_the_wire_is_pair_maced_with_tenant_context(
 # --------------------------------------------------------------------------
 
 
-async def _settle() -> None:
-    await asyncio.sleep(0.05)
+async def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            raise AssertionError("pool state did not settle in time")
+        await asyncio.sleep(0.002)
 
 
 @pytest.mark.asyncio
@@ -360,8 +365,10 @@ async def test_keep_alive_connection_is_reused(kind: str) -> None:
             assert pool.opened == 1
             assert (pool.state("active"), pool.state("idle")) == (0, 1)
     await client.aclose()
-    await _settle()
     if kind != "httpx":
+        await _wait_until(
+            lambda: pool.open_now == 0 and pool.closed() == {"shutdown": 1}
+        )
         assert pool.closed() == {"shutdown": 1}
         assert pool.open_now == 0
 
@@ -395,23 +402,30 @@ async def test_pool_is_bounded_per_peer_and_waits_are_observed(kind: str) -> Non
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", POOLED)
 async def test_pool_wait_is_bounded_by_the_timeout(kind: str) -> None:
+    release = asyncio.Event()
+
     async def hang(writer: asyncio.StreamWriter, call: Call) -> bool:
-        await asyncio.sleep(5)
+        await release.wait()
         return False
 
     client = make_client(kind, max_connections=1)
-    async with peer(hang) as p:
-        pool = Pool(kind, p.port)
-        proxy = proxy_for(p.url, client, timeout=0.2)
-        outcomes = await asyncio.gather(
-            proxy.ping(), proxy.ping(), return_exceptions=True
-        )
-        assert all(isinstance(o, RemoteServiceUnavailable) for o in outcomes)
-        assert {o.code for o in outcomes} == {"rpc_timeout"}  # type: ignore[union-attr]
-        await _settle()
-        assert pool.open_now == 0  # nothing hung
-        assert set(pool.closed()) == {"timeout"}
-        assert _sample("sandloom_rpc_client_pool_waiting", pool.labels) == 0
+    try:
+        async with peer(hang) as p:
+            pool = Pool(kind, p.port)
+            proxy = proxy_for(p.url, client, timeout=0.2)
+            outcomes = await asyncio.gather(
+                proxy.ping(), proxy.ping(), return_exceptions=True
+            )
+            assert all(isinstance(o, RemoteServiceUnavailable) for o in outcomes)
+            assert {o.code for o in outcomes} == {"rpc_timeout"}  # type: ignore[union-attr]
+            await _wait_until(
+                lambda: pool.open_now == 0 and set(pool.closed()) == {"timeout"}
+            )
+            assert pool.open_now == 0  # nothing hung
+            assert set(pool.closed()) == {"timeout"}
+            assert _sample("sandloom_rpc_client_pool_waiting", pool.labels) == 0
+    finally:
+        release.set()
     await client.aclose()
 
 
@@ -423,7 +437,7 @@ async def test_idle_connections_are_evicted(kind: str) -> None:
         pool = Pool(kind, p.port)
         proxy = proxy_for(p.url, client)
         assert await proxy.ping() == "pong"
-        await asyncio.sleep(0.2)
+        await _wait_until(lambda: pool.closed() == {"idle_eviction": 1})
         assert await proxy.ping() == "pong"
         assert p.connections == 2
         assert pool.opened == 2
@@ -446,8 +460,10 @@ async def test_connection_close_response_is_not_reused(kind: str) -> None:
         assert await proxy.ping() == "pong"
         assert p.connections == 2
         assert len(p.requests) == 2  # no retry was needed
-        await _settle()
         if kind != "httpx":
+            await _wait_until(
+                lambda: pool.open_now == 0 and pool.closed() == {"connection_close": 2}
+            )
             assert pool.closed() == {"connection_close": 2}
             assert pool.open_now == 0
     await client.aclose()
@@ -511,7 +527,9 @@ async def test_peer_closes_mid_response_is_retried_once(kind: str) -> None:
         assert await proxy.ping() == "pong"
         assert len(p.requests) == 2  # the existing single transport retry
         if kind != "httpx":
-            await _settle()
+            await _wait_until(
+                lambda: pool.open_now == 1 and sum(pool.closed().values()) == 1
+            )
             assert pool.open_now == 1
             assert sum(pool.closed().values()) == 1
     await client.aclose()
@@ -533,7 +551,7 @@ async def test_peer_closing_mid_response_twice_is_503(kind: str) -> None:
         assert "RemoteProtocolError" in str(info.value.detail)
         assert len(p.requests) == 2
         if kind != "httpx":
-            await _settle()
+            await _wait_until(lambda: pool.open_now == 0)
             assert pool.open_now == 0
     await client.aclose()
 
@@ -551,7 +569,10 @@ async def test_peer_restart_reconnects_transparently_when_nothing_was_sent(
     assert await proxy.ping() == "pong"
     port = p.port
     await p.stop()  # the pooled connection is now stale
-    await asyncio.sleep(0.05)  # the FIN reaches the client
+    if kind != "httpx":
+        await _wait_until(lambda: pool.closed() == {"peer_close": 1})
+    else:
+        await asyncio.sleep(0.05)  # wait for the FIN to reach httpx's pool
     restarted = Peer()
     await restarted.start(port=port)
     try:
@@ -590,26 +611,33 @@ async def test_request_written_then_peer_dies_uses_the_existing_retry(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ALL)
 async def test_slow_peer_times_out_and_discards_the_connection(kind: str) -> None:
+    release = asyncio.Event()
+
     async def never(writer: asyncio.StreamWriter, call: Call) -> bool:
-        await asyncio.sleep(5)
+        await release.wait()
         return False
 
     client = make_client(kind)
-    async with peer(never) as p:
-        pool = Pool(kind, p.port)
-        # Each attempt times out on its own; the call's overall deadline is
-        # 3 x the timeout, so 1 x the timeout is left for connecting and
-        # discovery. At 0.1 s a loaded machine used that up and the overall
-        # deadline cancelled the retry ({"timeout": 1, "cancelled": 1}).
-        proxy = proxy_for(p.url, client, timeout=0.5)
-        with pytest.raises(RemoteServiceUnavailable) as info:
-            await proxy.ping()
-        assert info.value.code == "rpc_timeout"
-        assert len(p.requests) == 2  # one retry, as before
-        if kind != "httpx":
-            await _settle()
-            assert pool.open_now == 0
-            assert pool.closed() == {"timeout": 2}
+    try:
+        async with peer(never) as p:
+            pool = Pool(kind, p.port)
+            # Each attempt times out on its own; the call's overall deadline is
+            # 3 x the timeout, so 1 x the timeout is left for connecting and
+            # discovery. At 0.1 s a loaded machine used that up and the overall
+            # deadline cancelled the retry ({"timeout": 1, "cancelled": 1}).
+            proxy = proxy_for(p.url, client, timeout=0.5)
+            with pytest.raises(RemoteServiceUnavailable) as info:
+                await proxy.ping()
+            assert info.value.code == "rpc_timeout"
+            assert len(p.requests) == 2  # one retry, as before
+            if kind != "httpx":
+                await _wait_until(
+                    lambda: pool.open_now == 0 and pool.closed() == {"timeout": 2}
+                )
+                assert pool.open_now == 0
+                assert pool.closed() == {"timeout": 2}
+    finally:
+        release.set()
     await client.aclose()
 
 
@@ -641,7 +669,9 @@ async def test_oversized_response_is_502_and_not_retried(
         assert info.value.status_code == 502
         assert "RPC_MAX_RESPONSE_BYTES" in str(info.value.detail)
         assert len(p.requests) == 1
-        await _settle()
+        await _wait_until(
+            lambda: set(pool.closed()) <= {"oversize"} and pool.open_now <= 1
+        )
         # aiohttp reads ahead: a body it already received IN FULL left the
         # connection at a clean message boundary and back in the pool;
         # otherwise it is closed as "oversize".
@@ -703,13 +733,15 @@ async def test_cancellation_mid_call_discards_the_connection(kind: str) -> None:
 async def test_unsolicited_bytes_never_reach_the_next_call(kind: str) -> None:
     client = make_client(kind)
     async with peer() as p:
+        pool = Pool(kind, p.port)
         proxy = proxy_for(p.url, client)
         assert await proxy.ping() == "pong"
         stale = rpc_wire._pack({"ok": True, "result": "STALE"})
         p.writers[0].write(
             b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n" % len(stale) + stale
         )
-        await _settle()
+        await p.writers[0].drain()
+        await _wait_until(lambda: pool.open_now == 0)
         assert await proxy.ping() == "pong"
         assert await proxy.ping() == "pong"
     await client.aclose()

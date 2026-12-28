@@ -95,17 +95,32 @@ async def test_concurrent_password_reset_consumes_nonce_only_once(
     from sandloom.sdk.testing import committing_uow
     from sandloom_identity.services.auth_service import AuthService
     from sandloom_identity.tests.services.test_auth_hardening import _issue_reset_token
+    from sandloom_identity.utils import email_token_utils
 
     user = await make_user("reset-concurrent-review@example.com")
     token = await _issue_reset_token(test_db, user)
     maker = async_sessionmaker(test_engine, expire_on_commit=False)
-    original = AuthService.ahash_password
+    original_hash = AuthService.ahash_password
+    original_read = email_token_utils.read_any_password_token
+    first_in_hash = asyncio.Event()
+    second_entered = asyncio.Event()
 
-    async def slow_hash(password):
-        await asyncio.sleep(0.03)
-        return await original(password)
+    async def gated_hash(password):
+        # Hold the first caller inside ahash_password (while it owns the FOR UPDATE
+        # lock) until the second caller enters reset_password, avoiding a deadlock
+        # that a barrier inside ahash_password would cause.
+        if not first_in_hash.is_set():
+            first_in_hash.set()
+            await asyncio.wait_for(second_entered.wait(), timeout=10)
+        return await original_hash(password)
 
-    monkeypatch.setattr(AuthService, "ahash_password", slow_hash)
+    def spy_read(raw_token):
+        if first_in_hash.is_set():
+            second_entered.set()
+        return original_read(raw_token)
+
+    monkeypatch.setattr(AuthService, "ahash_password", gated_hash)
+    monkeypatch.setattr(email_token_utils, "read_any_password_token", spy_read)
 
     async def reset():
         try:
@@ -115,7 +130,23 @@ async def test_concurrent_password_reset_consumes_nonce_only_once(
         except HTTPException as exc:
             return exc.status_code
 
-    assert sorted(await asyncio.gather(reset(), reset()), key=str) == [400, "applied"]
+    task1 = asyncio.create_task(reset())
+    task2: asyncio.Task | None = None
+    try:
+        await asyncio.wait_for(first_in_hash.wait(), timeout=10)
+        task2 = asyncio.create_task(reset())
+        results = await asyncio.gather(task1, task2)
+    except BaseException:
+        second_entered.set()
+        for pending in (task1, task2):
+            if pending is not None and not pending.done():
+                pending.cancel()
+        await asyncio.gather(
+            *(t for t in (task1, task2) if t is not None), return_exceptions=True
+        )
+        raise
+
+    assert sorted(results, key=str) == [400, "applied"]
 
 
 @pytest.mark.asyncio

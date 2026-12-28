@@ -78,15 +78,19 @@ async def _spendy_endpoint() -> dict[str, str]:
 @pytest.fixture(autouse=True, scope="module")
 def _mount_demo_router(sandloom_app: Any):
     app = sandloom_app
-
-    app.include_router(_demo_router)
-    yield
-    # FastAPI has no public unmount; rebuilding routes keeps test isolation
-    app.router.routes = [
-        r
-        for r in app.router.routes
-        if not getattr(r, "path", "").startswith("/api/v1/_billing_guard_demo")
-    ]
+    before = {id(r) for r in app.router.routes}
+    try:
+        app.include_router(_demo_router)
+        yield
+    finally:
+        # FastAPI has no public unmount; drop only the routes we mounted.
+        app.router.routes = [
+            r
+            for r in app.router.routes
+            if id(r) in before
+            or not getattr(r, "path", "").startswith("/api/v1/_billing_guard_demo")
+        ]
+        app.openapi_schema = None
 
 
 @pytest.mark.asyncio

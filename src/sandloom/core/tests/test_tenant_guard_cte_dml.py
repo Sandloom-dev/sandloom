@@ -36,6 +36,7 @@ from sqlalchemy import (
     insert,
     select,
     table,
+    text,
     union,
     update,
 )
@@ -117,21 +118,47 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def env() -> AsyncGenerator[_Env, None]:
+async def _clear_rows(engine: AsyncEngine) -> None:
+    """Empty every table of ``_Base.metadata`` without dropping the schema."""
+    tables = list(reversed(_Base.metadata.sorted_tables))
+    with unscoped():
+        async with engine.begin() as conn:
+            names = ", ".join(
+                conn.dialect.identifier_preparer.quote(t.name) for t in tables
+            )
+            await conn.execute(text(f"TRUNCATE TABLE {names} RESTART IDENTITY CASCADE"))
+
+
+@pytest_asyncio.fixture(scope="module")
+async def _env_schema() -> AsyncGenerator[AsyncEngine, None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.fail("DATABASE_URL not set: the guard test needs a PostgreSQL URL")
     engine = create_async_engine(database_url)
     # the cursor hook every kernel-built engine carries (the drivers install it)
     install_write_admission(engine)
-    with unscoped():  # schema DDL names every table: system work (ADR-0018)
-        async with engine.begin() as conn:
-            await conn.run_sync(_Base.metadata.drop_all)
-            await conn.run_sync(_Base.metadata.create_all)
+    try:
+        with unscoped():  # schema DDL names every table: system work (ADR-0018)
+            async with engine.begin() as conn:
+                await conn.run_sync(_Base.metadata.drop_all)
+                await conn.run_sync(_Base.metadata.create_all)
+        yield engine
+    finally:
+        try:
+            with unscoped():
+                async with engine.begin() as conn:
+                    await conn.run_sync(_Base.metadata.drop_all)
+        finally:
+            await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def env(_env_schema: AsyncEngine) -> AsyncGenerator[_Env, None]:
+    _env_schema.sync_engine.clear_compiled_cache()
+    await _clear_rows(_env_schema)
     state = _Env(
-        engine=engine,
-        maker=async_sessionmaker(engine, expire_on_commit=False),
+        engine=_env_schema,
+        maker=async_sessionmaker(_env_schema, expire_on_commit=False),
         tenant_a=uuid.uuid4(),
         tenant_b=uuid.uuid4(),
         a_id=uuid.uuid4(),
@@ -148,13 +175,7 @@ async def env() -> AsyncGenerator[_Env, None]:
                 ]
             )
             await session.commit()
-    try:
-        yield state
-    finally:
-        with unscoped():
-            async with engine.begin() as conn:
-                await conn.run_sync(_Base.metadata.drop_all)
-        await engine.dispose()
+    yield state
 
 
 async def _names(env: _Env) -> dict[uuid.UUID, str]:

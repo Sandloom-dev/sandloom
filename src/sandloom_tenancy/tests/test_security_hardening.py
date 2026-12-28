@@ -348,20 +348,18 @@ async def test_invitation_events_carry_no_email_and_actions_are_audited(
     assert (str(user_b_id), ROLE_OWNER) in role_changes
     assert (str(owner_id), ROLE_ADMIN) in role_changes
 
-    actions = [a for a, _ in captured["audit"]]
-    assert actions == [
-        "tenancy.invitation.created",
-        "tenancy.invitation.created",
-        "tenancy.invitation.revoked",
-        "tenancy.invitation.accepted",
-        "tenancy.member.role_changed",
-        "tenancy.organization.ownership_transferred",
-        "tenancy.member.removed",
+    assert [(a, kw["actor_id"]) for a, kw in captured["audit"]] == [
+        ("tenancy.invitation.created", owner_id),
+        ("tenancy.invitation.created", owner_id),
+        ("tenancy.invitation.revoked", owner_id),
+        ("tenancy.invitation.accepted", user_b_id),
+        ("tenancy.member.role_changed", owner_id),
+        ("tenancy.organization.ownership_transferred", owner_id),
+        ("tenancy.member.removed", user_b_id),
     ]
     for _, kwargs in captured["audit"]:
         flat = repr(kwargs.get("data"))
         assert "@" not in flat  # no e-mail in audit data
-        assert kwargs["actor_id"] is not None
 
 
 @pytest.mark.asyncio

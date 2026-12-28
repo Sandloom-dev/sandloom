@@ -214,25 +214,34 @@ async def test_blocked_user_cannot_login_with_password_2fa(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_closed", [True, False])
 async def test_issuer_block_check_on_cache_outage(
     test_user: User,
     test_db: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    fail_closed: bool,
 ) -> None:
-    """Redis down: issuance fails closed (503) or proceeds (fail-open)."""
+    """Redis down with fail-closed enabled: issuance refuses with 503."""
     from fastapi import HTTPException
 
     from sandloom_identity.services.token_service import TokenService
 
-    monkeypatch.setattr(settings, "auth_revocation_fail_closed", fail_closed)
+    monkeypatch.setattr(settings, "auth_revocation_fail_closed", True)
     use_security_store(monkeypatch, InMemoryAtomicStore(broken=True))
-    if fail_closed:
-        with pytest.raises(HTTPException) as exc:
-            await TokenService.create_tokens(test_user, test_db)
-        assert exc.value.status_code == 503
-        assert await _refresh_rows(test_db, test_user) == []
-    else:
-        pair = await TokenService.create_tokens(test_user, test_db)
-        assert pair.access_token
+    with pytest.raises(HTTPException) as exc:
+        await TokenService.create_tokens(test_user, test_db)
+    assert exc.value.status_code == 503
+    assert await _refresh_rows(test_db, test_user) == []
+
+
+@pytest.mark.asyncio
+async def test_issuer_block_check_on_cache_outage_fail_open(
+    test_user: User,
+    test_db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis down with fail-closed disabled: issuance proceeds."""
+    from sandloom_identity.services.token_service import TokenService
+
+    monkeypatch.setattr(settings, "auth_revocation_fail_closed", False)
+    use_security_store(monkeypatch, InMemoryAtomicStore(broken=True))
+    pair = await TokenService.create_tokens(test_user, test_db)
+    assert pair.access_token

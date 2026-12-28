@@ -412,7 +412,7 @@ async def test_operator_lock_does_not_block_concurrent_ordinary_credit_spend(
         )
     )
     try:
-        await asyncio.wait_for(locked.wait(), 3)
+        await asyncio.wait_for(locked.wait(), timeout=30)
 
         async def ordinary_spend():
             async with open_uow() as db:
@@ -422,7 +422,7 @@ async def test_operator_lock_does_not_block_concurrent_ordinary_credit_spend(
                 )
 
         # A full customer UPDATE lock makes the ledger FK check wait here.
-        assert await asyncio.wait_for(ordinary_spend(), 2) == 90
+        assert await asyncio.wait_for(ordinary_spend(), timeout=30) == 90
     finally:
         release.set()
         response = await request

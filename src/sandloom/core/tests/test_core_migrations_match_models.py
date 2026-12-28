@@ -183,7 +183,11 @@ def two_databases() -> Iterator[tuple[sa.Engine, sa.Engine]]:
         for engine in engines:
             with engine.begin() as connection:
                 connection.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-        yield engines[0], engines[1]
+        try:
+            yield engines[0], engines[1]
+        finally:
+            for engine in engines:
+                engine.dispose()
 
 
 def _index_drift(

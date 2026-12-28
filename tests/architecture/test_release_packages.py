@@ -56,6 +56,7 @@ def run(tooling: Path, code: str) -> object:
         text=True,
         capture_output=True,
         cwd=tooling,
+        timeout=60,
     )  # fmt: skip
     return json.loads(done.stdout.strip().splitlines()[-1])
 
@@ -310,6 +311,7 @@ def test_the_reviewed_directory_carries_the_list_for_the_privileged_job(
         capture_output=True,
         text=True,
         cwd=repo,
+        timeout=60,
     )
     # Only the reviewed directory is importable: no checkout, no repository.
     done = subprocess.run(
@@ -327,6 +329,7 @@ def test_the_reviewed_directory_carries_the_list_for_the_privileged_job(
         capture_output=True,
         text=True,
         cwd=tmp_path,
+        timeout=60,
     )
     loaded, planned, origin = json.loads(done.stdout.strip().splitlines()[-1])
     assert loaded == names == planned

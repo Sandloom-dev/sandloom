@@ -308,20 +308,22 @@ async def test_dead_after_a_statement_ran_is_a_503_not_a_retry(
 
 
 async def test_concurrent_use_is_not_reclassified(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, admin: AsyncEngine
 ) -> None:
     """A genuine concurrent-use error on a LIVE connection keeps its type."""
     engine = _engine(monkeypatch, "plain")
     try:
         async with engine.connect() as conn:
             raw = (await conn.get_raw_connection()).driver_connection
+            pid = raw.get_server_pid()
             busy = asyncio.create_task(raw.execute("SELECT pg_sleep(0.3)"))
-            await asyncio.sleep(0.05)
-            with pytest.raises(DBAPIError) as caught:
+            await _wait_running(admin, pid, "pg_sleep")
+            with pytest.raises(
+                DBAPIError, match="another operation is in progress"
+            ) as caught:
                 await conn.execute(text("SELECT 1"))
             await busy
             await conn.rollback()
-        assert "another operation is in progress" in str(caught.value)
         assert not isinstance(caught.value, DatabaseUnavailable)
         assert not caught.value.connection_invalidated
         assert not is_dead_connection_error(caught.value)

@@ -52,21 +52,39 @@ def _value(name: str, labels: dict[str, str] | None = None) -> float:
 # -- B-07: outbox oldest pending age -----------------------------------------
 
 
-@pytest_asyncio.fixture
-async def outbox_engine() -> AsyncGenerator[AsyncEngine, None]:
+@pytest_asyncio.fixture(scope="module")
+async def _outbox_engine_schema() -> AsyncGenerator[AsyncEngine, None]:
     from sandloom.core.sql_alchemy.models.outbox import OutboxMessage
 
     url = os.getenv("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not configured for tests")
     eng = create_async_engine(url, echo=False)
-    async with eng.begin() as conn:
-        await conn.run_sync(lambda c: OutboxMessage.__table__.drop(c, checkfirst=True))
-        await conn.run_sync(OutboxMessage.metadata.create_all)
-    yield eng
-    async with eng.begin() as conn:
-        await conn.execute(text("DELETE FROM outbox_messages"))
-    await eng.dispose()
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(
+                lambda c: OutboxMessage.__table__.drop(c, checkfirst=True)
+            )
+            await conn.run_sync(OutboxMessage.metadata.create_all)
+        yield eng
+    finally:
+        await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def outbox_engine(
+    _outbox_engine_schema: AsyncEngine,
+) -> AsyncGenerator[AsyncEngine, None]:
+    try:
+        yield _outbox_engine_schema
+    finally:
+        async with _outbox_engine_schema.begin() as conn:
+            if _outbox_engine_schema.dialect.name == "postgresql":
+                await conn.execute(
+                    text("TRUNCATE TABLE outbox_messages RESTART IDENTITY CASCADE")
+                )
+            else:
+                await conn.execute(text("DELETE FROM outbox_messages"))
 
 
 def _factory(engine: AsyncEngine) -> Any:
@@ -126,8 +144,8 @@ async def test_outbox_age_query_is_answerable_from_the_relay_index(
     outbox_engine: AsyncEngine,
 ) -> None:
     """No new full scan: the partial relay index answers ``min(emitted_at)``."""
-    async with outbox_engine.connect() as conn:
-        await conn.execute(text("SET enable_seqscan = off"))
+    async with outbox_engine.begin() as conn:
+        await conn.execute(text("SET LOCAL enable_seqscan = off"))
         plan = "\n".join(
             row[0]
             for row in await conn.execute(

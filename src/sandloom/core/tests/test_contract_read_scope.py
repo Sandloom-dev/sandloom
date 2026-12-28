@@ -14,7 +14,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -152,13 +152,9 @@ _CORE: list[CoreFacade] = []
 _BARRIER: list[asyncio.Event] = []
 
 
-@pytest_asyncio.fixture
-async def provider(
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[SQLAlchemyDatabaseProvider]:
+@pytest_asyncio.fixture(scope="module")
+async def _scope_provider() -> AsyncIterator[SQLAlchemyDatabaseProvider]:
     url = _database_url()
-    mem = InMemoryAtomicStore()
-    monkeypatch.setattr(idempotency_cache_store, "atomic_store", lambda role: mem)
     db = create_sqlalchemy_database(
         InstanceConfig(
             capability="database",
@@ -189,6 +185,24 @@ async def provider(
             await conn.execute(text(f"DROP TABLE IF EXISTS {TABLE}"))
             await _clear_command_log(conn)
         await db.aclose()
+
+
+@pytest_asyncio.fixture
+async def provider(
+    _scope_provider: SQLAlchemyDatabaseProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[SQLAlchemyDatabaseProvider]:
+    mem = InMemoryAtomicStore()
+    monkeypatch.setattr(idempotency_cache_store, "atomic_store", lambda role: mem)
+    async with _scope_provider.engine.begin() as conn:
+        await conn.execute(text(f"DELETE FROM {TABLE}"))
+        await _clear_command_log(conn)
+    try:
+        yield _scope_provider
+    finally:
+        async with _scope_provider.engine.begin() as conn:
+            await conn.execute(text(f"DELETE FROM {TABLE}"))
+            await _clear_command_log(conn)
 
 
 async def _clear_command_log(conn: AsyncConnection) -> None:
@@ -318,7 +332,7 @@ async def test_failed_call_discards_the_shared_transaction(core: CoreFacade) -> 
     svc = core.get_service(SERVICE)
     async with contract_read_scope(memo=False, idle_ms=-1) as scope:
         await svc.backend_pid()
-        with pytest.raises(Exception, match="no_such_table_xyz"):
+        with pytest.raises(DBAPIError, match="no_such_table_xyz"):
             await svc.boom()
         # The aborted transaction was dropped: the next call works.
         assert isinstance(await svc.backend_pid(), int)
@@ -339,14 +353,23 @@ async def test_nested_and_concurrent_calls_fall_back_to_their_own_uow(
 
 
 @pytest.mark.asyncio
-async def test_idle_connection_is_returned_to_the_pool(core: CoreFacade) -> None:
+async def test_idle_connection_is_returned_to_the_pool(
+    core: CoreFacade, monkeypatch: pytest.MonkeyPatch
+) -> None:
     svc = core.get_service(SERVICE)
     async with contract_read_scope(memo=False, idle_ms=1) as scope:
+        released = asyncio.Event()
+        scope_cls = type(scope)
+        real_on_idle = scope_cls._on_idle
+
+        def on_idle(self: Any, *args: Any) -> None:
+            real_on_idle(self, *args)
+            if self is scope:
+                released.set()
+
+        monkeypatch.setattr(scope_cls, "_on_idle", on_idle)
         await svc.backend_pid()
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            if scope.stats["released_idle"]:
-                break
+        await asyncio.wait_for(released.wait(), timeout=5.0)
         assert scope.stats["released_idle"] == 1
         await svc.backend_pid()
     assert scope.stats["opened"] == 2
