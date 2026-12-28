@@ -115,7 +115,7 @@ def test_uv_cache_has_one_writer_per_python_and_explicit_readers(runner):
 
 
 #: Of a Python's matrix rows split into parts, only the unsharded row or first saves the cache.
-PART_WRITES = "${{ !matrix.part || matrix.part == '1/2' || matrix.part == '1/3' }}"
+PART_WRITES = "${{ !matrix.part || matrix.part == '1/2' || matrix.part == '1/4' }}"
 
 
 def test_serial_gate_only_omits_probes_still_covered_by_the_full_matrix(runner):
@@ -171,22 +171,29 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
             "python": "3.12",
             "coverage": False,
             "slow": False,
-            "part": "1/3",
+            "part": "1/4",
             "ledger": "part1",
         },
         {
             "python": "3.12",
             "coverage": False,
             "slow": False,
-            "part": "2/3",
+            "part": "2/4",
             "ledger": "part2",
         },
         {
             "python": "3.12",
             "coverage": False,
             "slow": False,
-            "part": "3/3",
+            "part": "3/4",
             "ledger": "part3",
+        },
+        {
+            "python": "3.12",
+            "coverage": False,
+            "slow": False,
+            "part": "4/4",
+            "ledger": "part4",
         },
     ]
     # The parts share one seed, so together they are the whole suite.
@@ -505,7 +512,10 @@ def test_the_kernel_lane_is_two_parallel_jobs_that_drop_nothing():
         without_redis["if"]
         == "${{ needs.changes.outputs.kernel == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'kernel-without-redis') }}"
     )
-    assert with_redis["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2]}}
+    assert with_redis["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"shard": [1, 2, 3, 4]},
+    }
     assert "kernel-without-redis" in jobs["ci-required"]["needs"]
     oracle = (
         "src/sandloom/core/tests/test_nesting_policy.py"
@@ -525,7 +535,7 @@ def test_the_kernel_lane_is_two_parallel_jobs_that_drop_nothing():
     assert "not slow" not in second
     assert (
         "-n auto --dist loadfile --durations=25"
-        " --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/2"
+        " --sandloom-shuffle=${{ github.run_id }} --sandloom-shard=${{ matrix.shard }}/4"
         " --sandloom-durations=tools/ci/durations-parallel.json" in first
     )
     assert "-p tools.ci.no_batteries" in first
