@@ -44,6 +44,7 @@ from sandloom.core.tests.test_tenant_rls import (  # noqa: F401 - fixture re-exp
     TENANT_B,
     _Env,
     _load_env,
+    _rls_schema,
     rls,
 )
 

@@ -29,8 +29,8 @@ from sandloom_billing.tests.test_operation_intents import (
     sessions,  # noqa: F401 - fixture
 )
 from sandloom_billing.tests.test_webhook_hardening import (
-    NOW,
     _customer,
+    _now,
     _post,
     _sub_event,
 )
@@ -72,17 +72,18 @@ async def _audits(db: AsyncSession, action: str) -> int:
 async def test_change_to_an_unknown_price_withdraws_the_entitlements(
     async_client: AsyncClient, test_db: AsyncSession, catalog: Any, intentless: Any
 ) -> None:
+    now = _now()
     intentless(True)  # isolate the price rule from the intent policy
     customer = await _customer(test_db)
     await _post(
-        async_client, _sub_event("customer.subscription.created", created=NOW - 100)
+        async_client, _sub_event("customer.subscription.created", created=now - 100)
     )
     assert await BillingService.check_subscription_active(customer.id, test_db)
 
     resp = await _post(
         async_client,
         _with_price(
-            _sub_event("customer.subscription.updated", created=NOW),
+            _sub_event("customer.subscription.updated", created=now),
             "price_not_in_catalog",
         ),
     )
@@ -105,7 +106,7 @@ async def test_new_subscription_with_an_unknown_price_grants_nothing(
     resp = await _post(
         async_client,
         _with_price(
-            _sub_event("customer.subscription.created", created=NOW),
+            _sub_event("customer.subscription.created", created=_now()),
             "price_not_in_catalog",
         ),
     )

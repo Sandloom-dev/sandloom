@@ -294,19 +294,19 @@ async def _wait_blocked_on_lock(
     racer: asyncio.Task[bool],
 ) -> None:
     """Wait until backend ``pid`` blocks on a lock held by the first claim."""
-    async with sessionmaker() as observer:
-        for _ in range(500):
-            if racer.done():
-                raise AssertionError("the second claim must wait for the first")
+    for _ in range(500):
+        if racer.done():
+            raise AssertionError("the second claim must wait for the first")
+        async with sessionmaker() as observer:
             wait_event_type = (
                 await observer.execute(
                     text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :p"),
                     {"p": pid},
                 )
             ).scalar_one_or_none()
-            if wait_event_type == "Lock":
-                return
-            await asyncio.sleep(0.01)
+        if wait_event_type == "Lock":
+            return
+        await asyncio.sleep(0.01)
     raise AssertionError(f"backend {pid} never blocked on the first claim's lock")
 
 
