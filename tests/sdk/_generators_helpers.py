@@ -7,19 +7,36 @@ instead of serialising them on one worker.
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import importlib
 import importlib.util
+import io
 import json
+import os
+import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
+from dotenv import load_dotenv
 
-from sandloom.core.cli import add
+import sandloom.core.config.module_settings as _module_settings
+import sandloom.core.config.settings as _settings_mod
+import sandloom.core.descriptors.module_names as _module_names
+import sandloom.core.infra.config as _infra_config
+import sandloom.core.loader.plugin_loader as _plugin_loader
+from sandloom.core.cli import add, generated
 from sandloom.core.cli.project import generate_project
+from sandloom.core.observability import log_level as _log_level
+from sandloom.core.sql_alchemy.base import Base as _Base
+from sandloom.core.testing.connections import apply_test_pool_profile
+from sandloom.core.testing.workers import apply_test_overrides
 from sandloom.core.tests._root_support import redis_free_infra_env
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -27,11 +44,21 @@ SDK = BACKEND / "src" / "sandloom" / "sdk"
 EXAMPLES = BACKEND / "examples"
 CELERY_INSTALLED = importlib.util.find_spec("sandloom_celery") is not None
 
+_TEMPLATE_ROOT = Path(tempfile.mkdtemp(prefix="sandloom-sdk-gen-tpl-"))
+atexit.register(shutil.rmtree, _TEMPLATE_ROOT, True)
+_TEMPLATES: dict[str, Path] = {}
+_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")
+
 DROP_RECORD = (
     '    @command(idempotency_key="operation_key")\n'
     "    async def record(self, amount: int, operation_key: str) -> int:\n"
     "        return amount\n"
 )
+
+
+def _purge_probe_modules() -> None:
+    for name in [m for m in sys.modules if m == "probe" or m.startswith("probe.")]:
+        del sys.modules[name]
 
 
 @contextmanager
@@ -45,8 +72,7 @@ def isolate_probe_app() -> Iterator[None]:
         yield
     finally:
         sys.path[:] = path
-        for name in [m for m in sys.modules if m == "probe" or m.startswith("probe.")]:
-            del sys.modules[name]
+        _purge_probe_modules()
 
 
 def set_redis_free_infra_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,9 +83,140 @@ def set_redis_free_infra_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(key, value)
 
 
-def app(tmp_path: Path, *, everything: bool = True) -> Path:
-    generate_project("probe", tmp_path, sample_module="notes")
-    root = tmp_path / "probe"
+def _snapshot_sqlalchemy_state() -> tuple[set[str], set[str], set[Any]]:
+    return (
+        set(_Base.metadata.tables),
+        set(_Base.registry._class_registry),
+        set(_Base.registry.mappers),
+    )
+
+
+def _restore_sqlalchemy_state(saved: tuple[set[str], set[str], set[Any]]) -> None:
+    saved_tables, saved_registry, saved_mappers = saved
+    for mapper in list(_Base.registry.mappers):
+        if mapper not in saved_mappers:
+            _Base.registry._dispose_manager_and_mapper(mapper.class_manager)
+    for name in list(_Base.metadata.tables):
+        if name not in saved_tables:
+            _Base.metadata.remove(_Base.metadata.tables[name])
+    for key in list(_Base.registry._class_registry):
+        if key not in saved_registry:
+            _Base.registry._class_registry.pop(key, None)
+
+
+def _save_settings_state() -> tuple[type[Any], dict[str, Any]]:
+    target = _settings_mod.settings
+    cls = object.__getattribute__(target, "__class__")
+    slots: dict[str, Any] = {}
+    for slot in _settings_mod._STATE_SLOTS:
+        try:
+            value = object.__getattribute__(target, slot)
+        except AttributeError:
+            continue
+        slots[slot] = value.copy() if isinstance(value, (dict, set)) else value
+    return cls, slots
+
+
+def _restore_settings_state(saved: tuple[type[Any], dict[str, Any]]) -> None:
+    target = _settings_mod.settings
+    cls, slots = saved
+    object.__setattr__(target, "__class__", cls)
+    for slot in _settings_mod._STATE_SLOTS:
+        if slot in slots:
+            object.__setattr__(target, slot, slots[slot])
+        else:
+            with contextlib.suppress(AttributeError):
+                object.__delattr__(target, slot)
+
+
+def run_generate(root: Path, *options: str) -> tuple[int, str]:
+    """Run ``sandloom generate [options]`` in-process for ``root`` with full
+    isolation of env, cwd, ``sys.path``, ``probe*`` modules, settings, and
+    kernel config caches (merges stderr into stdout like ``add.run_generate``).
+
+    Real CLI -> subprocess boundary coverage stays on ``add.main(...)`` tests
+    (``test_sandloom_add_runs_generate_at_the_end``,
+    ``test_sandloom_add_with_no_tenant_generates_and_checks_clean``,
+    ``test_sandloom_add_module_takes_entity_empty_and_settings``).
+    """
+    resolved = root.resolve()
+    saved_env = os.environ.copy()
+    saved_cwd = os.getcwd()
+    saved_path = list(sys.path)
+    saved_settings = _save_settings_state()
+    saved_snapshot = _module_settings._PROCESS_SNAPSHOT
+    saved_env_file = _module_settings._PROCESS_ENV_FILE
+    saved_app_pin = _infra_config._APP
+    saved_global_pin = _infra_config._PIN
+    saved_module_cache = _module_names._cache
+    saved_defaulted_modules = _plugin_loader._defaulted_modules
+    saved_sqlalchemy = _snapshot_sqlalchemy_state()
+    saved_log_default = _log_level.requested_default()
+    buf = io.StringIO()
+
+    try:
+        _log_level.request_default("WARNING")
+        env_test = resolved / ".env.test"
+        if env_test.is_file():
+            load_dotenv(dotenv_path=env_test, override=True)
+            local = resolved / ".env.test.local"
+            if local.is_file():
+                load_dotenv(dotenv_path=local, override=False)
+            apply_test_pool_profile()
+            apply_test_overrides(create_database=False)
+        os.chdir(resolved)
+        _purge_probe_modules()
+        importlib.invalidate_caches()
+        _infra_config._APP = None
+        _infra_config._PIN = None
+        _plugin_loader._defaulted_modules = None
+        object.__setattr__(
+            _settings_mod.settings, "__class__", _settings_mod._UnloadedSettings
+        )
+        _settings_mod._load_into(_settings_mod.settings)
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                code = generated.main(["--root", str(resolved), *options])
+            except SystemExit as exc:
+                raw = exc.code
+                code = 0 if raw is None else (raw if isinstance(raw, int) else 1)
+        return code, buf.getvalue()
+    finally:
+        _restore_sqlalchemy_state(saved_sqlalchemy)
+        _purge_probe_modules()
+        importlib.invalidate_caches()
+        sys.path[:] = saved_path
+        os.chdir(saved_cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+        _restore_settings_state(saved_settings)
+        _module_settings._PROCESS_SNAPSHOT = saved_snapshot
+        _module_settings._PROCESS_ENV_FILE = saved_env_file
+        _infra_config._APP = saved_app_pin
+        _infra_config._PIN = saved_global_pin
+        _module_names._cache = saved_module_cache
+        _plugin_loader._defaulted_modules = saved_defaulted_modules
+        _log_level.request_default(saved_log_default)
+
+
+def _cached_tree(key: str, builder: Callable[[Path], Path], tmp_path: Path) -> Path:
+    cached = _TEMPLATES.get(key)
+    if cached is None or not cached.is_dir():
+        tpl_parent = _TEMPLATE_ROOT / key
+        if tpl_parent.exists():
+            shutil.rmtree(tpl_parent)
+        tpl_parent.mkdir(parents=True, exist_ok=True)
+        with isolate_probe_app():
+            cached = builder(tpl_parent)
+        _TEMPLATES[key] = cached
+    dest = tmp_path / "probe"
+    shutil.copytree(cached, dest, ignore=_COPY_IGNORE)
+    return dest
+
+
+def _build_app(target_parent: Path, *, everything: bool) -> Path:
+    generate_project("probe", target_parent, sample_module="notes")
+    root = target_parent / "probe"
     if everything:
         where = add.layout(root)
         add.add_module("stats", where)
@@ -82,9 +239,36 @@ def app(tmp_path: Path, *, everything: bool = True) -> Path:
             add.add_task("stats", "rollup", where, periodic="*/15 * * * *")
             add.add_task("notes", "reindex", where)
         # What `sandloom add` runs last, naming what it created as drafts.
-        code, output = add.run_generate(root, *add.draft_options(add.own_modules(root)))
+        code, output = run_generate(root, *add.draft_options(add.own_modules(root)))
         assert code == 0, output
     return root
+
+
+def _build_app_with_provider(target_parent: Path) -> Path:
+    root = app(target_parent, everything=False)
+    where = add.layout(root)
+    add.add_module("stats", where)
+    add.add_contract("stats", "quota", where)
+    code, output = run_generate(root, *add.draft_options(add.own_modules(root)))
+    assert code == 0, output
+    return root
+
+
+def _build_provider_app(target_parent: Path) -> Path:
+    root, where = app_with_provider(target_parent)
+    add.add_event("notes", "NoteArchived", where, ["note_id:UUID", "reason:str"])
+    code, output = run_generate(root)
+    assert code == 0, output
+    return root
+
+
+def app(tmp_path: Path, *, everything: bool = True, fresh: bool = False) -> Path:
+    if fresh:
+        return _build_app(tmp_path, everything=everything)
+    key = f"app_true_celery_{int(CELERY_INSTALLED)}" if everything else "app_false"
+    return _cached_tree(
+        key, lambda parent: _build_app(parent, everything=everything), tmp_path
+    )
 
 
 def run(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
@@ -103,13 +287,8 @@ def run(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
 
 def app_with_provider(tmp_path: Path) -> tuple[Path, add.Layout]:
     """An app whose ``stats`` module provides ``stats.quota.v1`` (generated)."""
-    root = app(tmp_path, everything=False)
-    where = add.layout(root)
-    add.add_module("stats", where)
-    add.add_contract("stats", "quota", where)
-    code, output = add.run_generate(root, *add.draft_options(add.own_modules(root)))
-    assert code == 0, output
-    return root, where
+    root = _cached_tree("app_with_provider", _build_app_with_provider, tmp_path)
+    return root, add.layout(root)
 
 
 def snapshot(root: Path, module: str, name: str) -> dict[str, Any]:
@@ -126,8 +305,4 @@ def edit(path: Path, old: str, new: str) -> None:
 def provider_app(tmp_path: Path) -> Path:
     """An app whose ``stats`` module provides the contract ``stats.quota.v1``
     and whose ``notes`` module produces ``notes.note.archived.v1``."""
-    root, where = app_with_provider(tmp_path)
-    add.add_event("notes", "NoteArchived", where, ["note_id:UUID", "reason:str"])
-    code, output = add.run_generate(root)
-    assert code == 0, output
-    return root
+    return _cached_tree("provider_app", _build_provider_app, tmp_path)

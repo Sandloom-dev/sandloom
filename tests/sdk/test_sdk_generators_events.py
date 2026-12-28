@@ -13,11 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from sandloom.core.cli import add
 from tests.sdk._generators_helpers import (
     edit,
     isolate_probe_app,
     provider_app,
+    run_generate,
     set_redis_free_infra_env,
     snapshot,
 )
@@ -47,8 +47,8 @@ def _drop_note_archived(root: Path) -> None:
 
 def test_new_major_copies_a_released_event(tmp_path: Path) -> None:
     root = provider_app(tmp_path)
-    assert add.run_generate(root, "--release")[0] == 0
-    code, output = add.run_generate(root, "--new-major", "notes.note.archived.v1")
+    assert run_generate(root, "--release")[0] == 0
+    code, output = run_generate(root, "--new-major", "notes.note.archived.v1")
     assert code == 0, output
     events = (root / "probe" / "modules" / "notes" / "events.py").read_text()
     assert 'channel="notes.note.archived.v1"' in events
@@ -61,14 +61,14 @@ def test_a_released_event_stays_protected_when_its_snapshot_file_is_gone(
     tmp_path: Path,
 ) -> None:
     root = provider_app(tmp_path)
-    assert add.run_generate(root, "--release")[0] == 0
+    assert run_generate(root, "--release")[0] == 0
     (root / "probe" / "modules" / "notes" / "module.snapshot.json").unlink()
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     released = snapshot(root, "notes", "module.snapshot.json")["released"]
     assert released == {"notes.note.archived.v1": 1, "notes.item.created.v1": 1}
     edit(root / "probe" / "modules" / "notes" / "events.py", "    reason: str\n", "")
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 1 and "SANDLOOM-T005" in output, output
 
 
@@ -84,20 +84,20 @@ def test_generate_removes_the_schema_of_an_event_no_module_declares_any_more(
     assert gone.is_file() and kept.is_file()
     assert gone_view.is_file() and kept_view.is_file()
     _drop_note_archived(root)
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 1, output
     assert "notes.note.archived.v1.json" in output and "orphan" in output, output
     assert "notes_note_archived_v1.py" in output, output
     assert "notes.item.created.v1.json" not in output, output
     assert "notes_item_created_v1.py" not in output, output
     assert gone.is_file() and gone_view.is_file()  # --check never writes
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert "removed" in output and "notes.note.archived.v1.json" in output, output
     assert "notes_note_archived_v1.py" in output, output
     assert not gone.exists() and kept.is_file()
     assert not gone_view.exists() and kept_view.is_file()
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 0, output
 
 
@@ -109,10 +109,10 @@ def test_generate_of_named_modules_leaves_an_event_schema_it_did_not_plan(
     root = provider_app(tmp_path)
     _drop_note_archived(root)
     gone = root / "probe" / "shared" / "events" / "notes.note.archived.v1.json"
-    code, output = add.run_generate(root, "stats")
+    code, output = run_generate(root, "stats")
     assert code == 0, output
     assert gone.is_file()
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 1 and "orphan" in output, output
 
 
@@ -123,14 +123,14 @@ def test_only_a_schema_of_a_composed_module_can_be_an_orphan(tmp_path: Path) -> 
     schemas = root / "probe" / "shared" / "events"
     other = schemas / "billing.invoice.paid.v1.json"
     other.write_text("{}\n", encoding="utf-8")
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 0, output
     renamed = schemas / "notes.note.renamed.v1.json"
     renamed.write_text("{}\n", encoding="utf-8")
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 1 and "notes.note.renamed.v1.json" in output, output
     assert "billing" not in output, output
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert not renamed.exists() and other.is_file()
 
@@ -151,9 +151,9 @@ def test_a_json_file_that_is_no_channel_is_never_an_orphan(tmp_path: Path) -> No
     ]
     for path in kept:
         path.write_text("{}\n", encoding="utf-8")
-    code, output = add.run_generate(root, "--check")
+    code, output = run_generate(root, "--check")
     assert code == 0, output
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     assert all(path.is_file() for path in kept)
 
@@ -174,7 +174,7 @@ def test_a_run_composing_a_subset_of_the_modules_leaves_the_others_schemas(
     the ones it did not load are not orphans (``--check`` shows none)."""
     root = provider_app(tmp_path)
     monkeypatch.setenv("SANDLOOM_MODULES", json.dumps(["probe.modules.stats"]))
-    _, output = add.run_generate(root, "--check")
+    _, output = run_generate(root, "--check")
     assert "generated files" in output, output  # it ran: stale or up to date
     assert "orphan" not in output and "notes.note.archived" not in output, output
     assert (
@@ -188,9 +188,9 @@ def test_a_released_event_that_is_dropped_loses_its_mark_and_its_schema_file(
     """The release marks let a name go (ADR-0017: it loses its mark), so the
     exported file goes with it, like the module snapshot's entry."""
     root = provider_app(tmp_path)
-    assert add.run_generate(root, "--release")[0] == 0
+    assert run_generate(root, "--release")[0] == 0
     _drop_note_archived(root)
-    code, output = add.run_generate(root)
+    code, output = run_generate(root)
     assert code == 0, output
     released = snapshot(root, "notes", "module.snapshot.json")["released"]
     assert "notes.note.archived.v1" not in released
