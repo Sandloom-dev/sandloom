@@ -23,6 +23,8 @@ from sandloom_identity.services.token_service import TokenService
 from sandloom_identity.tests.utils.emails import deliver_emails
 from sandloom_identity.utils import email_token_utils
 
+pytestmark = pytest.mark.usefixtures("sandloom_cache")
+
 PW = "TestPassword123!"
 
 

@@ -20,6 +20,8 @@ from sandloom.sdk.security import decode_token
 from sandloom_identity.services.reauth import require_reauth
 from sandloom_identity.services.token_service import TokenService
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 @pytest.mark.asyncio
 async def test_fresh_iat_with_old_auth_time_is_not_recent(

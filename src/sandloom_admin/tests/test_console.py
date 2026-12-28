@@ -67,14 +67,19 @@ def _manifest(package: Path, **overrides: object) -> None:
     )
 
 
+@pytest.fixture(scope="module")
+def console_app() -> Iterator[object]:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(settings, "sandloom_modules", ["sandloom_admin"])
+        yield create_app()
+
+
 @pytest.fixture
 async def client(
-    config: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    console_app: object, config: SimpleNamespace
 ) -> AsyncIterator[AsyncClient]:
-    monkeypatch.setattr(settings, "sandloom_modules", ["sandloom_admin"])
-    app = create_app()
     async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
+        transport=ASGITransport(app=console_app), base_url="http://test"
     ) as http:
         yield http
 

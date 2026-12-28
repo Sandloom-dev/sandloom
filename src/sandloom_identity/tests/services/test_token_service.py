@@ -16,6 +16,8 @@ from sandloom_identity.models.user import User
 from sandloom_identity.schemas.auth import TokenPair
 from sandloom_identity.services.token_service import TokenService
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 class TestTokenServiceComprehensive:
     """Comprehensive test cases for TokenService."""

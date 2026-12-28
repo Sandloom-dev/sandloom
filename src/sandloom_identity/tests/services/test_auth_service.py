@@ -18,6 +18,8 @@ from sandloom_identity.services.auth_service import AuthService
 from sandloom_identity.tests.utils.emails import deliver_emails
 from sandloom_identity.utils import email_token_utils
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 def _enabled_secret(user: Mock) -> Mock:
     """The ENABLED TOTP secret row the login lookup joins to the user."""

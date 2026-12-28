@@ -4,6 +4,8 @@ Test to verify that our JWT token fixtures generate real tokens.
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("identity_memory_cache")
+
 
 class TestJWTTokenFixtures:
     """Test that fixtures generate real JWT tokens."""
