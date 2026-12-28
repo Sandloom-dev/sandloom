@@ -1,6 +1,7 @@
 """``sandloom test`` — the one command for the inner loop and the gates.
 
     sandloom test                  fast suite + static gates
+    sandloom test --fast           pure/fast tests only (0 PG/Redis, fast-guard active)
     sandloom test billing          billing's own tests first, then the same
     sandloom test --full           the parallel FULL suite (slow tests included)
     sandloom test --no-gates       tests only
@@ -218,6 +219,15 @@ def load_project_test_env(root: Path) -> Path | None:
 
 #: The seeded-order plugin every test step loads (``--seed`` / ``--no-shuffle``).
 SHUFFLE_PLUGIN = "sandloom.core.testing.shuffle"
+#: The fast-test boundary plugin (A2/A3) loaded by ``sandloom test --fast``.
+FAST_GUARD_PLUGIN = "sandloom.core.testing.fast_guard"
+#: Environment flag enabling :data:`FAST_GUARD_PLUGIN`.
+FAST_GUARD_ENV = "SANDLOOM_FAST_GUARD"
+#: Marker expression selecting pure/fast tests (0 PG/Redis, no subprocesses).
+FAST_MARKER_EXPR = (
+    "not slow and not integration and not subprocess_probe "
+    "and not e2e and not split_conformance and not extraction_e2e"
+)
 
 
 def fresh_seed() -> int:
@@ -391,13 +401,18 @@ def plan(
     ci: bool = False,
     xdist: bool | None = None,
     shuffle_seed: int | None = None,
+    fast: bool = False,
 ) -> list[Step]:
     """The steps ``sandloom test`` runs, in order.
 
     ``xdist`` (default: detected, :func:`xdist_available`) selects parallel
     pytest steps; without it they run serially. ``shuffle_seed`` runs the
     module's tests and the suite in that seeded random order
-    (:mod:`sandloom.core.testing.shuffle`)."""
+    (:mod:`sandloom.core.testing.shuffle`). ``fast`` runs only the pure/fast
+    tests with :data:`FAST_GUARD_PLUGIN` enabled, 0 PG/Redis env defaults, and
+    1:1 CPU workers (``SANDLOOM_TEST_NO_DB=1``)."""
+    if fast and full:
+        raise ValueError("--fast and --full cannot be combined")
     python = sys.executable
     shuffle = (
         []
@@ -406,6 +421,10 @@ def plan(
     )
     if xdist is None:
         xdist = xdist_available()
+    if fast:
+        return _fast_steps(
+            root, module, python=python, shuffle=shuffle, workers=workers, xdist=xdist
+        )
     steps: list[Step] = []
     if gates and (root / "architecture_rules.yml").is_file():
         argv = ["--root", str(root), "--check"]  # sandloom test never writes
@@ -445,6 +464,55 @@ def plan(
     if not gates:
         return steps
     return steps + _gate_steps(root, python, workers=workers, full=full, xdist=xdist)
+
+
+def _fast_steps(
+    root: Path,
+    module: str | None,
+    *,
+    python: str,
+    shuffle: list[str],
+    workers: str,
+    xdist: bool,
+) -> list[Step]:
+    """The pure/fast suite steps: fast-guard active, 0 PG/Redis, 1:1 CPU cores."""
+    # --noconftest keeps root conftest.py from calling apply_worker_env() and
+    # connecting to PostgreSQL when PG/Redis are absent (same as workflow-policy).
+    fast_args = ["--noconftest", "-p", FAST_GUARD_PLUGIN, "--fast-guard"]
+    fast_env = {
+        FAST_GUARD_ENV: "1",
+        _connections.NO_DATABASE_ENV: "1",
+        _connections.SKIP_ENV: "1",
+    }
+    marker_args = ["-m", FAST_MARKER_EXPR]
+    steps: list[Step] = []
+    if module:
+        tests = _module_tests(root, module)
+        if tests is None:
+            raise ValueError(f"no tests/ directory found for module {module!r}")
+        steps.append(
+            Step(
+                module,
+                [
+                    python,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    *shuffle,
+                    *fast_args,
+                    *marker_args,
+                    str(tests),
+                ],
+                env=dict(fast_env),
+            )
+        )
+    argv = [python, "-m", "pytest", "-q", *shuffle, *fast_args]
+    if xdist:
+        argv += ["-n", workers, "--dist", "loadfile"]
+    argv += marker_args
+    # Deliberately omit _parallel_env() (Redis DB stride) and _OBSERVE_ENV.
+    steps.append(Step("fast suite", argv, env=dict(fast_env)))
+    return steps
 
 
 def _ruff_check(root: Path, python: str) -> Step:
@@ -753,13 +821,40 @@ def summary(outcomes: list[Outcome]) -> str:
     return "\n".join(lines)
 
 
+def _prepare_test_env(root: Path, *, fast: bool) -> bool:
+    """Prepare the run environment, returning False on slot exhaustion."""
+    if fast:
+        print("sandloom test: fast mode (0 PG/Redis, fast-guard active)")
+        return True
+    try:
+        env_file = load_project_test_env(root)
+    except SlotsExhausted as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return False
+    if env_file is None:
+        print(
+            "sandloom test: no .env.test found walking up from "
+            f"{root}; steps use the current environment",
+            file=sys.stderr,
+        )
+    else:
+        print(f"sandloom test: test environment from {env_file} (+ SANDLOOM_TEST_*)")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sandloom test",
         description="Module tests, the fast (or full) suite and the static gates",
     )
     parser.add_argument("module", nargs="?", help="run this module's tests first")
-    parser.add_argument("--full", action="store_true", help="include slow tests")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true", help="include slow tests")
+    mode.add_argument(
+        "--fast",
+        action="store_true",
+        help="run pure/fast tests only (0 PG/Redis, fast-guard enabled, 1:1 CPU)",
+    )
     parser.add_argument("--no-gates", action="store_true", help="skip the static gates")
     parser.add_argument("-n", "--workers", default="auto", help="pytest-xdist workers")
     parser.add_argument("--plan", action="store_true", help="print the steps only")
@@ -791,11 +886,12 @@ def main(argv: list[str] | None = None) -> int:
             root,
             args.module,
             full=args.full,
-            gates=not args.no_gates,
+            gates=not args.no_gates and not args.fast,
             workers=args.workers,
             ci=args.ci,
             xdist=xdist,
             shuffle_seed=seed,
+            fast=args.fast,
         )
     except ValueError as exc:
         print(f"sandloom test: {exc}", file=sys.stderr)
@@ -806,19 +902,8 @@ def main(argv: list[str] | None = None) -> int:
         for step in steps:
             print(f"{step.name:20} {step.describe()}")
         return 0
-    try:
-        env_file = load_project_test_env(root)
-    except SlotsExhausted as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    if not _prepare_test_env(root, fast=args.fast):
         return 1
-    if env_file is None:
-        print(
-            "sandloom test: no .env.test found walking up from "
-            f"{root}; steps use the current environment",
-            file=sys.stderr,
-        )
-    else:
-        print(f"sandloom test: test environment from {env_file} (+ SANDLOOM_TEST_*)")
     if seed is not None:
         print(
             f"sandloom test: test order seed {seed} (replay: "
@@ -840,6 +925,9 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "ARCH_RECORD_ENV",
+    "FAST_GUARD_ENV",
+    "FAST_GUARD_PLUGIN",
+    "FAST_MARKER_EXPR",
     "SHUFFLE_PLUGIN",
     "XDIST_MISSING_NOTICE",
     "Outcome",
