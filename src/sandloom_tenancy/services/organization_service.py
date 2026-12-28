@@ -8,7 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sandloom.sdk import record_audit
 from sandloom.sdk.effects import sensitive_effect
-from sandloom.sdk.security import revoke_user_tokens_on_commit
+from sandloom.sdk.security import (
+    revoke_user_tokens_on_commit,
+    revoke_users_tokens_on_commit,
+)
 from sandloom_tenancy import events
 from sandloom_tenancy.exceptions import (
     TenancyConflictError,
@@ -202,16 +205,21 @@ class OrganizationService:
         # so TenantScope / require(...) stop honouring the stale claim —
         # immediately (mark written before commit, or the deletion is refused).
         member_ids = (
-            await db.execute(
-                select(OrganizationMember.user_id).where(
-                    OrganizationMember.organization_id == org.id
+            (
+                await db.execute(
+                    select(OrganizationMember.user_id).where(
+                        OrganizationMember.organization_id == org.id
+                    )
                 )
             )
-        ).scalars()
-        for member_id in set(member_ids):
-            await revoke_user_tokens_on_commit(
-                member_id, reason="tenancy.organization.deleted", require_immediate=True
-            )
+            .scalars()
+            .all()
+        )
+        await revoke_users_tokens_on_commit(
+            member_ids,
+            reason="tenancy.organization.deleted",
+            require_immediate=True,
+        )
         record_audit(
             "tenancy.organization.deleted",
             actor_id=actor_id,

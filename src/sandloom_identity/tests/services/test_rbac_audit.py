@@ -95,13 +95,16 @@ async def test_role_and_permission_crud_is_audited(
 async def test_revoking_a_permission_revokes_holders_sessions(
     test_db: AsyncSession, make_user: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    capture_effects(monkeypatch, role_mod)
-    revoked: list[tuple[UUID, str]] = []
+    calls = capture_effects(monkeypatch, role_mod)
+    revoked: list[tuple[UUID, str, bool]] = []
 
-    async def fake_revoke_sessions(user_id: UUID, *, reason: str, **_: Any) -> None:
-        revoked.append((user_id, reason))
+    async def fake_revoke_users(
+        user_ids: Any, *, reason: str, require_immediate: bool = False, **_: Any
+    ) -> int:
+        revoked.extend((uid, reason, require_immediate) for uid in user_ids)
+        return 1
 
-    monkeypatch.setattr(role_mod, "revoke_sessions", fake_revoke_sessions)
+    monkeypatch.setattr(role_mod, "revoke_users_tokens_on_commit", fake_revoke_users)
 
     holder_a = await make_user("rbac-holder-a@example.com")
     holder_b = await make_user("rbac-holder-b@example.com")
@@ -129,8 +132,17 @@ async def test_revoking_a_permission_revokes_holders_sessions(
 
     assert sorted(revoked) == sorted(
         [
-            (holder_a.id, "role_permission_revoked"),
-            (holder_b.id, "role_permission_revoked"),
+            (holder_a.id, "role_permission_revoked", True),
+            (holder_b.id, "role_permission_revoked", True),
         ]
     )
-    assert bystander.id not in {user_id for user_id, _ in revoked}
+    assert bystander.id not in {user_id for user_id, _, _ in revoked}
+    session_events = [
+        payload
+        for channel, payload in calls["events"]
+        if channel == "identity.user_sessions_revoked.v1"
+    ]
+    assert sorted(e["payload"]["user_id"] for e in session_events) == sorted(
+        [str(holder_a.id), str(holder_b.id)]
+    )
+    assert all(e["payload"]["tokens_valid_after"] == 1 for e in session_events)

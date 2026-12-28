@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import abc
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from types import MappingProxyType
 from typing import ClassVar, Protocol
@@ -145,6 +145,33 @@ class AtomicStoreProvider(InfraProvider, AtomicStore):
     ) -> str:
         """Write ``value`` only when it ranks above the stored one; return the
         value held after the call (see the module docstring)."""
+
+    async def get_many(self, keys: Sequence[str]) -> list[str | None]:
+        """Live values of ``keys`` in order (``None`` for each absent key).
+
+        Optional batched form of :meth:`get`. The default reads one key at a
+        time; a driver overrides it to answer in one round trip (e.g. ``MGET``
+        or ``SELECT ... WHERE key IN (...)``).
+        """
+        return [await self.get(key) for key in keys]
+
+    async def set_subject_states(
+        self,
+        items: Sequence[tuple[str, str]],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> list[str]:
+        """Monotonically write each ``(key, value)`` pair; return the value held
+        after the call for each item, in order.
+
+        Optional batched form of :meth:`set_subject_state`. The default writes
+        one item at a time; a driver overrides it to run in one round trip,
+        pipeline, or transaction.
+        """
+        return [
+            await self.set_subject_state(key, value, ttl_seconds=ttl_seconds)
+            for key, value in items
+        ]
 
 
 def check_key(key: object, *, instance: str | None = None) -> str:

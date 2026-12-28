@@ -619,6 +619,92 @@ class RedisAtomicStoreProvider(AtomicStoreProvider):
         )
         return _text(held)
 
+    async def get_many(self, keys: Sequence[str]) -> list[str | None]:
+        """Read ``keys`` in one ``MGET`` round trip, preserving order."""
+        if not keys:
+            return []
+        for key in keys:
+            check_key(key, instance=self.name)
+        try:
+            client = await self._operation_client(idempotent=True)
+            values = await client.mget(list(keys))
+        except InfraError:
+            raise
+        except _backend_errors() as exc:
+            raise self._failure("get_many", exc) from None
+        return [None if value is None else str(value) for value in values]
+
+    async def _execute_subject_state_batch(
+        self,
+        client: Any,
+        items: Sequence[tuple[str, str]],
+        ttl: int,
+    ) -> list[str]:
+        sha = _SHAS[_SUBJECT_STATE_LUA]
+        no_script = _exceptions().NoScriptError
+        backend_errors = _backend_errors()
+        results: list[str] = [""] * len(items)
+        pending = list(range(len(items)))
+        for attempt in (1, 2):
+            pipe = client.pipeline(transaction=False)
+            for idx in pending:
+                key, value = items[idx]
+                pipe.evalsha(sha, 1, key, value, ttl)
+            replies = await pipe.execute(raise_on_error=False)
+            retry = self._collect_batch_replies(
+                pending, replies, results, no_script, backend_errors, attempt == 1
+            )
+            if not retry:
+                return results
+            await client.script_load(_SUBJECT_STATE_LUA)
+            pending = retry
+        return results
+
+    def _collect_batch_replies(
+        self,
+        pending: Sequence[int],
+        replies: Sequence[Any],
+        results: list[str],
+        no_script: type[BaseException],
+        backend_errors: tuple[type[BaseException], ...],
+        allow_reload: bool,
+    ) -> list[int]:
+        retry: list[int] = []
+        for idx, reply in zip(pending, replies, strict=True):
+            if isinstance(reply, no_script) and allow_reload:
+                retry.append(idx)
+            elif isinstance(reply, InfraError):
+                raise reply
+            elif isinstance(reply, backend_errors):
+                raise self._failure("set_subject_states", reply) from None
+            elif isinstance(reply, BaseException):
+                raise reply
+            else:
+                results[idx] = _text(reply)
+        return retry
+
+    async def set_subject_states(
+        self,
+        items: Sequence[tuple[str, str]],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> list[str]:
+        """Monotonically write ``items`` in one non-transactional ``EVALSHA``
+        pipeline (reloading ``_SUBJECT_STATE_LUA`` once on ``NOSCRIPT``)."""
+        if not items:
+            return []
+        for key, value in items:
+            check_key(key, instance=self.name)
+            check_subject_state(value, instance=self.name)
+        ttl = check_ttl(ttl_seconds, instance=self.name)
+        try:
+            client = await self._operation_client(idempotent=True)
+            return await self._execute_subject_state_batch(client, items, ttl)
+        except InfraError:
+            raise
+        except _backend_errors() as exc:
+            raise self._failure("set_subject_states", exc) from None
+
     # ------------------------------------------------------------- lifecycle
     def _assume_refused(self) -> bool:
         """``assume`` without the kernel's leave (production, no accepted risk)."""
