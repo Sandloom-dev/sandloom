@@ -34,10 +34,16 @@ and states why the site stays.
 from __future__ import annotations
 
 import ast
+import functools
+import sys
 from collections import Counter
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _repo_scan as repo_scan
 
 from sandloom.core.archcheck.analyzers import (
     RAW_PROVIDER_METHODS,
@@ -134,18 +140,18 @@ PROBE_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
 
 
 def kernel_files() -> list[Path]:
-    return sorted(
+    return [
         path
-        for path in CORE.rglob("*.py")
+        for path in repo_scan.py_files(CORE)
         if DRIVERS not in path.parents and "tests" not in path.relative_to(CORE).parts
-    )
+    ]
 
 
 # -- rule 1: escape hatches ----------------------------------------------------
 
 
 def find_native_calls(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = repo_scan.parse(path)
     return [
         f"Line {node.lineno}: .{node.func.attr}(...)"
         for node in ast.walk(tree)
@@ -173,11 +179,12 @@ def escape_hatch_sites(path: Path) -> Counter[str]:
 # -- rule 2: undeclared probes -------------------------------------------------
 
 
+@functools.lru_cache(maxsize=1)
 def declared_members() -> frozenset[str]:
     """Members of every capability Protocol / provider base in the ports."""
     names: set[str] = set()
-    for path in PORTS.glob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for path in repo_scan.glob_py(PORTS, "*.py"):
+        for node in ast.walk(repo_scan.parse(path)):
             if not isinstance(node, ast.ClassDef) or not node.bases:
                 continue  # a value type (dataclass) is not a provider contract
             for item in node.body:
@@ -197,9 +204,15 @@ def driver_sources(
 ) -> list[Path]:
     """Where provider classes are defined: ``core/drivers/*.py`` and every
     source file of a driver package."""
+    if drivers == DRIVERS and packages == REPO / "packages":
+        return [
+            *repo_scan.glob_py(drivers, "*.py"),
+            *repo_scan.glob_py(packages, "*/src/**/*.py"),
+        ]
     return [*drivers.glob("*.py"), *packages.glob("*/src/**/*.py")]
 
 
+@functools.lru_cache(maxsize=1)
 def driver_only_members() -> frozenset[str]:
     """Public names a driver's provider class defines that no Protocol declares.
 
@@ -213,7 +226,7 @@ def driver_only_members() -> frozenset[str]:
     """
     names: set[str] = set()
     for path in driver_sources():
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        for node in ast.walk(repo_scan.parse(path)):
             if not (isinstance(node, ast.ClassDef) and node.name.endswith("Provider")):
                 continue
             for item in node.body:
@@ -242,7 +255,7 @@ def probe_sites(
     driver_only: frozenset[str] = frozenset(),
 ) -> Counter[str]:
     sites: Counter[str] = Counter()
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in ast.walk(repo_scan.parse(path)):
         if not (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -301,8 +314,20 @@ def _scan(per_file: object) -> dict[tuple[str, str], int]:
     return found
 
 
+@functools.lru_cache(maxsize=1)
+def _escape_hatch_scan() -> dict[tuple[str, str], int]:
+    return _scan(escape_hatch_sites)
+
+
+@functools.lru_cache(maxsize=1)
+def _probe_scan() -> dict[tuple[str, str], int]:
+    declared = declared_members()
+    driver_only = driver_only_members()
+    return _scan(lambda p: probe_sites(p, declared, driver_only))
+
+
 def test_the_kernel_calls_no_escape_hatch() -> None:
-    offences = new_offences(_scan(escape_hatch_sites), RAW_ALLOWLIST)
+    offences = new_offences(_escape_hatch_scan(), RAW_ALLOWLIST)
     assert offences == [], (
         "The kernel reaches a backend object through raw_client / raw_backend / "
         "raw / native (ADR-0016). Ask the capability Protocol for the operation; "
@@ -311,11 +336,7 @@ def test_the_kernel_calls_no_escape_hatch() -> None:
 
 
 def test_the_kernel_probes_no_attribute_its_protocol_does_not_declare() -> None:
-    declared = declared_members()
-    driver_only = driver_only_members()
-    offences = new_offences(
-        _scan(lambda p: probe_sites(p, declared, driver_only)), PROBE_ALLOWLIST
-    )
+    offences = new_offences(_probe_scan(), PROBE_ALLOWLIST)
     assert offences == [], (
         "The kernel probes a provider attribute with getattr/hasattr that no "
         "capability Protocol declares (ADR-0016). Declare it (a method or a "
@@ -325,13 +346,9 @@ def test_the_kernel_probes_no_attribute_its_protocol_does_not_declare() -> None:
 
 
 def test_no_allowlist_entry_is_stale() -> None:
-    declared = declared_members()
-    driver_only = driver_only_members()
     stale = [
-        *stale_entries(_scan(escape_hatch_sites), RAW_ALLOWLIST),
-        *stale_entries(
-            _scan(lambda p: probe_sites(p, declared, driver_only)), PROBE_ALLOWLIST
-        ),
+        *stale_entries(_escape_hatch_scan(), RAW_ALLOWLIST),
+        *stale_entries(_probe_scan(), PROBE_ALLOWLIST),
     ]
     assert stale == [], (
         "allowlist entries for sites that are gone: lower or drop them in the "

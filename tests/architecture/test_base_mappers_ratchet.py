@@ -13,9 +13,14 @@ This AST ratchet refuses any new reader of ``<x>.registry.mappers`` (or
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _repo_scan as repo_scan
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCAN_ROOTS = (REPO_ROOT / "src", REPO_ROOT / "tests")
@@ -36,9 +41,7 @@ def _is_registry_attr(node: ast.AST) -> bool:
     return isinstance(node, ast.Attribute) and node.attr == "registry"
 
 
-def find_registry_mappers_reads(source: str, filename: str = "<string>") -> list[str]:
-    """Return ``Line N: ...`` hits for ``.registry.mappers`` reads in *source*."""
-    tree = ast.parse(source, filename=filename)
+def _find_registry_mappers_reads_in_tree(tree: ast.AST) -> list[str]:
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if (
@@ -63,12 +66,15 @@ def find_registry_mappers_reads(source: str, filename: str = "<string>") -> list
     return [msg for _, msg in found]
 
 
+def find_registry_mappers_reads(source: str, filename: str = "<string>") -> list[str]:
+    """Return ``Line N: ...`` hits for ``.registry.mappers`` reads in *source*."""
+    return _find_registry_mappers_reads_in_tree(ast.parse(source, filename=filename))
+
+
 def _iter_python_files() -> list[Path]:
     files: list[Path] = []
     for root in SCAN_ROOTS:
-        if not root.exists():
-            continue
-        for path in sorted(root.rglob("*.py")):
+        for path in repo_scan.py_files(root):
             if "_fixtures" in path.parts:
                 continue
             files.append(path)
@@ -82,9 +88,12 @@ def test_no_unallowed_readers_of_base_registry_mappers() -> None:
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in ALLOWED_FILES:
             continue
-        hits = find_registry_mappers_reads(
-            path.read_text(encoding="utf-8"), filename=rel
-        )
+        source = repo_scan.read_text(path)
+        # Every violation requires a ``.registry`` Attribute node; non-ASCII
+        # sources bypass the fast check so NFKC-normalized identifiers still parse.
+        if source.isascii() and "registry" not in source:
+            continue
+        hits = _find_registry_mappers_reads_in_tree(ast.parse(source, filename=rel))
         if hits:
             offences.append(f"\n  {rel}:\n    " + "\n    ".join(hits))
     if offences:

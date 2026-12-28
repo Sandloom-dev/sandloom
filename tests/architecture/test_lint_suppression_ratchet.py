@@ -29,12 +29,18 @@ See ``docs/contributing/lint-policy.md``.
 
 from __future__ import annotations
 
+import functools
 import io
 import re
+import sys
 import tokenize
 import tomllib
 from collections import Counter
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _repo_scan as repo_scan
 
 BACKEND = Path(__file__).resolve().parents[2]
 SRC = BACKEND / "src"
@@ -137,7 +143,7 @@ def _linted_files() -> list[Path]:
     return [
         p
         for root in _source_roots()
-        for p in sorted(root.rglob("*.py"))
+        for p in repo_scan.py_files(root)
         if not ("migrations" in p.parts and "versions" in p.parts)
     ]
 
@@ -154,14 +160,26 @@ def _markers_in(source: str) -> list[tuple[int, list[str], str]]:
     return found
 
 
+def _markers_in_file(path: Path) -> list[tuple[int, list[str], str]]:
+    if "noqa:" not in repo_scan.read_text(path):
+        return []
+    found: list[tuple[int, list[str], str]] = []
+    for lineno, text in repo_scan.comments(path):
+        for m in _NOQA.finditer(text):
+            codes = [c.strip() for c in m.group("codes").split(",")]
+            found.append((lineno, codes, m.group("rest").strip()))
+    return found
+
+
 def _markers_of(files: list[Path]) -> list[tuple[str, int, list[str], str]]:
     return [
         (str(path.relative_to(BACKEND)), line, codes, rest)
         for path in files
-        for line, codes, rest in _markers_in(path.read_text(encoding="utf-8"))
+        for line, codes, rest in _markers_in_file(path)
     ]
 
 
+@functools.lru_cache(maxsize=1)
 def _markers() -> list[tuple[str, int, list[str], str]]:
     return _markers_of(_linted_files())
 
@@ -170,7 +188,7 @@ def _package_test_files() -> list[Path]:
     # The tests of the driver packages sit outside the counted roots (they
     # ship no source), so their markers are not in the baseline; they still
     # owe a reason (``test_blind_except_..._carry_a_reason``).
-    return sorted((BACKEND / "packages").glob("*/tests/**/*.py"))
+    return list(repo_scan.glob_py(BACKEND / "packages", "*/tests/**/*.py"))
 
 
 def _missing_reasons(
