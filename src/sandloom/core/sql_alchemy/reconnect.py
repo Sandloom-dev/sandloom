@@ -44,11 +44,13 @@ class ReconnectBackoff:
         self._wait_timeout = wait_timeout
         self._clock, self._jitter = clock, jitter
         self._failures = 0
+        self._epoch = 0
         self._next_probe = 0.0
         self._gate = asyncio.Lock()
 
     def _failed(self) -> None:
         self._failures = min(self._failures + 1, 32)
+        self._epoch += 1
         ceiling = min(self._cap, self._base * 2 ** (self._failures - 1))
         self._next_probe = self._clock() + self._jitter(ceiling / 2, ceiling)
 
@@ -77,6 +79,7 @@ class ReconnectBackoff:
             except TimeoutError as error:
                 raise DatabaseUnavailable(error) from error
         try:
+            attempt_epoch = self._epoch
             try:
                 connection = dialect.connect(*args, **params)
             except Exception as error:
@@ -88,7 +91,8 @@ class ReconnectBackoff:
                     raise
                 self._failed()
                 raise DatabaseUnavailable(error) from error
-            self._failures, self._next_probe = 0, 0.0
+            if self._epoch == attempt_epoch:
+                self._failures, self._next_probe = 0, 0.0
             return connection
         finally:
             if guarded:

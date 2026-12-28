@@ -263,6 +263,7 @@ def ensure_core_infra_tables(database_url: str, dry_run: bool = True) -> None:
                 cast(Table, AuditLogEntry.__table__),
                 cast(Table, ConsumerInboxEntry.__table__),
                 cast(Table, ContractCommandRecord.__table__),
+                cast(Table, HttpIdempotencyRecord.__table__),
             ],
             checkfirst=True,
         )

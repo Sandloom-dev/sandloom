@@ -215,12 +215,12 @@ def _mutation_keys(state: Any) -> set[str]:
     keys.extend(k for k, _ in (getattr(stmt, "_ordered_values", None) or ()))
     for row in getattr(stmt, "_multi_values", None) or ():
         for values in row:
-            if isinstance(values, dict):
+            if isinstance(values, (dict, Mapping)):
                 keys.extend(values.keys())
     params = state.parameters
     rows = params if isinstance(params, (list, tuple)) else [params]
     for row in rows:
-        if isinstance(row, dict):
+        if isinstance(row, (dict, Mapping)):
             keys.extend(row.keys())
     names: set[str] = set()
     for key in keys:
@@ -294,13 +294,13 @@ def _install_identity_map_guard() -> None:
         instance = original(self, mapper, *args, **kwargs)
         if not isinstance(instance, TenantScoped) or bypass_active():
             return instance
-        tid = _current_tenant.get()
+        tid = _bound_tenant()
         if tid is None:
             raise _missing_tenant(
                 f"an identity lookup of {type(instance).__name__}",
                 type(instance).__name__,
             )
-        return instance if _stamp_of(instance) == tid else None
+        return instance if _is_bound_tenant(_stamp_of(instance), tid) else None
 
     _identity_lookup.__doc__ = original.__doc__
     Session._identity_lookup = _identity_lookup  # type: ignore[method-assign]
@@ -456,7 +456,7 @@ def _params_override_tenant(parameters: Any) -> bool:
         return False
     rows = parameters if isinstance(parameters, (list, tuple)) else (parameters,)
     return any(
-        isinstance(row, dict)
+        isinstance(row, (dict, Mapping))
         and any(str(key).startswith(TENANT_CRITERIA_PARAM) for key in row)
         for row in rows
     )
@@ -478,8 +478,13 @@ def _verify_column_load(state: Any) -> None:
     if stamp is None:
         window = _flush_window.get()
         stamp = window.inserted.get(refreshed) if window is not None else None
-    tid = _current_tenant.get()
-    if stamp is None or (tid is not None and stamp != tid):
+    tid = _bound_tenant()
+    if tid is None:
+        raise _missing_tenant(
+            f"a column load or refresh of {refreshed.class_.__name__}",
+            refreshed.class_.__name__,
+        )
+    if stamp is None or not _is_bound_tenant(stamp, tid):
         raise UnsafeTenantOperationError(
             f"a column load or refresh of {refreshed.class_.__name__} whose tenant_id "
             "was not read from the database under the bound tenant (a forged, "
@@ -492,7 +497,8 @@ def _verify_column_load(state: Any) -> None:
 def _stamp_loaded(state: Any, context: Any) -> None:
     # ``merge(load=False)`` fires ``load`` with no context: nothing was read
     if context is not None:
-        state.info[_STAMP] = state.dict.get("tenant_id")
+        raw = state.dict.get("tenant_id")
+        state.info[_STAMP] = _plain_uuid(raw) if isinstance(raw, uuid.UUID) else raw
 
 
 # planner_safety.py recognizes this listener by __module__ and __qualname__.
@@ -501,7 +507,8 @@ _stamp_loaded.__module__ = "sandloom.core.tenant"
 
 def _stamp_refreshed(state: Any, context: Any, attrs: Any) -> None:
     if context is not None and (attrs is None or "tenant_id" in attrs):
-        state.info[_STAMP] = state.dict.get("tenant_id")
+        raw = state.dict.get("tenant_id")
+        state.info[_STAMP] = _plain_uuid(raw) if isinstance(raw, uuid.UUID) else raw
 
 
 # planner_safety.py recognizes this listener by __module__ and __qualname__.
@@ -541,7 +548,7 @@ def _verified_flush_row(operation: str) -> Any:
             raise TenantMismatchError(
                 f"{mapper.class_.__name__}.tenant_id does not match the bound tenant"
             )
-        if operation != "insert" and state.info.get(_STAMP) != tid:
+        if operation != "insert" and not _is_bound_tenant(state.info.get(_STAMP), tid):
             raise UnsafeTenantOperationError(
                 f"{operation.upper()} of a {mapper.class_.__name__} whose tenant_id "
                 "was not read from the database under the bound tenant (a forged or "

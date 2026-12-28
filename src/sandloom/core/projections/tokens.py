@@ -232,12 +232,19 @@ def read_token(
         version, body, signature = header.strip().split(".")
         if version != _VERSION:
             return None
+        ring = _keys(keys)
+        if not ring:
+            return None
+        verified_kids = [
+            k
+            for k, secret in ring.items()
+            if hmac.compare_digest(signature, _signature(secret, body))
+        ]
+        if not verified_kids:
+            return None
         payload = json.loads(_unb64(body))
         kid = str(payload["k"])
-        secret = _keys(keys).get(kid)
-        if secret is None:
-            return None
-        if not hmac.compare_digest(signature, _signature(secret, body)):
+        if kid not in verified_kids:
             return None
         issued = int(payload["t"])
         tenant = uuid.UUID(str(payload["n"]))
