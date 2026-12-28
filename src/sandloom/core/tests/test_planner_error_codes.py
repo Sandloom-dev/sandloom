@@ -59,7 +59,7 @@ class _Missing(BaseModel):
     nope: int
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def adapter() -> SQLAlchemyExecutionAdapter:
     # No connection is opened by compilation.
     return SQLAlchemyExecutionAdapter(

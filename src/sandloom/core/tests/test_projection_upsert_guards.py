@@ -44,19 +44,32 @@ def _load_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
-async def sm() -> AsyncGenerator[async_sessionmaker, None]:
+@pytest_asyncio.fixture(scope="module")
+async def _engine_schema() -> AsyncGenerator[async_sessionmaker, None]:
     url = os.getenv("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not set")
     engine = create_async_engine(url, echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(_MD.drop_all)
-        await conn.run_sync(_MD.create_all)
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(_MD.drop_all)
-    await engine.dispose()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(_MD.drop_all)
+            await conn.run_sync(_MD.create_all)
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(_MD.drop_all)
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def sm(
+    _engine_schema: async_sessionmaker,
+) -> AsyncGenerator[async_sessionmaker, None]:
+    try:
+        yield _engine_schema
+    finally:
+        async with _engine_schema() as s, s.begin():
+            await s.execute(_ROWS.delete())
 
 
 @asynccontextmanager

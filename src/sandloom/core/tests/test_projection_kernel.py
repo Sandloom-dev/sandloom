@@ -400,10 +400,10 @@ async def a_rebuild_never_enters_a_running_purge(
 
     async def delete(cutoff: datetime) -> int:
         entered.append(asyncio.create_task(begin()))
-        for _ in range(500):
+        for _ in range(2500):
             if entered[0].done() or await entry_waits():
                 break
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.002)
         events.append("purge deleted")
         return 1
 

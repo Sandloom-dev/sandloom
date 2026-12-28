@@ -114,7 +114,7 @@ async def _wait_for(predicate: Any, timeout: float = 10.0) -> None:
     while not predicate():
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached")
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.002)
 
 
 # --------------------------------------------------------------------------- #

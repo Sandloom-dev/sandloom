@@ -8,7 +8,6 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -117,6 +116,7 @@ def test_reexecuted_master_gets_fresh_auto_directory(
         g.on_exit(second)
 
 
+@pytest.mark.subprocess_probe
 def test_dead_worker_live_gauges_are_removed_but_counters_retained(
     tmp_path: Path,
 ) -> None:
@@ -212,16 +212,23 @@ async def test_shutdown_tasks_share_one_deadline(
     monkeypatch.setattr(settings, "shutdown_task_timeout_seconds", 0.05)
     monkeypatch.setattr(settings, "shutdown_budget_seconds", 0.07, raising=False)
     completed: list[str] = []
+    started: list[str] = []
+    metrics: dict[str, int] = {}
 
     async def slow() -> None:
+        started.append("start")
         await asyncio.sleep(0.045)
         completed.append("done")
 
-    core = SimpleNamespace(shutdown_tasks=[slow, slow, slow])
-    started = time.monotonic()
-    await run_shutdown(core)
-    assert time.monotonic() - started < 0.5
+    core = SimpleNamespace(
+        shutdown_tasks=[slow, slow, slow],
+        get_metric=metrics.get,
+        register_metric=metrics.__setitem__,
+    )
+    await asyncio.wait_for(run_shutdown(core), timeout=5.0)
+    assert metrics.get("shutdown_task_timeouts", 0) >= 1
     assert len(completed) <= 1
+    assert len(started) <= 2
 
 
 @pytest.mark.asyncio

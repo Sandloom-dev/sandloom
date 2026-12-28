@@ -37,14 +37,18 @@ def _load_test_env() -> None:
         reload_test_env(env_test)
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(scope="module")
 async def session_factory() -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         pytest.skip("DATABASE_URL not configured for tests")
     engine: AsyncEngine = create_async_engine(database_url)
-    yield async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-    await engine.dispose()
+    try:
+        yield async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False
+        )
+    finally:
+        await engine.dispose()
 
 
 @asynccontextmanager
