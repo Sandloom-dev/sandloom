@@ -246,12 +246,22 @@ class S3ObjectStore(ObjectStoreProvider):
                 body = result["Body"]
                 try:
                     limit = self._config.max_upload_size_bytes
-                    if limit and result["ContentLength"] > limit:
+                    content_length = result.get("ContentLength")
+                    if limit and content_length is not None and content_length > limit:
                         raise TooLarge(
                             f"Stored object exceeds {limit} bytes",
                             capability="objectstore",
                             instance=self.name,
                         )
+                    if limit:
+                        data = cast(bytes, body.read(limit + 1))
+                        if len(data) > limit:
+                            raise TooLarge(
+                                f"Stored object exceeds {limit} bytes",
+                                capability="objectstore",
+                                instance=self.name,
+                            )
+                        return data
                     return cast(bytes, body.read())
                 finally:
                     body.close()

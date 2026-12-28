@@ -52,3 +52,52 @@ def test_a_providers_own_engine_is_released_for_the_next_loop() -> None:
         asyncio.run(use())  # the next test's loop: no stale connection
     finally:
         asyncio.run(provider.aclose())
+
+
+def test_aclose_respects_owns_engine_and_does_not_reopen_contract_pool(
+    monkeypatch: Any,
+) -> None:
+    import sandloom.core.drivers.sqlalchemy_database as sa_driver
+
+    disposed: list[str] = []
+
+    class _FakeEngine:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.dialect = SimpleNamespace(name="sqlite")
+
+        async def dispose(self) -> None:
+            disposed.append(self.label)
+
+    fake_sys = _FakeEngine("system")
+    fake_main = _FakeEngine("main")
+    contract_builds = 0
+
+    def _build_contract() -> Any:
+        nonlocal contract_builds
+        contract_builds += 1
+        return _FakeEngine(f"contract-{contract_builds}")
+
+    monkeypatch.setitem(sa_driver._system_engines, "default", fake_sys)
+    provider = sa_driver.SQLAlchemyDatabaseProvider(
+        name="default",
+        driver="sqlalchemy",
+        options={},
+        engine=fake_main,  # type: ignore[arg-type]
+        session_factory=lambda: None,  # type: ignore[arg-type]
+        owns_engine=False,
+        contract_engine=_build_contract,
+    )
+
+    asyncio.run(provider.aclose())
+    # Non-owning close must leave the global system engine and main engine intact.
+    assert sa_driver._system_engines.get("default") is fake_sys
+    assert disposed == []
+    # Calling contract_uow_factory after aclose must not lazily construct a new pool.
+    provider.contract_uow_factory()
+    assert contract_builds == 0
+
+    # Closing the process-wide default engine disposes the default system engine.
+    asyncio.run(sa_driver.close_default_engine())
+    assert "default" not in sa_driver._system_engines
+    assert disposed == ["system"]

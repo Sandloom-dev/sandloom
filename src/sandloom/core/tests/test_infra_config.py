@@ -156,3 +156,54 @@ def test_a_stated_broadcast_url_is_kept(monkeypatch: pytest.MonkeyPatch) -> None
     )
     cfg = load_infra_config(s)  # type: ignore[arg-type]
     assert cfg["broadcast"][DEFAULT_INSTANCE].options["url"] == "redis://fan/0"
+
+
+def test_resolved_instances_honors_storage_type_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config_module, "_PIN", None)
+    monkeypatch.setattr(config_module, "_APP", None)
+    monkeypatch.setattr(settings, "infra", {}, raising=False)
+    use_default_infra({"database": {"default": {"driver": "sqlalchemy"}}})
+    monkeypatch.setattr(settings, "storage_type", None)
+    assert (
+        config_module.resolved_instances(settings, "objectstore")[
+            DEFAULT_INSTANCE
+        ].driver
+        == "local"
+    )
+    monkeypatch.setattr(settings, "storage_type", "s3")
+    assert (
+        config_module.resolved_instances(settings, "objectstore")[
+            DEFAULT_INSTANCE
+        ].driver
+        == "s3"
+    )
+
+
+def test_resolved_instances_drops_atomic_store_security_in_prod(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(config_module, "_PIN", None)
+    monkeypatch.setattr(config_module, "_APP", None)
+    use_default_infra(
+        {
+            "database": {"default": {"driver": "sqlalchemy"}},
+            "atomic_store": {
+                "default": {"driver": "redis"},
+                "security": {"driver": "redis"},
+            },
+        }
+    )
+    prod = SimpleNamespace(is_prod=True, environment=None, infra={})
+    assert "security" not in config_module.resolved_instances(prod, "atomic_store")
+    dev = SimpleNamespace(is_prod=False, environment=None, infra={})
+    assert "security" in config_module.resolved_instances(dev, "atomic_store")
+    prod_explicit = SimpleNamespace(
+        is_prod=True,
+        environment=None,
+        infra={"atomic_store": {"security": {"driver": "redis", "url": "redis://x/0"}}},
+    )
+    assert "security" in config_module.resolved_instances(prod_explicit, "atomic_store")

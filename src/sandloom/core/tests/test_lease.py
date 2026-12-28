@@ -625,3 +625,52 @@ async def test_lift_fences_refuses_a_non_positive_offset(tmp_path: Path) -> None
                 await lift_fences(session, apply=True, offset=0)
     finally:
         await engine.dispose()
+
+
+def test_database_lease_fail_classifies_permission_denied_by_sqlstate() -> None:
+    from sqlalchemy import exc as sa_exc
+
+    from sandloom.core.infra.errors import PermissionDenied, Unavailable
+
+    provider = DatabaseLeaseProvider(
+        name="beat",
+        driver="database",
+        options={"url": "sqlite+aiosqlite:///:memory:"},
+    )
+
+    class _Orig(Exception):
+        def __init__(
+            self,
+            message: str,
+            *,
+            sqlstate: str | None = None,
+            pgcode: str | None = None,
+        ) -> None:
+            super().__init__(message)
+            self.sqlstate = sqlstate
+            self.pgcode = pgcode
+
+    def _wrapped(orig: BaseException) -> sa_exc.DBAPIError:
+        return sa_exc.OperationalError("SELECT 1", {}, orig)
+
+    # Auth/privilege SQLSTATEs map to PermissionDenied even with non-English text.
+    assert isinstance(
+        provider._fail(_wrapped(_Orig("acceso denegado", sqlstate="42501")), "acquire"),
+        PermissionDenied,
+    )
+    assert isinstance(
+        provider._fail(_wrapped(_Orig("falha de senha", pgcode="28P01")), "open"),
+        PermissionDenied,
+    )
+    # A non-auth SQLSTATE must not match the English substring fallback.
+    assert isinstance(
+        provider._fail(
+            _wrapped(_Orig("permission denied in comment", sqlstate="42P01")), "acquire"
+        ),
+        Unavailable,
+    )
+    # Without SQLSTATE, keep the safe English fallback.
+    assert isinstance(
+        provider._fail(_wrapped(_Orig("password authentication failed")), "open"),
+        PermissionDenied,
+    )
