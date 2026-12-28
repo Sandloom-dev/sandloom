@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -70,9 +71,23 @@ def _redis_free(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(scope="module")
-def _fresh_app_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Scaffold and generate ``s4_probe`` once via the real ``run_generate`` CLI
-    subprocess; individual tests work on isolated copies."""
+def _gen_worker() -> Iterator[_GenerateWorker]:
+    """Single helper subprocess that pre-imports the CLI stack once and runs
+    each ``sandloom generate`` call in an isolated ``os.fork()`` child (falling
+    back to ``subprocess.run`` where ``os.fork`` is unavailable)."""
+    worker = _GenerateWorker()
+    try:
+        yield worker
+    finally:
+        worker.close()
+
+
+@pytest.fixture(scope="module")
+def _fresh_app_template(
+    _gen_worker: _GenerateWorker, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Scaffold and generate ``s4_probe`` once via ``sandloom generate``;
+    individual tests work on isolated copies."""
     parent = tmp_path_factory.mktemp("s4-base")
     # A generic "probe" can already be imported by another scaffold test.
     generate_project("s4_probe", parent, sample_module="notes")
@@ -80,7 +95,7 @@ def _fresh_app_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     where = add.layout(root)
     add.add_module("stats", where)
     add.add_event("notes", "NoteArchived", where, ["note_id:UUID", "reason:str"])
-    code, output = add.run_generate(root, *add.draft_options(add.own_modules(root)))
+    code, output = _gen_worker.run(root, *add.draft_options(add.own_modules(root)))
     assert code == 0, output
     return root
 
@@ -90,6 +105,101 @@ def _fresh_app(template: Path, tmp_path: Path) -> Path:
     shutil.copytree(template, root)
     return root
 
+
+_GENERATE_WORKER = """\
+import contextlib, io, json, os, sys, traceback
+from pathlib import Path
+from sandloom.core.observability import log_level
+log_level.request_default("WARNING")
+# Pre-import heavy side-effect-free dependencies once (no threads, sockets,
+# or DB/metadata state).
+for _mod in (
+    "sandloom.core.app_factory",
+    "sandloom.core.cli.generated",
+    "sandloom.core.cli.run_tests",
+    "sandloom.sdk",
+    "sandloom.core.drivers",
+    "sandloom.core.infra",
+    "sandloom.core.projections",
+    "sandloom.driverkit",
+    "cryptography",
+    "fastapi",
+    "httpx",
+    "itsdangerous",
+    "pydantic",
+    "pyotp",
+    "redis",
+    "rich",
+    "click",
+    "sqlalchemy",
+    "yaml",
+    "sandloom_identity",
+    "sandloom_tenancy",
+    "sandloom_billing",
+    "sandloom_redis",
+    "sandloom_celery",
+):
+    try:
+        __import__(_mod)
+    except ImportError:
+        pass
+
+for line in sys.stdin:
+    req = json.loads(line)
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        results = []
+        try:
+            os.environ.clear()
+            os.environ.update(req["env"])
+            root = Path(req["root"])
+            os.chdir(root)
+            from sandloom.core.cli.run_tests import load_project_test_env
+            load_project_test_env(root)
+            from sandloom.core.cli.generated import main
+            for step in req["steps"]:
+                action = step["action"]
+                if action == "write":
+                    (root / step["rel"]).write_text(step["text"], encoding="utf-8")
+                    continue
+                if action == "unlink":
+                    (root / step["rel"]).unlink()
+                    continue
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    try:
+                        rc = main(["--root", str(root), *step["args"]])
+                        code = int(rc or 0)
+                    except SystemExit as exc:
+                        if isinstance(exc.code, int):
+                            code = exc.code
+                        elif exc.code is None:
+                            code = 0
+                        else:
+                            buf_err.write(str(exc.code))
+                            code = 1
+                snap = None
+                if "check_rel" in step:
+                    target = root / step["check_rel"]
+                    snap = target.read_text(encoding="utf-8") if target.exists() else None
+                results.append([code, buf_out.getvalue() + buf_err.getvalue(), snap])
+        except BaseException:
+            results.append([1, traceback.format_exc(), None])
+        with os.fdopen(w_fd, "wb") as wf:
+            wf.write(json.dumps(results).encode("utf-8"))
+        os._exit(0)
+    os.close(w_fd)
+    with os.fdopen(r_fd, "rb") as rf:
+        payload = rf.read().decode("utf-8")
+    _, status = os.waitpid(pid, 0)
+    if not payload:
+        payload = json.dumps([[1, f"worker child exited with status {status}", None]])
+    sys.stdout.write(payload + "\\n")
+    sys.stdout.flush()
+"""
 
 _GENERATE_BATCH = """\
 import contextlib, io, json, sys
@@ -121,25 +231,78 @@ print("__BATCH__" + json.dumps(results))
 """
 
 
-def _run_generate_steps(
-    root: Path, steps: list[dict[str, object]]
-) -> list[tuple[int, str, str | None]]:
-    """Run a sequence of file mutations and ``sandloom generate`` invocations
-    in one fresh child Python process (avoiding repeated cold imports and
-    keeping SQLAlchemy ``Base.metadata`` isolated from the test process)."""
-    proc = subprocess.run(
-        [sys.executable, "-c", _GENERATE_BATCH, str(root.resolve()), json.dumps(steps)],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert "__BATCH__" in proc.stdout, proc.stdout + proc.stderr
-    payload = proc.stdout.rsplit("__BATCH__", 1)[1]
-    return [
-        (int(code), str(out), None if snap is None else str(snap))
-        for code, out, snap in json.loads(payload)
-    ]
+class _GenerateWorker:
+    """Runs ``sandloom generate`` in fresh isolated processes while paying
+    Python + dependency imports once per module on POSIX."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        if hasattr(os, "fork"):
+            self._proc = subprocess.Popen(
+                [sys.executable, "-c", _GENERATE_WORKER],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+
+    def run_steps(
+        self, root: Path, steps: list[dict[str, object]]
+    ) -> list[tuple[int, str, str | None]]:
+        env = dict(os.environ)
+        if self._proc is None:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    _GENERATE_BATCH,
+                    str(root.resolve()),
+                    json.dumps(steps),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert "__BATCH__" in proc.stdout, proc.stdout + proc.stderr
+            payload = proc.stdout.rsplit("__BATCH__", 1)[1]
+            return [
+                (int(code), str(out), None if snap is None else str(snap))
+                for code, out, snap in json.loads(payload)
+            ]
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        req = {"root": str(root.resolve()), "steps": steps, "env": env}
+        self._proc.stdin.write(json.dumps(req) + "\n")
+        self._proc.stdin.flush()
+        reply = self._proc.stdout.readline()
+        if not reply:
+            stderr = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"generate worker exited unexpectedly: {stderr}")
+        return [
+            (int(code), str(out), None if snap is None else str(snap))
+            for code, out, snap in json.loads(reply)
+        ]
+
+    def run(self, root: Path, *args: str) -> tuple[int, str]:
+        ((code, out, _),) = self.run_steps(
+            root, [{"action": "run", "args": list(args)}]
+        )
+        return code, out
+
+    def close(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+        finally:
+            self._proc = None
 
 
 # --------------------------------------------------------------------------- #
@@ -201,7 +364,7 @@ async def test_generated_view_is_read_only_and_decodes_producer_payload(
 
 
 def test_stale_check_detects_missing_modified_and_orphan_event_views(
-    _fresh_app_template: Path, tmp_path: Path
+    _gen_worker: _GenerateWorker, _fresh_app_template: Path, tmp_path: Path
 ) -> None:
     root = _fresh_app(_fresh_app_template, tmp_path)
     rel = "s4_probe/shared/events/notes_note_archived_v1.py"
@@ -211,13 +374,11 @@ def test_stale_check_detects_missing_modified_and_orphan_event_views(
     # 1. Modified view fails --check and is not overwritten
     # 2. Missing view fails --check and is not created
     # 3. sandloom generate restores it
-    # (One child process keeps SQLAlchemy metadata isolated from pytest while
-    # paying cold startup once across the unchanged app module graph.)
     (
         (mod_code, mod_out, mod_snap),
         (miss_code, miss_out, miss_snap),
         (rest_code, rest_out, rest_snap),
-    ) = _run_generate_steps(
+    ) = _gen_worker.run_steps(
         root,
         [
             {"action": "write", "rel": rel, "text": original + "\n# hand edit\n"},
@@ -243,7 +404,7 @@ def test_stale_check_detects_missing_modified_and_orphan_event_views(
     (
         (orph_check_code, orph_check_out, orph_check_snap),
         (orph_rm_code, orph_rm_out, orph_rm_snap),
-    ) = _run_generate_steps(
+    ) = _gen_worker.run_steps(
         root,
         [
             {"action": "run", "args": ["--check"], "check_rel": rel},
@@ -258,7 +419,7 @@ def test_stale_check_detects_missing_modified_and_orphan_event_views(
 
 
 def test_app_module_importing_unwritten_shared_event_view_still_generates(
-    _fresh_app_template: Path, tmp_path: Path
+    _gen_worker: _GenerateWorker, _fresh_app_template: Path, tmp_path: Path
 ) -> None:
     root = _fresh_app(_fresh_app_template, tmp_path)
     view_file = root / "s4_probe" / "shared" / "events" / "notes_note_archived_v1.py"
@@ -274,7 +435,7 @@ def test_app_module_importing_unwritten_shared_event_view_still_generates(
         encoding="utf-8",
     )
 
-    code, output = add.run_generate(root)
+    code, output = _gen_worker.run(root)
     assert code == 0, output
     assert view_file.is_file()
 
