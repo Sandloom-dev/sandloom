@@ -63,6 +63,21 @@ describe('ApiClient session storage', () => {
     client.keepAcrossReloads(true);
     expect(client.snapshot).toBeUndefined();
     expect(sessionStorage.getItem(KEY)).toBeNull();
+    sessionStorage.setItem(
+      KEY,
+      JSON.stringify({
+        subject: 'u1',
+        roles: ['admin'],
+        access: 'not-a-jwt',
+        refresh: 'r1',
+        expiresAt: Date.now() + 60_000,
+      }),
+    );
+    const badToken = identityClient(server());
+    badToken.keepAcrossReloads(true);
+    expect(badToken.snapshot).toBeUndefined();
+    expect(badToken.keepsAcrossReloads).toBe(true);
+    expect(sessionStorage.getItem(KEY)).toBeNull();
     sessionStorage.setItem(KEY, 'left over');
     identityClient(server()).keepAcrossReloads(false);
     expect(sessionStorage.getItem(KEY)).toBeNull();

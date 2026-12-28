@@ -288,7 +288,7 @@ x-after-migrate: &after-migrate
   db:
     condition: service_healthy
   redis:
-    condition: service_started
+    condition: service_healthy
 
 services:
   # Per service: a migrate one-shot against its own database, the HTTP
@@ -514,6 +514,11 @@ services:
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "384mb", "--maxmemory-policy", "noeviction"]
     volumes:
       - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
     deploy:
       resources:

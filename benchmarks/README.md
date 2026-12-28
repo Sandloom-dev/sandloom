@@ -79,10 +79,9 @@ builds included), reports exactly what blocks in the summary, and — if the
 install works — measures `uvicorn-uvloop` and `granian-uvloop`. At the time of
 writing the lock has no wheel for:
 
-- **3.14**: `asyncpg==0.30.0`, `msgpack==1.1.0`, `pydantic-core==2.33.2`
-  (pydantic 2.11.7 is pinned by the framework; 3.14 support needs pydantic ≥ 2.12)
-- **3.14t**: the above plus `greenlet==3.2.3`, `orjson==3.11.9`,
-  `psycopg2-binary==2.9.13`
+- **3.14**: none (`asyncpg==0.32.0`, `msgpack==1.2.3`, `pydantic==2.14.1`,
+  `pydantic-core==2.50.1` all ship wheels in the current lock)
+- **3.14t**: `meteorjson==3.13.0`, `psycopg2-binary==2.9.13`
 
 `python benchsuite/wheels.py cp314t` prints the current list.
 

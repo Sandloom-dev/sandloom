@@ -3,6 +3,9 @@ name: Architecture Check
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 concurrency:
   group: architecture-check-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -10,6 +13,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # These checks are purely static (AST / import-boundary analysis) and open no
     # connections, but collecting the tests imports the app settings, which
     # validate these required fields at import time. The runner has no `.env`
