@@ -46,20 +46,32 @@ def _token(sub: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Idempotency-Key": f"k-{uuid4()}"}
 
 
-@pytest.mark.parametrize("state", ["revoked", "blocked"])
+@pytest.mark.parametrize(
+    ("format_mark", "expected"),
+    [
+        (
+            lambda: marks._format_mark(marks._seconds_to_us(time.time() + 1)),
+            "Token has been revoked",
+        ),
+        (
+            lambda: marks._format_blocked(marks._seconds_to_us(time.time())),
+            "Account blocked",
+        ),
+    ],
+    ids=["revoked", "blocked"],
+)
 async def test_every_authenticated_platform_route_refuses_a_withdrawn_session(
-    sandloom_app: Any, client: Any, sandloom_cache: Any, state: str
+    sandloom_app: Any,
+    client: Any,
+    sandloom_cache: Any,
+    format_mark: Any,
+    expected: str,
 ) -> None:
     routes = _authenticated_routes(sandloom_app)
     assert len(routes) > 40  # the platform's whole authenticated surface
     sub = str(uuid4())
     headers = _token(sub)
-    if state == "revoked":
-        value = marks._format_mark(marks._seconds_to_us(time.time() + 1))
-    else:
-        value = marks._format_blocked(marks._seconds_to_us(time.time()))
-    await sandloom_cache.set(marks.subject_key(sub), value)
-    expected = "Token has been revoked" if state == "revoked" else "Account blocked"
+    await sandloom_cache.set(marks.subject_key(sub), format_mark())
     wrong: list[str] = []
     for method, path in routes:
         resp = await client.request(
@@ -68,8 +80,9 @@ async def test_every_authenticated_platform_route_refuses_a_withdrawn_session(
             headers=headers,
             json={} if method not in ("GET", "DELETE") else None,
         )
-        # 401 everywhere; the framework authenticator names the reason
-        # (identity's own authenticator answers "Invalid token")
+        # 401 everywhere; the framework authenticator returns `expected`,
+        # while identity's own get_current_user collapses any rejected token
+        # (including revoked/blocked and unknown users) to "Invalid token".
         detail = resp.json().get("detail") if resp.status_code == 401 else None
         if detail not in (expected, "Invalid token"):
             wrong.append(f"{method} {path}: {resp.status_code} {resp.text[:80]}")

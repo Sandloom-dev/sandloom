@@ -307,11 +307,32 @@ async def test_no_resolution_returns_a_foreign_account(
         except PolicyIndeterminate:
             continue
         kind, asked = core.asked[-1]
-        if kind == "user":
-            assert asked == user
+        if account.kind == "user":
+            assert (kind, asked) == ("user", user), (account, kind, asked)
+        elif account.kind == "org" and bound is not None:
+            assert kind == "organization" and asked == bound and asked != user, (
+                account,
+                bound,
+                kind,
+                asked,
+            )
+        elif account.kind == "org":
+            assert kind == "organization" and asked != user and asked in granted, (
+                account,
+                kind,
+                asked,
+                granted,
+            )
+        elif bound == user:
+            assert (kind, asked) == ("user", user), (account, bound, kind, asked)
         else:
-            assert asked != user
-            assert asked in member_orgs or asked in granted or asked == bound
+            assert kind == "organization" and asked == bound and asked in member_orgs, (
+                account,
+                bound,
+                kind,
+                asked,
+                member_orgs,
+            )
 
 
 # --------------------------------------------------------------------------- #

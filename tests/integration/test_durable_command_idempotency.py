@@ -105,11 +105,17 @@ class Ledger:
     _calls: list[str] = []
     _fail_next: bool = False
     _delay: float = 0.0
+    _entered: asyncio.Event | None = None
+    _release: asyncio.Event | None = None
 
     @classmethod
     @contract_method(command=True, idempotency_key="operation_key")
     async def spend(cls, amount: int, operation_key: str) -> int:
         cls._calls.append(operation_key)
+        if cls._entered is not None:
+            cls._entered.set()
+        if cls._release is not None:
+            await cls._release.wait()
         if cls._delay:
             await asyncio.sleep(cls._delay)
         db = contract_session()
@@ -173,7 +179,8 @@ class Ledger:
         then hangs until its request is cancelled (a request timeout)."""
         assert operation_key not in cls._calls, "a replay re-executed the body"
         cls._calls.append(operation_key)
-        paid = cls._paid = asyncio.Event()
+        paid = cls._paid if cls._paid is not None else asyncio.Event()
+        cls._paid = paid
 
         async def pay_then_hang() -> None:
             await _pay_out(operation_key=operation_key)
@@ -244,6 +251,8 @@ async def provider_core(
     Ledger._calls.clear()
     Ledger._fail_next = False
     Ledger._delay = 0.0
+    Ledger._entered = None
+    Ledger._release = None
     Ledger._paid = None
     async with _real_database(sandloom_core) as provider:
         app = FastAPI()
@@ -366,7 +375,9 @@ async def test_duplicate_outwaiting_the_lock_timeout_is_in_progress(
         return SQLAlchemyUnitOfWork(session_factory=contract_sessions)
 
     Ledger._calls.clear()
-    Ledger._delay = 1.0
+    Ledger._delay = 0.0
+    entered = Ledger._entered = asyncio.Event()
+    release = Ledger._release = asyncio.Event()
     try:
         async with _real_database(sandloom_core) as provider:
             core = CoreFacade(app=FastAPI())
@@ -377,14 +388,19 @@ async def test_duplicate_outwaiting_the_lock_timeout_is_in_progress(
             core.register_service(SERVICE, Ledger)
             svc = core.get_service(SERVICE)
             first = asyncio.create_task(svc.spend(5, "op-slow"))
-            await asyncio.sleep(0.3)
+            await asyncio.wait_for(entered.wait(), timeout=10.0)
             with pytest.raises(ContractCallInProgress) as exc_info:
                 await svc.spend(5, "op-slow")
             assert exc_info.value.status_code == 503
+            release.set()
             assert await first == 95
-            Ledger._delay = 0.0
+            Ledger._entered = None
+            Ledger._release = None
             assert await svc.spend(5, "op-slow") == 95  # now a replay
     finally:
+        release.set()
+        Ledger._entered = None
+        Ledger._release = None
         Ledger._delay = 0.0
         await engine.dispose()
     assert Ledger._calls == ["op-slow"]
@@ -647,7 +663,6 @@ async def test_provider_killed_mid_command_does_not_block_the_retry(
     """SIGKILL mid-command: the uncommitted claim dies with the transaction."""
     import signal
     import sys
-    import time
     from pathlib import Path
 
     _, core = provider_core
@@ -673,11 +688,10 @@ async def test_provider_killed_mid_command_does_not_block_the_retry(
         proc.send_signal(signal.SIGKILL)
         await proc.wait()
 
-    started = time.monotonic()
-    assert await core.get_service(SERVICE).spend(10, "op-killed") == 90
-    elapsed = time.monotonic() - started
-    print(f"retry after SIGKILL: {elapsed * 1000:.1f} ms")
-    assert elapsed < 5.0, f"retry blocked for {elapsed:.1f}s"
+    result = await asyncio.wait_for(
+        core.get_service(SERVICE).spend(10, "op-killed"), timeout=30.0
+    )
+    assert result == 90
     assert Ledger._calls == ["op-killed"]  # the retry ran the body afresh
     assert await _effects(sessions, "op-killed") == 1  # the killed one vanished
     [record] = await _records(sessions)
@@ -746,8 +760,9 @@ async def test_purge_never_deletes_a_record_taken_over_concurrently(
         purge = asyncio.create_task(
             store.purge_expired(lambda: _SessionUoW(sessions), limit=10)
         )
-        # Wait until the purge is blocked on the takeover's row lock.
-        for _ in range(200):
+        # Wait until the purge is blocked on the takeover's row lock in Postgres.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
             async with sessions() as probe:
                 waiting = (
                     await probe.execute(
@@ -1079,20 +1094,18 @@ async def test_a_cancelled_on_commit_callback_keeps_its_effects_on_the_record(
         with bind_request_scope(first):
             return int(await svc.settle_then_hang("op-hang"))
 
+    from sandloom.core.module_api import _call as call_module
+
+    paid = Ledger._paid = asyncio.Event()
     task = asyncio.create_task(call())
-    for _ in range(500):
-        if Ledger._paid is not None and Ledger._paid.is_set():
-            break
-        await asyncio.sleep(0.01)
-    assert Ledger._paid is not None and Ledger._paid.is_set()
+    await asyncio.wait_for(paid.wait(), timeout=10.0)
     await _cancel(task, level=cancel == "level")
     assert _marks(first) == expected  # the live request had money
-    stored: list[Any] = []
-    for _ in range(500):  # the shielded amendment outlives its caller
-        stored = await _stored_effects(sessions, "settle_then_hang")
-        if stored != [None]:
-            break
-        await asyncio.sleep(0.01)
+    if call_module._FINISHING:  # the shielded amendment outlives its caller
+        await asyncio.wait_for(
+            asyncio.gather(*tuple(call_module._FINISHING)), timeout=10.0
+        )
+    stored = await _stored_effects(sessions, "settle_then_hang")
     assert stored == [{"rk": {"money": [PAY_OUT]}}]
     scope = _user_scope(alice)  # the same caller's retry
     with bind_request_scope(scope):

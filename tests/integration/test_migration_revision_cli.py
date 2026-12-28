@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -50,7 +51,10 @@ def scratch_db() -> Iterator[str]:
     from sqlalchemy.engine import make_url
 
     base = make_url(_async_url()).set(drivername="postgresql+psycopg2")
-    name = f"{base.database}_revcli"
+    suffix = f"revcli_{uuid.uuid4().hex[:8]}"
+    # PostgreSQL limits database names to 63 bytes.
+    prefix = (base.database or "db")[: 63 - 1 - len(suffix)]
+    name = f"{prefix}_{suffix}"
     admin = create_engine(
         base.render_as_string(hide_password=False), isolation_level="AUTOCOMMIT"
     )

@@ -45,7 +45,6 @@ from sandloom.core.idempotency import cache_store as idempotency_cache_store
 from sandloom.core.idempotency import reservation as idempotency_reservation
 from sandloom.core.module_api import (
     ContractCallError,
-    ContractCallInProgress,
     contract_method,
 )
 from sandloom.core.rpc import proxy as rpc_proxy
@@ -165,7 +164,8 @@ class Wrap:
         then hangs until its request is cancelled (a request timeout)."""
         assert operation_key not in cls._hung, "a replay re-executed the body"
         cls._hung.append(operation_key)
-        paid = cls._paid = asyncio.Event()
+        paid = cls._paid if cls._paid is not None else asyncio.Event()
+        cls._paid = paid
 
         async def pay_then_hang() -> None:
             await _settle(operation_key=operation_key)
@@ -208,17 +208,25 @@ class Wrap:
 
 class Gate:
     _running = False
+    _active = 0
     _release: asyncio.Event | None = None
+    _idle: asyncio.Event | None = None
 
     @classmethod
     @contract_method(command=True, idempotency_key="operation_key")
     async def run(cls, operation_key: str) -> int:
+        cls._active += 1
         cls._running = True
+        if cls._idle is not None:
+            cls._idle.clear()
         try:
             if cls._release is not None:
                 await cls._release.wait()
         finally:
-            cls._running = False
+            cls._active -= 1
+            cls._running = cls._active > 0
+            if not cls._running and cls._idle is not None:
+                cls._idle.set()
         return 1
 
     @classmethod
@@ -241,7 +249,9 @@ def core(monkeypatch: pytest.MonkeyPatch) -> Iterator[CoreFacade]:
     facade.database = lambda name="default": _FakeDatabase()  # type: ignore[method-assign]
     for name, provider in ((MONEY, Money), (BILL, Bill), (WRAP, Wrap), (GATE, Gate)):
         facade.register_service(name, provider)
-    Gate._running, Gate._release = False, None
+    Gate._running, Gate._active, Gate._release = False, 0, None
+    Gate._idle = asyncio.Event()
+    Gate._idle.set()
     Wrap._hung, Wrap._paid = [], None
     yield facade
     _VIA.clear()
@@ -467,10 +477,7 @@ async def test_no_window_opens_while_a_timed_out_remote_command_may_run(
             assert "SANDLOOM-R008" in str(refused.value.detail)
         finally:
             release.set()
-            for _ in range(200):
-                if not Gate._running:
-                    break
-                await asyncio.sleep(0.01)
+            await _until_gate_idle()
 
 
 async def test_an_answered_remote_failure_leaves_the_window_open(
@@ -492,10 +499,8 @@ async def test_an_answered_remote_failure_leaves_the_window_open(
 
 
 async def _until_gate_idle() -> None:
-    for _ in range(200):
-        if not Gate._running:
-            return
-        await asyncio.sleep(0.01)
+    if Gate._idle is not None:
+        await asyncio.wait_for(Gate._idle.wait(), timeout=10.0)
 
 
 @pytest.mark.parametrize("hops", [1, 2])
@@ -904,22 +909,20 @@ async def test_a_cancelled_on_commit_callback_keeps_its_effects_on_the_cache_rec
             with bind_request_scope(first):
                 return int(await _VIA[WRAP].settle_then_hang(operation_key=key))
 
+        from sandloom.core.module_api import _call as call_module
+
+        paid = Wrap._paid = asyncio.Event()
         task = asyncio.create_task(call())
-        for _ in range(500):
-            if Wrap._paid is not None and Wrap._paid.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert Wrap._paid is not None and Wrap._paid.is_set()
+        await asyncio.wait_for(paid.wait(), timeout=10.0)
         await _cancel(task, level=cancel == "level")
         assert _risks(first) == expected  # the live request had money
+        if call_module._FINISHING:  # the shielded record write outlives its caller
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(call_module._FINISHING)), timeout=10.0
+            )
         scope = _scope("user")
         assert scope is not None
-        for _ in range(500):  # the shielded record write outlives its caller
-            try:
-                with bind_request_scope(scope):
-                    assert await _VIA[WRAP].settle_then_hang(operation_key=key) == 5
-                break
-            except ContractCallInProgress:
-                await asyncio.sleep(0.01)
+        with bind_request_scope(scope):
+            assert await _VIA[WRAP].settle_then_hang(operation_key=key) == 5
         assert Wrap._hung == [key]  # replayed, never re-executed
         assert _risks(scope) == expected
