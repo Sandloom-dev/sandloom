@@ -23,7 +23,23 @@ from sandloom_billing.services import BillingService
 from sandloom_billing.tests.conftest import WEBHOOK_SECRET
 
 HOOK = "/api/v1/billing/webhooks/stripe"
-NOW = int(time.time())
+
+
+class _Default:
+    pass
+
+
+_UNSET = _Default()
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+@pytest.fixture
+def now() -> int:
+    """Fresh epoch timestamp per test (never frozen at module import)."""
+    return _now()
 
 
 @pytest.fixture
@@ -52,9 +68,12 @@ def _sub_event(
     status: str = "active",
     sub_id: str = "sub_h1",
     customer: str = "cus_h",
-    period_end: int | None = NOW + 86400 * 30,
+    period_end: int | _Default | None = _UNSET,
     basil: bool = False,
 ) -> dict:
+    resolved_period_end = (
+        _now() + 86400 * 30 if isinstance(period_end, _Default) else period_end
+    )
     obj: dict[str, Any] = {
         "id": sub_id,
         "customer": customer,
@@ -63,9 +82,9 @@ def _sub_event(
         "items": {"data": [{"price": {"id": "price_pro_month"}}]},
     }
     if basil:
-        obj["items"]["data"][0]["current_period_end"] = period_end
+        obj["items"]["data"][0]["current_period_end"] = resolved_period_end
     else:
-        obj["current_period_end"] = period_end
+        obj["current_period_end"] = resolved_period_end
     event: dict[str, Any] = {
         "id": f"evt_{uuid.uuid4().hex[:12]}",
         "type": event_type,
@@ -79,12 +98,13 @@ def _sub_event(
 def _invoice_event(
     *, created: int, sub_id: str = "sub_h1", basil: bool = False, line_end: int
 ) -> dict:
+    now = _now()
     obj: dict[str, Any] = {
         "id": f"in_{uuid.uuid4().hex[:8]}",
         "customer": "cus_h",
-        "lines": {"data": [{"period": {"start": NOW, "end": line_end}}]},
+        "lines": {"data": [{"period": {"start": now, "end": line_end}}]},
         # Stripe quirk: the invoice's own period is the PREVIOUS period.
-        "period_end": NOW - 86400,
+        "period_end": now - 86400,
     }
     if basil:
         obj["parent"] = {"subscription_details": {"subscription": sub_id}}
@@ -112,7 +132,7 @@ def _checkout_event(
     return {
         "id": f"evt_{uuid.uuid4().hex[:12]}",
         "type": event_type,
-        "created": NOW,
+        "created": _now(),
         "data": {
             "object": {
                 "id": session_id,
@@ -245,81 +265,81 @@ class TestForgedWebhooks:
 @pytest.mark.asyncio
 class TestSubscriptionOrdering:
     async def test_stale_update_does_not_roll_back(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.created", created=NOW - 100),
+            _sub_event("customer.subscription.created", created=now - 100),
         )
         newer = _sub_event(
-            "customer.subscription.updated", created=NOW, status="past_due"
+            "customer.subscription.updated", created=now, status="past_due"
         )
         assert (await _post(async_client, newer)).json()["status"] == "processed"
         older = _sub_event(
-            "customer.subscription.updated", created=NOW - 50, status="active"
+            "customer.subscription.updated", created=now - 50, status="active"
         )
         resp = await _post(async_client, older)
         assert resp.status_code == 200 and resp.json()["status"] == "ignored"
         sub = await _sub(test_db)
         assert sub.status == "past_due"
-        assert sub.last_event_at == NOW and sub.last_event_id == newer["id"]
+        assert sub.last_event_at == now and sub.last_event_id == newer["id"]
         assert "stale" in (await _journal(test_db, older["id"])).note
 
     async def test_deleted_then_newer_updated_stays_canceled(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         customer = await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.created", created=NOW - 100),
+            _sub_event("customer.subscription.created", created=now - 100),
         )
         await _post(
             async_client,
             _sub_event(
-                "customer.subscription.deleted", created=NOW - 10, status="canceled"
+                "customer.subscription.deleted", created=now - 10, status="canceled"
             ),
         )
         resurrect = _sub_event(
-            "customer.subscription.updated", created=NOW, status="active"
+            "customer.subscription.updated", created=now, status="active"
         )
         assert (await _post(async_client, resurrect)).json()["status"] == "ignored"
         assert (await _sub(test_db)).status == "canceled"
         assert not await BillingService.check_subscription_active(customer.id, test_db)
 
     async def test_deleted_applies_even_if_delivered_late(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
         await _post(
-            async_client, _sub_event("customer.subscription.created", created=NOW)
+            async_client, _sub_event("customer.subscription.created", created=now)
         )
         late_delete = _sub_event(
-            "customer.subscription.deleted", created=NOW - 5, status="canceled"
+            "customer.subscription.deleted", created=now - 5, status="canceled"
         )
         assert (await _post(async_client, late_delete)).json()["status"] == "processed"
         assert (await _sub(test_db)).status == "canceled"
 
     async def test_created_after_updated_is_ignored(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.updated", created=NOW, status="active"),
+            _sub_event("customer.subscription.updated", created=now, status="active"),
         )
         late_created = _sub_event(
-            "customer.subscription.created", created=NOW, status="incomplete"
+            "customer.subscription.created", created=now, status="incomplete"
         )
         assert (await _post(async_client, late_created)).json()["status"] == "ignored"
         assert (await _sub(test_db)).status == "active"
 
     async def test_event_without_created_cannot_override_history(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
         await _post(
-            async_client, _sub_event("customer.subscription.created", created=NOW)
+            async_client, _sub_event("customer.subscription.created", created=now)
         )
         undated = _sub_event(
             "customer.subscription.updated", created=None, status="past_due"
@@ -337,14 +357,14 @@ class TestSubscriptionOrdering:
 class TestStripeShapes:
     @pytest.mark.usefixtures("_intentless_subscriptions_grant")
     async def test_basil_item_period_end_grants_access(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         customer = await _customer(test_db)
-        end = NOW + 86400 * 10
+        end = now + 86400 * 10
         await _post(
             async_client,
             _sub_event(
-                "customer.subscription.created", created=NOW, basil=True, period_end=end
+                "customer.subscription.created", created=now, basil=True, period_end=end
             ),
         )
         sub = await _sub(test_db)
@@ -353,12 +373,12 @@ class TestStripeShapes:
         assert await BillingService.check_subscription_active(customer.id, test_db)
 
     async def test_missing_period_end_is_not_perpetual_access(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         customer = await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.created", created=NOW, period_end=None),
+            _sub_event("customer.subscription.created", created=now, period_end=None),
         )
         assert (await _sub(test_db)).status == "active"
         assert not await BillingService.check_subscription_active(customer.id, test_db)
@@ -372,26 +392,26 @@ class TestStripeShapes:
 @pytest.mark.asyncio
 class TestInvoicePaid:
     async def _with_status(
-        self, client: AsyncClient, status: str, created: int = NOW - 100
+        self, client: AsyncClient, status: str, now: int, created: int | None = None
     ) -> None:
         await _post(
             client,
             _sub_event(
                 "customer.subscription.created",
-                created=created,
+                created=now - 100 if created is None else created,
                 status=status,
-                period_end=NOW + 3600,
+                period_end=now + 3600,
             ),
         )
 
     @pytest.mark.usefixtures("_intentless_subscriptions_grant")
     async def test_past_due_recovers_and_period_advances(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         customer = await _customer(test_db)
-        await self._with_status(async_client, "past_due")
-        new_end = NOW + 86400 * 30
-        resp = await _post(async_client, _invoice_event(created=NOW, line_end=new_end))
+        await self._with_status(async_client, "past_due", now)
+        new_end = now + 86400 * 30
+        resp = await _post(async_client, _invoice_event(created=now, line_end=new_end))
         assert resp.json()["status"] == "processed"
         sub = await _sub(test_db)
         assert sub.status == "active"
@@ -399,49 +419,49 @@ class TestInvoicePaid:
         assert await BillingService.check_subscription_active(customer.id, test_db)
 
     async def test_basil_invoice_parent_shape(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
-        await self._with_status(async_client, "unpaid")
+        await self._with_status(async_client, "unpaid", now)
         await _post(
             async_client,
-            _invoice_event(created=NOW, basil=True, line_end=NOW + 86400),
+            _invoice_event(created=now, basil=True, line_end=now + 86400),
         )
         assert (await _sub(test_db)).status == "active"
 
     async def test_canceled_is_never_resurrected(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         customer = await _customer(test_db)
-        await self._with_status(async_client, "active")
+        await self._with_status(async_client, "active", now)
         await _post(
             async_client,
             _sub_event(
-                "customer.subscription.deleted", created=NOW - 50, status="canceled"
+                "customer.subscription.deleted", created=now - 50, status="canceled"
             ),
         )
         resp = await _post(
-            async_client, _invoice_event(created=NOW, line_end=NOW + 86400 * 30)
+            async_client, _invoice_event(created=now, line_end=now + 86400 * 30)
         )
         assert resp.json()["status"] == "ignored"
         assert (await _sub(test_db)).status == "canceled"
         assert not await BillingService.check_subscription_active(customer.id, test_db)
 
     async def test_trialing_zero_invoice_does_not_flip_status(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
-        await self._with_status(async_client, "trialing")
-        await _post(async_client, _invoice_event(created=NOW, line_end=NOW + 3600))
+        await self._with_status(async_client, "trialing", now)
+        await _post(async_client, _invoice_event(created=now, line_end=now + 3600))
         assert (await _sub(test_db)).status == "trialing"
 
     async def test_stale_invoice_ignored(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         await _customer(test_db)
-        await self._with_status(async_client, "past_due", created=NOW)
+        await self._with_status(async_client, "past_due", now, created=now)
         resp = await _post(
-            async_client, _invoice_event(created=NOW - 60, line_end=NOW + 86400)
+            async_client, _invoice_event(created=now - 60, line_end=now + 86400)
         )
         assert resp.json()["status"] == "ignored"
         assert (await _sub(test_db)).status == "past_due"
@@ -550,10 +570,10 @@ class TestCreditPackCheckout:
 @pytest.mark.asyncio
 class TestPermanentFailuresAck:
     async def test_unknown_customer_is_recorded_failed_with_2xx(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog
+        self, async_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         event = _sub_event(
-            "customer.subscription.created", created=NOW, customer="cus_nobody"
+            "customer.subscription.created", created=now, customer="cus_nobody"
         )
         resp = await _post(async_client, event)
         assert resp.status_code == 200 and resp.json()["status"] == "failed"
@@ -633,10 +653,10 @@ class TestWebhookThroughRealUoW:
         assert await BillingService.get_credit_balance(customer_id, test_db) == 100
 
     async def test_permanent_failure_commits_failed_journal(
-        self, uow_client: AsyncClient, test_db: AsyncSession, catalog
+        self, uow_client: AsyncClient, test_db: AsyncSession, catalog, now: int
     ) -> None:
         event = _sub_event(
-            "customer.subscription.created", created=NOW, customer="cus_ghost"
+            "customer.subscription.created", created=now, customer="cus_ghost"
         )
         resp = await _post(uow_client, event)
         assert resp.status_code == 200 and resp.json()["status"] == "failed"
@@ -709,34 +729,44 @@ class TestCheckoutAmountAndCustomerBinding:
 @pytest.mark.asyncio
 class TestSameSecondTie:
     async def test_tie_applies_the_psps_current_state(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog, fake_psp
+        self,
+        async_client: AsyncClient,
+        test_db: AsyncSession,
+        catalog,
+        fake_psp,
+        now: int,
     ) -> None:
         """Two events in one second: the re-fetched PSP state wins, not order."""
         await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.created", created=NOW, status="active"),
+            _sub_event("customer.subscription.created", created=now, status="active"),
         )
         # The PSP's truth after both same-second changes: past_due.
         fake_psp.subscriptions["sub_h1"] = _sub_event(
-            "customer.subscription.updated", created=NOW, status="past_due"
+            "customer.subscription.updated", created=now, status="past_due"
         )["data"]["object"]
         # A delayed same-second event still carrying the OLD state.
-        late = _sub_event("customer.subscription.updated", created=NOW, status="active")
+        late = _sub_event("customer.subscription.updated", created=now, status="active")
         assert (await _post(async_client, late)).json()["status"] == "processed"
         assert (await _sub(test_db)).status == "past_due"
 
     async def test_tie_without_retrieve_falls_back_to_delivery_order(
-        self, async_client: AsyncClient, test_db: AsyncSession, catalog, fake_psp
+        self,
+        async_client: AsyncClient,
+        test_db: AsyncSession,
+        catalog,
+        fake_psp,
+        now: int,
     ) -> None:
         await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.created", created=NOW, status="active"),
+            _sub_event("customer.subscription.created", created=now, status="active"),
         )
         # fake_psp.subscriptions is empty: retrieve raises -> delivery order.
         tie = _sub_event(
-            "customer.subscription.updated", created=NOW, status="past_due"
+            "customer.subscription.updated", created=now, status="past_due"
         )
         assert (await _post(async_client, tie)).json()["status"] == "processed"
         assert (await _sub(test_db)).status == "past_due"
@@ -748,6 +778,7 @@ class TestSameSecondTie:
         catalog,
         fake_psp,
         monkeypatch: pytest.MonkeyPatch,
+        now: int,
     ) -> None:
         """External PSP re-fetch on a same-second tie runs before FOR UPDATE."""
         from sandloom_billing.services.webhook_service import WebhookService
@@ -755,10 +786,10 @@ class TestSameSecondTie:
         await _customer(test_db)
         await _post(
             async_client,
-            _sub_event("customer.subscription.created", created=NOW, status="active"),
+            _sub_event("customer.subscription.created", created=now, status="active"),
         )
         fake_psp.subscriptions["sub_h1"] = _sub_event(
-            "customer.subscription.updated", created=NOW, status="past_due"
+            "customer.subscription.updated", created=now, status="past_due"
         )["data"]["object"]
 
         order: list[str] = []
@@ -776,7 +807,7 @@ class TestSameSecondTie:
         monkeypatch.setattr(fake_psp, "retrieve_subscription", tracked_retrieve)
         monkeypatch.setattr(WebhookService, "_lock_subscription", tracked_lock)
 
-        tie = _sub_event("customer.subscription.updated", created=NOW, status="active")
+        tie = _sub_event("customer.subscription.updated", created=now, status="active")
         assert (await _post(async_client, tie)).json()["status"] == "processed"
         assert order == ["refetch", "lock"]
         assert (await _sub(test_db)).status == "past_due"

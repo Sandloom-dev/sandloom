@@ -418,9 +418,9 @@ async def test_ambiguous_psp_failure_then_authority_loss_is_reconciled(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     """The PSP call is ambiguous (503: the session exists, its id unknown),
-    then the admin is demoted, so the retry is refused before it reaches the
-    intent (revoked token 401 / authorize 403). The reconciler finds the session by the intent
-    marker, expires it and revokes the intent."""
+    then the admin is demoted (which revokes their tokens immediately), so the
+    retry is refused before it reaches the intent (401). The reconciler finds
+    the session by the intent marker, expires it and revokes the intent."""
     org_id, (admin_id, admin_headers) = await _org(async_client, test_db)
     _lose_the_psp_answer(monkeypatch, fake_psp)
     body = {"org_id": str(org_id), "price_id": catalog["pro_month"].id}
@@ -430,8 +430,8 @@ async def test_ambiguous_psp_failure_then_authority_loss_is_reconciled(
 
     await _demote(async_client, test_db, org_id, admin_id)
     retry = await async_client.post(CHECKOUT, json=body, headers=request_headers)
-    # The demotion also revoked the admin's tokens: 401 (or 403 at authorize).
-    assert retry.status_code in (401, 403), retry.text
+    # The demotion revoked the admin's tokens immediately (require_immediate).
+    assert retry.status_code == 401, retry.text
     [pending] = await _intents(sessions)
     assert pending.status == INTENT_PENDING
     [session] = fake_psp.checkout_sessions

@@ -729,6 +729,7 @@ async def test_refund_or_dispute_without_a_currency_is_refused(
     assert await _balance(test_db, intent) == 100
 
 
+@skip_unless_db_feature("concurrent_writers")  # PostgreSQL lock waits
 async def test_purge_never_deletes_the_state_a_concurrent_completion_holds(
     test_engine: Any, catalog: dict[str, Any]
 ) -> None:
@@ -736,7 +737,6 @@ async def test_purge_never_deletes_the_state_a_concurrent_completion_holds(
     payment running right now (row locked, grant not committed yet): the
     purge waits for the lock and must then keep the row — the completion has
     bound it to its grant."""
-    import asyncio
     from datetime import UTC, datetime
 
     from sandloom.sdk.testing import committing_uow
@@ -763,43 +763,38 @@ async def test_purge_never_deletes_the_state_a_concurrent_completion_holds(
         )
         await s.commit()
     pack = catalog["pack_price"]
-    holding = asyncio.Event()
-    release = asyncio.Event()
-
-    async def completion() -> None:
-        async with committing_uow(maker) as b:
-            await WebhookService._apply_checkout(
-                CHECKOUT_COMPLETED,
-                {
-                    "id": f"cs_purge_{uuid.uuid4().hex[:8]}",
-                    "mode": "payment",
-                    "payment_status": "paid",
-                    "payment_intent": PI,
-                    "amount_total": pack.amount,
-                    "currency": "usd",
-                    "customer": external,
-                    "metadata": {
-                        "customer_id": str(customer_id),
-                        "price_id": str(pack.id),
-                    },
-                },
-                b,
-                event_id="evt_purge_completion",
-            )
-            holding.set()
-            await release.wait()  # the state row stays locked meanwhile
 
     async def purge() -> int:
         async with committing_uow(maker) as p:
             return await purge_orphan_payment_states(p, now=datetime.now(UTC))
 
-    completing = asyncio.create_task(completion())
-    await asyncio.wait_for(holding.wait(), 10)
-    purging = asyncio.create_task(purge())
-    await asyncio.sleep(0.5)
-    assert not purging.done()  # blocked on the completion's row lock
-    release.set()
-    await asyncio.wait_for(completing, 10)
+    async with committing_uow(maker) as b:
+        await WebhookService._apply_checkout(
+            CHECKOUT_COMPLETED,
+            {
+                "id": f"cs_purge_{uuid.uuid4().hex[:8]}",
+                "mode": "payment",
+                "payment_status": "paid",
+                "payment_intent": PI,
+                "amount_total": pack.amount,
+                "currency": "usd",
+                "customer": external,
+                "metadata": {
+                    "customer_id": str(customer_id),
+                    "price_id": str(pack.id),
+                },
+            },
+            b,
+            event_id="evt_purge_completion",
+        )
+        purging = asyncio.create_task(purge())
+        try:
+            await _until_transactions_wait_on_a_lock(b)
+            assert not purging.done()  # blocked on the completion's row lock
+        except BaseException:
+            purging.cancel()
+            await asyncio.gather(purging, return_exceptions=True)
+            raise
     assert await asyncio.wait_for(purging, 10) == 0
 
     async with maker() as s:
