@@ -181,3 +181,47 @@ async def test_a_broadcast_bus_health_is_its_broadcast_instances(
     health = await provider.health()
     assert health.status == "fail"
     assert health.details == {"error": "Unavailable"}
+
+
+def test_lazy_redis_client_follows_the_event_loop_and_serializes_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from sandloom_redis.eventbus.driver import EventBusOptions, _LazyRedisClient
+
+    built: list[Any] = []
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.loop = asyncio.get_running_loop()
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+            raise RuntimeError("Event loop is closed")
+
+    def _build(*_args: Any, **_kwargs: Any) -> _FakeClient:
+        client = _FakeClient()
+        built.append(client)
+        return client
+
+    monkeypatch.setattr(redis_cache, "build_transport_client", _build)
+    lazy = _LazyRedisClient(EventBusOptions(url=_URL), read_timeout=15.0)
+
+    async def use_concurrently() -> list[Any]:
+        return await asyncio.gather(lazy(), lazy(), lazy())
+
+    first_batch = asyncio.run(use_concurrently())
+    assert first_batch[0] is first_batch[1] is first_batch[2]
+    assert len(built) == 1
+
+    second_batch = asyncio.run(use_concurrently())
+    assert second_batch[0] is second_batch[1] is second_batch[2]
+    assert second_batch[0] is not first_batch[0]
+    assert first_batch[0].closed is True
+    assert len(built) == 2
+
+    # Cross-loop teardown closes quietly without raising.
+    asyncio.run(lazy.aclose())
+    assert second_batch[0].closed is True

@@ -361,12 +361,15 @@ def test_the_kernel_keeps_no_row_for_a_driver_package() -> None:
         assert not target.startswith(("sandloom_redis", "sandloom_celery")), target
 
 
-def test_the_known_packages_are_the_two_driver_packages_with_their_install_hint() -> (
-    None
-):
+def test_the_known_packages_are_the_driver_packages_with_their_install_hint() -> None:
     """Each package's own tests keep these rows equal to its entry points
     (``test_redis_default_selection.py``, ``test_celery_known_package.py``)."""
     assert KNOWN_DRIVER_PACKAGES
+    assert ("objectstore", "s3") in KNOWN_DRIVER_PACKAGES
     for (capability, driver), (package, install) in KNOWN_DRIVER_PACKAGES.items():
-        assert package in {"sandloom_redis", "sandloom_celery"}, (capability, driver)
+        assert package in {
+            "sandloom_redis",
+            "sandloom_celery",
+            "sandloom_s3",
+        }, (capability, driver)
         assert install == f"pip install {package.replace('_', '-')}"

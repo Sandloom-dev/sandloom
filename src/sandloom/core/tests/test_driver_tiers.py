@@ -448,3 +448,18 @@ def test_provider_refuses_a_development_only_experimental_driver_with_b022(
     _runtime_prod(monkeypatch)
     with pytest.raises(DevelopmentOnlyDriverRefused):
         registry.provider("notification")
+
+
+def test_untiered_driver_fails_closed_as_experimental_in_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sandloom.core.drivers.bootstrap import _check_driver_tiers_in_production
+
+    registry = _strict()
+    registry.register_driver("notification", "plain", _Notifier, tier="stable")
+    registry.set_config(_config("plain"))
+    monkeypatch.setattr(registry, "driver_tier", lambda _cap, _driver: None)
+    with pytest.raises(ExperimentalDriverRefused, match="notification/default"):
+        _check_driver_tiers_in_production(registry, _prod())
+    # Allowed only when experimental_driver risk is explicitly accepted.
+    _check_driver_tiers_in_production(registry, _prod("experimental_driver"))

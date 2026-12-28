@@ -610,14 +610,14 @@ class SQLAlchemyDatabaseProvider(DatabaseProvider):
                 await engine.dispose()
 
     async def aclose(self) -> None:
-        await _dispose_system_engine(self.name)
         if self._owns_engine:
+            await _dispose_system_engine(self.name)
             await self._engine.dispose()
             if self._contract_engine is not None:
                 await self._contract_engine.dispose()
         self._contract_engine = None
         self._contract_session_factory = None
-        self._contract_resolved = False
+        self._contract_resolved = True
         self._contract_factory = None
 
 
@@ -868,6 +868,7 @@ def get_default_sessionmaker() -> async_sessionmaker[AsyncSession]:
 async def close_default_engine() -> None:
     """Dispose the process-wide ``default`` engine (idempotent)."""
     global _default_engine, _default_sessionmaker, _default_contract_engine
+    await _dispose_system_engine(DEFAULT_INSTANCE)
     if _default_engine is not None:
         engine, _default_engine = _default_engine, None
         _default_sessionmaker = None

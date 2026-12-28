@@ -8,6 +8,7 @@ bus over it. The volatile buses (``memory``, ``broadcast``) are kernel-internal
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from typing import Any, Protocol, Self, TypeVar
@@ -103,24 +104,51 @@ class _LazyRedisClient:
         self._options = options
         self._read_timeout = read_timeout
         self._client: Any | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _loop_lock(self, loop: asyncio.AbstractEventLoop | None) -> asyncio.Lock:
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     async def __call__(self) -> Any:
-        if self._client is None:
-            options = self._options
-            if not options.url:
-                raise ValueError("eventbus instance has no 'url' option")
-            self._client = _redis_cache.build_transport_client(
-                options.url,
-                read_timeout=self._read_timeout,
-                socket_connect_timeout_seconds=options.socket_connect_timeout_seconds,
-                health_check_interval_seconds=options.health_check_interval_seconds,
-            )
-        return self._client
+        loop = _redis_cache._running_loop()
+        if self._client is not None and (loop is None or self._client_loop is loop):
+            return self._client
+        async with self._loop_lock(loop):
+            if (
+                self._client is not None
+                and loop is not None
+                and self._client_loop is not None
+                and self._client_loop is not loop
+            ):
+                stale, self._client, self._client_loop = self._client, None, None
+                await _redis_cache._close_quietly(stale)
+            if self._client is None:
+                options = self._options
+                if not options.url:
+                    raise ValueError("eventbus instance has no 'url' option")
+                self._client = _redis_cache.build_transport_client(
+                    options.url,
+                    read_timeout=self._read_timeout,
+                    socket_connect_timeout_seconds=options.socket_connect_timeout_seconds,
+                    health_check_interval_seconds=options.health_check_interval_seconds,
+                )
+                self._client_loop = loop
+            return self._client
 
     async def aclose(self) -> None:
         if self._client is None:
             return
-        client, self._client = self._client, None
+        client, client_loop = self._client, self._client_loop
+        self._client = None
+        self._client_loop = None
+        if client_loop is not None and client_loop is not _redis_cache._running_loop():
+            await _redis_cache._close_quietly(client)
+            return
         try:
             await client.aclose()
         except AttributeError:  # pragma: no cover - older redis-py
