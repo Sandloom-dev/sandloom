@@ -73,3 +73,41 @@ async def test_streams_oldest_unacked_age_from_entry_ids() -> None:
     transport = _redis_transport(idle)
     assert await transport.oldest_unacked_age_seconds("s.v1", "g") == 0.0
     assert idle.calls == []  # nothing pending, nothing lagging: no command
+
+
+async def test_streams_oldest_unacked_age_skips_xinfo_when_group_info_given() -> None:
+    from sandloom.core.infra.ports.eventbus import GroupInfo
+
+    now_ms = int(time.time() * 1000)
+
+    class _NoXinfoClient(_FakeStreamsClient):
+        async def xinfo_groups(self, key: str) -> list[dict[str, Any]]:
+            raise AssertionError(
+                "xinfo_groups must not be called when group_info given"
+            )
+
+    pending = _NoXinfoClient(f"{now_ms - 15_000}-0", [])
+    transport = _redis_transport(pending)
+    age = await transport.oldest_unacked_age_seconds(
+        "s.v1", "g", group_info=GroupInfo("g", 1, 2, "1-0", 0)
+    )
+    assert 14 <= age < 60
+    assert pending.calls == [("xpending", "g")]
+
+    lagging = _NoXinfoClient(None, [(f"{now_ms - 5_000}-1", {})])
+    transport = _redis_transport(lagging)
+    age = await transport.oldest_unacked_age_seconds(
+        "s.v1", "g", group_info=GroupInfo("g", 1, 0, "5-0", 2)
+    )
+    assert 4 <= age < 30
+    assert lagging.calls == [("xrange", "(5-0")]
+
+    idle = _NoXinfoClient(None, [])
+    transport = _redis_transport(idle)
+    assert (
+        await transport.oldest_unacked_age_seconds(
+            "s.v1", "g", group_info=GroupInfo("g", 1, 0, "5-0", 0)
+        )
+        == 0.0
+    )
+    assert idle.calls == []

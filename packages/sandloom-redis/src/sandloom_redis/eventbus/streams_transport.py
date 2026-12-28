@@ -117,6 +117,11 @@ class RedisStreamsTransport(_StreamsConsume):
         return await self._append(stream, {"data": meteorjson.dumps(envelope)})
 
     @_mapped
+    async def publish_encoded(self, stream: str, encoded: bytes) -> str:
+        """Append pre-serialized envelope JSON ``encoded`` without re-encoding."""
+        return await self._append(stream, {"data": encoded})
+
+    @_mapped
     async def publish_many(
         self, items: Sequence[tuple[str, EventEnvelope]]
     ) -> list[str]:
@@ -143,14 +148,45 @@ class RedisStreamsTransport(_StreamsConsume):
                 raise partial_publish(
                     [], f"XADD to {stream!r} failed: {type(exc).__name__}", exc
                 ) from exc
+        return await self._publish_many_impl(
+            items, "publish_many", already_encoded=False
+        )
+
+    @_mapped
+    async def publish_many_encoded(
+        self, items: Sequence[tuple[str, bytes]]
+    ) -> list[str]:
+        """Append pre-serialized ``(stream, encoded)`` in ONE ``MULTI``/``EXEC``."""
+        if not items:
+            return []
+        if len(items) == 1:
+            stream, encoded = items[0]
+            try:
+                return [await self.publish_encoded(stream, encoded)]
+            except Exception as exc:
+                raise partial_publish(
+                    [], f"XADD to {stream!r} failed: {type(exc).__name__}", exc
+                ) from exc
+        return await self._publish_many_impl(
+            items, "publish_many_encoded", already_encoded=True
+        )
+
+    async def _publish_many_impl(
+        self,
+        items: Sequence[tuple[str, bytes | EventEnvelope]],
+        operation: str,
+        *,
+        already_encoded: bool,
+    ) -> list[str]:
         client = await self._client()
         keys: dict[str, None] = {}
         try:
             async with client.pipeline(transaction=True) as pipe:
-                for stream, envelope in items:
+                for stream, item in items:
                     key = self.key(stream)
                     keys[key] = None
-                    fields = {"data": meteorjson.dumps(envelope)}
+                    data = item if already_encoded else meteorjson.dumps(item)
+                    fields = {"data": data}
                     if self._maxlen > 0:
                         pipe.xadd(key, fields, maxlen=self._maxlen, approximate=True)
                     else:
@@ -161,12 +197,12 @@ class RedisStreamsTransport(_StreamsConsume):
             # Chained from the MAPPED error (the raw one is its ``__cause__``):
             # the relay stops its chain walk at the first ``InfraError``. ``exc``
             # is rebound so the raise stays ``from exc`` (the BLE001 rule).
-            exc = self._cause("publish_many", exc)
+            exc = self._cause(operation, exc)
             raise partial_publish([], message, exc) from exc
         ids: list[str] = []
         for result in results:
             if isinstance(result, Exception):  # redis-py returns the error object
-                cause = self._cause("publish_many", result)
+                cause = self._cause(operation, result)
                 raise partial_publish(
                     ids,
                     f"XADD {len(ids)} of {len(items)} failed in EXEC: "

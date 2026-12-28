@@ -220,6 +220,35 @@ async def test_heartbeat_sets_the_group_oldest_age_gauge() -> None:
     assert stats is not None and stats["oldest_unacked_age_seconds"] == 12.5
 
 
+async def test_heartbeat_forwards_group_info_when_transport_accepts_it() -> None:
+    from sandloom.core.eventing.streams_bus import StreamsEventBus
+
+    seen: list[GroupInfo | None] = []
+    expected = GroupInfo("g1", None, 2, "9-0", 1)
+
+    class _ModernTransport:
+        supported_features = frozenset({"inspection"})
+
+        async def group_info(self, stream: str) -> list[GroupInfo]:
+            return [expected]
+
+        async def oldest_unacked_age_seconds(
+            self,
+            stream: str,
+            group: str,
+            group_info: GroupInfo | None = None,
+        ) -> float:
+            assert (stream, group) == ("orders.paid.v1", "g1")
+            seen.append(group_info)
+            return 7.5
+
+    bus = StreamsEventBus(SimpleNamespace(), _ModernTransport())  # type: ignore[arg-type]
+    await bus._heartbeat("orders.paid.v1", "g1")
+    assert seen == [expected]
+    stats = bus.group_stats("orders.paid.v1", "g1")
+    assert stats is not None and stats["oldest_unacked_age_seconds"] == 7.5
+
+
 # -- B-07 / H-09: consumer end-to-end latency + handler duration -------------
 
 

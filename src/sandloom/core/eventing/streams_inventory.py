@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -63,6 +64,19 @@ _CONSUMERS_CACHE: WeakKeyDictionary[Any, tuple[float, list[ConsumerInfo]]] = (
 )
 
 
+def _accepts_group_info(fn: Any) -> bool:
+    """True when ``oldest_unacked_age_seconds`` accepts a ``group_info`` kwarg."""
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "group_info" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class _StreamsInventory(BaseEventBus):
     """Inventory heartbeat, lag / pending / age gauges, publish audience check."""
 
@@ -72,6 +86,7 @@ class _StreamsInventory(BaseEventBus):
     _group_stats: dict[tuple[str, str], dict[str, Any]]
     _last_published: dict[str, float]
     _audience_checked: dict[str, float]
+    _oldest_age_accepts_group_info: bool = False
 
     # Per-channel throttle for the publish-side "anyone listening?" check.
     _AUDIENCE_CHECK_SECONDS = 60.0
@@ -177,9 +192,8 @@ class _StreamsInventory(BaseEventBus):
 
         When the already-fetched ``GroupInfo`` shows both ``pending == 0`` and
         ``lag == 0``, the age is known to be ``0.0`` without calling the
-        transport. (Eliminating the duplicate ``XINFO GROUPS`` on non-idle
-        groups requires an optional ``group_info`` parameter on
-        ``EventTransport.oldest_unacked_age_seconds``.)
+        transport. On non-idle groups, ``group_info`` is forwarded when the
+        transport accepts it so the transport skips its redundant metadata read.
         """
         if "inspection" not in self._features:
             return
@@ -187,7 +201,14 @@ class _StreamsInventory(BaseEventBus):
             age: float | None = 0.0
         else:
             try:
-                age = await self._transport.oldest_unacked_age_seconds(channel, group)
+                if group_info is not None and self._oldest_age_accepts_group_info:
+                    age = await self._transport.oldest_unacked_age_seconds(
+                        channel, group, group_info=group_info
+                    )
+                else:
+                    age = await self._transport.oldest_unacked_age_seconds(
+                        channel, group
+                    )
             except Exception:  # diagnostics only
                 logger.debug("oldest-unacked age probe failed", exc_info=True)
                 return

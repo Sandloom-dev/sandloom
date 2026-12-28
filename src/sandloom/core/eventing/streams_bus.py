@@ -30,6 +30,7 @@ from sandloom.core.eventing.envelope import (
     _safe_trace_id,
 )
 from sandloom.core.eventing.streams_dispatch import _StreamsDispatch
+from sandloom.core.eventing.streams_inventory import _accepts_group_info
 from sandloom.core.eventing.subscriptions import SubscriptionHandle, SubscriptionState
 from sandloom.core.eventing.transport_base import (
     BUS_BLOCK_MS,
@@ -50,6 +51,34 @@ from sandloom.core.infra.ports.eventbus import (
 from sandloom.core.observability.metrics_utils import safe_inc
 
 logger = logging.getLogger("sandloom.core.eventing.event_bus")
+
+
+def _defining_class(cls: type, attr: str) -> type | None:
+    for base in cls.__mro__:
+        if attr in base.__dict__:
+            return base
+    return None
+
+
+def _has_native_encoded(transport: object, encoded_name: str, plain_name: str) -> bool:
+    """True when ``transport`` overrides ``encoded_name`` natively (not a
+    default fallback) and no subclass overrode ``plain_name`` on top of it."""
+    cls = type(transport)
+    enc_owner = _defining_class(cls, encoded_name)
+    if enc_owner is None or enc_owner is EventTransportProvider:
+        return False
+    if getattr(enc_owner, encoded_name, None) is getattr(
+        EventTransportProvider, encoded_name, None
+    ):
+        return False
+    if enc_owner.__module__ == "sandloom.core.eventing.memory_transport":
+        return False
+    plain_owner = _defining_class(cls, plain_name)
+    return not (
+        plain_owner is not None
+        and plain_owner is not enc_owner
+        and issubclass(plain_owner, enc_owner)
+    )
 
 
 def _default_consumer_group(callback: CallbackType) -> str:
@@ -132,6 +161,15 @@ class StreamsEventBus(_StreamsDispatch):
         self.native_batch_publish = (
             performance_hint(transport, "publish_many") == "one_round_trip"
         )
+        self._native_publish_encoded = _has_native_encoded(
+            transport, "publish_encoded", "publish"
+        )
+        self._native_publish_many_encoded = _has_native_encoded(
+            transport, "publish_many_encoded", "publish_many"
+        )
+        self._oldest_age_accepts_group_info = _accepts_group_info(
+            getattr(transport, "oldest_unacked_age_seconds", None)
+        )
         # (channel, group) -> inventory info heartbeated by the consume loop
         self._inventory_info: dict[tuple[str, str], ConsumerInfo] = {}
         # (channel, group) -> last observed {"lag", "pending", "observed_at"}
@@ -170,6 +208,78 @@ class StreamsEventBus(_StreamsDispatch):
         self._last_published[channel] = time.monotonic()
         self._schedule_audience_check(channel)
 
+    def _encode_and_check_payload(
+        self, channel: str, payload: dict[str, Any], *, check_size: bool
+    ) -> bytes:
+        encoded = self._encode_payload(payload)
+        if check_size:
+            if (
+                type(self)._enforce_payload_size
+                is not BaseEventBus._enforce_payload_size
+            ):
+                self._enforce_payload_size(channel, payload)
+            else:
+                self._check_encoded_payload_size(channel, encoded)
+        return encoded
+
+    async def _dispatch_encoded(self, channel: str, encoded: bytes) -> None:
+        """Send pre-encoded envelope bytes with the same metrics as dispatch."""
+        try:
+            await self._transport.publish_encoded(channel, encoded)
+        except Exception:
+            _event_bus_metrics["events_publish_failures"] += 1
+            safe_inc("events_publish_failures_total", {"channel": channel})
+            raise
+        _event_bus_metrics["events_published"] += 1
+        safe_inc("events_published_total", {"channel": channel})
+        self._last_published[channel] = time.monotonic()
+        self._schedule_audience_check(channel)
+
+    async def publish(self, channel: str, message: EventEnvelope) -> None:
+        if not self._native_publish_encoded:
+            await super().publish(channel, message)
+            return
+        payload = message.get("payload", {})
+        validate_channel_name(channel)
+        self._validate_payload_schema(channel, payload)
+        encoded_payload = self._encode_and_check_payload(
+            channel, payload, check_size=True
+        )
+        encoded = self._encode_envelope(message, encoded_payload)
+        await self._dispatch_encoded(channel, encoded)
+
+    async def publish_event(
+        self,
+        channel: str,
+        payload: dict[str, Any],
+        schema_version: str = "v1",
+        event_id: str | None = None,
+        *,
+        prevalidated: Prevalidated = False,
+    ) -> None:
+        if not self._native_publish_encoded:
+            await super().publish_event(
+                channel,
+                payload,
+                schema_version,
+                event_id=event_id,
+                prevalidated=prevalidated,
+            )
+            return
+        envelope = self._build_envelope(
+            channel, payload, schema_version, event_id, _safe_trace_id(), _now_iso()
+        )
+        if not prevalidated:
+            validate_channel_name(channel)
+            self._validate_payload_schema(channel, payload)
+        elif prevalidated != PREFLIGHTED:
+            validate_channel_name(channel)
+        encoded_payload = self._encode_and_check_payload(
+            channel, payload, check_size=prevalidated != PREFLIGHTED
+        )
+        encoded = self._encode_envelope(envelope, encoded_payload)
+        await self._dispatch_encoded(channel, encoded)
+
     async def publish_event_batch(
         self, events: Sequence[OutboundEvent], *, prevalidated: Prevalidated = False
     ) -> BatchPublishResult:
@@ -183,11 +293,24 @@ class StreamsEventBus(_StreamsDispatch):
         failure can leave the earlier items appended. Either way a transport
         failure reports only the leading events it confirmed (``PartialPublish``).
         """
-        items, error = self._prepare_batch(events, prevalidated)
+        use_encoded = self._native_publish_many_encoded
+        encoded_items: list[tuple[str, bytes]] = []
+        plain_items: list[tuple[str, EventEnvelope]] = []
+        if use_encoded:
+            encoded_items, error = self._prepare_batch_encoded(events, prevalidated)
+            items: Sequence[tuple[str, Any]] = encoded_items
+        else:
+            plain_items, error = self._prepare_batch(events, prevalidated)
+            items = plain_items
         published = 0
         if items:
+            method_name = "publish_many_encoded" if use_encoded else "publish_many"
             try:
-                ids = await self._transport.publish_many(items)
+                ids = (
+                    await self._transport.publish_many_encoded(encoded_items)
+                    if use_encoded
+                    else await self._transport.publish_many(plain_items)
+                )
                 if not isinstance(ids, list) or len(ids) != len(items):
                     # A transport that confirms fewer (or other) ids than items
                     # proves nothing appended: never report success. Nothing is
@@ -195,7 +318,7 @@ class StreamsEventBus(_StreamsDispatch):
                     # duplicate, never a loss).
                     got = len(ids) if isinstance(ids, list) else type(ids).__name__
                     raise PartialPublish(
-                        f"publish_many returned {got} ids for {len(items)} items; "
+                        f"{method_name} returned {got} ids for {len(items)} items; "
                         "the batch is not treated as published",
                         retryable=True,
                     )
@@ -212,9 +335,26 @@ class StreamsEventBus(_StreamsDispatch):
         self, events: Sequence[OutboundEvent], prevalidated: Prevalidated
     ) -> tuple[list[tuple[str, EventEnvelope]], BaseException | None]:
         """Envelopes of the leading events that pass their checks (+ the error)."""
+        items, error = self._prepare_batch_items(events, prevalidated, encode=False)
+        return items, error
+
+    def _prepare_batch_encoded(
+        self, events: Sequence[OutboundEvent], prevalidated: Prevalidated
+    ) -> tuple[list[tuple[str, bytes]], BaseException | None]:
+        """Pre-encoded envelopes of the leading events passing checks (+ error)."""
+        items, error = self._prepare_batch_items(events, prevalidated, encode=True)
+        return items, error
+
+    def _prepare_batch_items(
+        self,
+        events: Sequence[OutboundEvent],
+        prevalidated: Prevalidated,
+        *,
+        encode: bool,
+    ) -> tuple[list[tuple[str, Any]], BaseException | None]:
         trace_id = _safe_trace_id()
         emitted_at = _now_iso()
-        items: list[tuple[str, EventEnvelope]] = []
+        items: list[tuple[str, Any]] = []
         error: BaseException | None = None
         for event in events:
             try:
@@ -226,20 +366,34 @@ class StreamsEventBus(_StreamsDispatch):
                     trace_id,
                     emitted_at,
                 )
-                if not prevalidated:
-                    self.preflight(event.channel, event.payload)
-                elif prevalidated != PREFLIGHTED:
-                    self._check_prevalidated(event.channel, event.payload)
+                if encode:
+                    if not prevalidated:
+                        validate_channel_name(event.channel)
+                        self._validate_payload_schema(event.channel, event.payload)
+                    elif prevalidated != PREFLIGHTED:
+                        validate_channel_name(event.channel)
+                    encoded_payload = self._encode_and_check_payload(
+                        event.channel,
+                        event.payload,
+                        check_size=prevalidated != PREFLIGHTED,
+                    )
+                    value: Any = self._encode_envelope(envelope, encoded_payload)
+                else:
+                    if not prevalidated:
+                        self.preflight(event.channel, event.payload)
+                    elif prevalidated != PREFLIGHTED:
+                        self._check_prevalidated(event.channel, event.payload)
+                    value = envelope
             except Exception as exc:  # noqa: BLE001 - reported to the caller
                 error = exc
                 break
-            items.append((event.channel, envelope))
+            items.append((event.channel, value))
         return items, error
 
     def _record_batch_publish(
         self,
         events: Sequence[OutboundEvent],
-        items: list[tuple[str, EventEnvelope]],
+        items: Sequence[tuple[str, Any]],
         published: int,
         error: BaseException | None,
     ) -> None:

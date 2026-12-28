@@ -198,20 +198,38 @@ class BaseEventBus(BusFacts, ABC, EventBusProtocol):
         self._enforce_payload_size(channel, payload)
 
     @staticmethod
-    def _enforce_payload_size(channel: str, payload: dict[str, Any]) -> None:
-        if settings.event_payload_max_bytes <= 0:
-            return
+    def _encode_payload(payload: dict[str, Any]) -> bytes:
+        """Serialize ``payload`` to UTF-8 JSON bytes once (with big-int fallback)."""
         try:
-            encoded: bytes | str = meteorjson.dumps(
+            return meteorjson.dumps(
                 payload, default=str, option=meteorjson.OPT_NON_STR_KEYS
             )
         except (TypeError, meteorjson.JSONEncodeError):  # e.g. ints beyond 64 bits
-            encoded = json.dumps(payload, default=str)
+            return json.dumps(payload, default=str).encode("utf-8")
+
+    @staticmethod
+    def _check_encoded_payload_size(channel: str, encoded: bytes) -> None:
+        if settings.event_payload_max_bytes <= 0:
+            return
         try:
             enforce_max_size("event_payload", encoded, settings.event_payload_max_bytes)
         except ValueError as exc:
             safe_inc("event_payload_rejected_total", {"channel": channel})
             raise ValueError(f"Payload too large for {channel}: {exc}") from exc
+
+    @staticmethod
+    def _encode_envelope(envelope: EventEnvelope, encoded_payload: bytes) -> bytes:
+        """Wrap pre-encoded payload JSON in its envelope without re-encoding."""
+        return meteorjson.dumps(
+            {**envelope, "payload": meteorjson.Fragment(encoded_payload)}
+        )
+
+    @staticmethod
+    def _enforce_payload_size(channel: str, payload: dict[str, Any]) -> None:
+        if settings.event_payload_max_bytes <= 0:
+            return
+        encoded = BaseEventBus._encode_payload(payload)
+        BaseEventBus._check_encoded_payload_size(channel, encoded)
 
     def _validate_payload_schema(self, channel: str, payload: dict[str, Any]) -> None:
         if not _VERSIONED_CHANNEL_RE.match(channel):

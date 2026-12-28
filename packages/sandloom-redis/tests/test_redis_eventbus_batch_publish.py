@@ -82,11 +82,16 @@ class _FakeRedis:
         self.pipelines: list[bool] = []
         self.executes: list[tuple[bool, list[Any]]] = []
         self.xtrims: list[str] = []
+        self.xadds: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         self.execute_error: BaseException | None = None
 
     def pipeline(self, transaction: bool = True) -> _FakePipe:
         self.pipelines.append(transaction)
         return _FakePipe(self)
+
+    async def xadd(self, key: str, fields: dict[str, Any], **kw: Any) -> str:
+        self.xadds.append((key, fields, kw))
+        return f"{len(self.xadds)}-0"
 
     async def xtrim(self, key: str, **_kw: Any) -> int:
         self.xtrims.append(key)
@@ -133,6 +138,44 @@ async def test_redis_publish_many_exec_abort_reports_nothing_appended() -> None:
         await t.publish_many([(CHANNEL, _env("a")), (CHANNEL, _env("b"))])
     assert info.value.published == []
     assert client.xtrims == []
+
+
+@pytest.mark.asyncio
+async def test_redis_publish_encoded_and_many_encoded_skip_reencoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sandloom_redis.eventbus import streams_transport as mod
+
+    client = _FakeRedis()
+
+    async def factory() -> Any:
+        return client
+
+    def _no_dumps(*_args: Any, **_kwargs: Any) -> bytes:
+        raise AssertionError("encoded path must not call meteorjson.dumps")
+
+    monkeypatch.setattr(mod.meteorjson, "dumps", _no_dumps)
+    t = RedisStreamsTransport(client_factory=factory, maxlen=100, prefix="p:")
+
+    raw_one = b'{"id":"one","payload":{"n":1}}'
+    assert await t.publish_encoded(CHANNEL, raw_one) == "1-0"
+    assert client.xadds == [
+        (f"p:{CHANNEL}", {"data": raw_one}, {"maxlen": 100, "approximate": True})
+    ]
+
+    assert await t.publish_many_encoded([]) == []
+
+    raw_two = b'{"id":"two","payload":{"n":2}}'
+    assert await t.publish_many_encoded([(CHANNEL, raw_two)]) == ["2-0"]
+
+    ids = await t.publish_many_encoded([(CHANNEL, raw_one), (CHANNEL, raw_two)])
+    assert ids == ["1-0", "2-0"]
+    assert client.pipelines == [True]
+
+    client.execute_error = RuntimeError("EXECABORT Transaction discarded (OOM)")
+    with pytest.raises(PartialPublish) as info:
+        await t.publish_many_encoded([(CHANNEL, raw_one), (CHANNEL, raw_two)])
+    assert info.value.published == []
 
 
 @pytest_asyncio.fixture
