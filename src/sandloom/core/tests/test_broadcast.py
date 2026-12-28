@@ -105,9 +105,9 @@ async def test_a_payload_over_the_option_is_too_large() -> None:
 
 
 async def test_the_limit_option_cannot_go_under_the_floor() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="greater than or equal to"):
         _memory(max_payload_bytes=MIN_PAYLOAD_LIMIT_BYTES - 1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         _memory(typo=1)
 
 
@@ -584,32 +584,31 @@ def _envelope(channel: str, **payload: Any) -> Any:
     }
 
 
-async def _until(condition: Callable[[], bool], what: str = "the condition") -> None:
-    for _ in range(300):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"{what} never held")
-
-
 async def test_the_bus_delivers_a_published_event_to_each_subscriber() -> None:
     provider = _memory(namespace=uuid.uuid4().hex)
     bus = _bus(provider)
     first: list[Any] = []
     second: list[Any] = []
+    first_got = asyncio.Event()
+    second_got = asyncio.Event()
 
     async def on_first(env: Any) -> None:
         first.append(env)
+        first_got.set()
 
     async def on_second(env: Any) -> None:
         second.append(env)
+        second_got.set()
 
     handle = await bus.subscribe("core.thing.v1", on_first)
     await bus.subscribe("core.thing.v1", on_second)
-    await _until(lambda: handle.state.value == "running", "the subscription")
+    await handle.wait_ready(timeout=5.0)
     await bus.publish_event("core.thing.v1", {"hello": "world"})
-    await _until(lambda: len(first) == 1 and len(second) == 1, "both deliveries")
+    await asyncio.wait_for(
+        asyncio.gather(first_got.wait(), second_got.wait()), timeout=5.0
+    )
     assert first[0]["payload"] == {"hello": "world"}
+    assert second[0]["payload"] == {"hello": "world"}
     await bus.close()
     await provider.aclose()
 
@@ -619,21 +618,23 @@ async def test_a_channel_only_reaches_its_own_subscribers() -> None:
     bus = _bus(provider)
     thing: list[Any] = []
     gone: list[Any] = []
+    thing_got = asyncio.Event()
 
     async def on_thing(env: Any) -> None:
         thing.append(env)
+        thing_got.set()
 
     async def on_gone(env: Any) -> None:
         gone.append(env)
 
     first = await bus.subscribe("core.thing.v1", on_thing)
     second = await bus.subscribe("core.gone.v1", on_gone)
-    await _until(
-        lambda: first.state.value == "running" and second.state.value == "running"
-    )
+    await asyncio.gather(first.wait_ready(timeout=5.0), second.wait_ready(timeout=5.0))
     await bus.publish_event("core.thing.v1", {"n": 1})
-    await _until(lambda: len(thing) == 1)
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(thing_got.wait(), timeout=5.0)
+    # Drain any already-scheduled fan-out tasks and yield one turn.
+    await bus._drain_bg_tasks(timeout=5.0)
+    await asyncio.sleep(0)
     assert len(thing) == 1 and gone == []
     await bus.close()
     await provider.aclose()
@@ -647,7 +648,7 @@ async def test_unsubscribing_the_last_callback_ends_its_subscription() -> None:
         return None
 
     handle = await bus.subscribe("core.gone.v1", on_event)
-    await _until(lambda: handle.state.value == "running")
+    await handle.wait_ready(timeout=5.0)
     assert provider._hub.subscriptions
     await handle.close()
     assert not provider._hub.subscriptions
@@ -656,34 +657,42 @@ async def test_unsubscribing_the_last_callback_ends_its_subscription() -> None:
     await provider.aclose()
 
 
-async def test_the_bus_resubscribes_when_its_subscription_is_lost(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_the_bus_resubscribes_when_its_subscription_is_lost() -> None:
+    import logging
+
     provider = _memory(namespace=uuid.uuid4().hex)
     bus = _bus(provider)
     got: list[Any] = []
+    got_event = asyncio.Event()
+    lost_event = asyncio.Event()
+
+    class _LostHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "lost the subscription" in record.getMessage():
+                lost_event.set()
 
     async def on_event(env: Any) -> None:
         got.append(env)
+        got_event.set()
 
     handle = await bus.subscribe("core.lost.v1", on_event)
-    await _until(lambda: handle.state.value == "running")
+    await handle.wait_ready(timeout=5.0)
     reconnects = get_event_bus_metrics()["broadcast_reconnect_attempts"]
     counted = broadcast_reconnect_attempts_total._value.get()
-    with caplog.at_level("WARNING", logger="sandloom.core.eventing.event_bus"):
+    bus_logger = logging.getLogger("sandloom.core.eventing.event_bus")
+    handler = _LostHandler(level=logging.WARNING)
+    bus_logger.addHandler(handler)
+    try:
         for subscription in tuple(provider._hub.subscriptions):
             subscription._overflowed = True
             subscription._wake()
-        await _until(
-            lambda: any(
-                "lost the subscription" in r.getMessage() for r in caplog.records
-            )
-        )
-    await _until(
-        lambda: bool(provider._hub.subscriptions) and handle.state.value == "running"
-    )
+        await asyncio.wait_for(lost_event.wait(), timeout=5.0)
+    finally:
+        bus_logger.removeHandler(handler)
+    await handle.wait_ready(timeout=5.0)
+    assert bool(provider._hub.subscriptions)
     await bus.publish_event("core.lost.v1", {"after": True})
-    await _until(lambda: len(got) == 1, "delivery after the resubscribe")
+    await asyncio.wait_for(got_event.wait(), timeout=5.0)
     # The lost subscription is counted under the bus's own name (the old key
     # `redis_reconnect_attempts` is gone, with no alias).
     assert get_event_bus_metrics()["broadcast_reconnect_attempts"] == reconnects + 1

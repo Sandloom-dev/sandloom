@@ -20,6 +20,8 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import Table, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 
 from sandloom.core.drivers.sqlalchemy_database import (
     SQLAlchemyDatabaseProvider,
@@ -56,30 +58,29 @@ class Probe:
         return 1
 
 
-@pytest_asyncio.fixture
-async def provider(
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[SQLAlchemyDatabaseProvider]:
+@pytest_asyncio.fixture(scope="module")
+async def provider() -> AsyncIterator[SQLAlchemyDatabaseProvider]:
     from sandloom.core.config.settings import settings
 
     url = _database_url()
     # The request pool holds exactly ONE connection and fails fast.
-    monkeypatch.setattr(settings, "db_pool_size", 1)
-    monkeypatch.setattr(settings, "db_max_overflow", 0)
-    monkeypatch.setattr(settings, "db_pool_timeout", 2)
-    monkeypatch.setattr(settings, "contract_db_lock_timeout_ms", 300)
-    db = create_sqlalchemy_database(
-        InstanceConfig(
-            capability="database",
-            name="pool_probe",
-            driver="sqlalchemy",
-            options={"url": url},
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(settings, "db_pool_size", 1)
+        mp.setattr(settings, "db_max_overflow", 0)
+        mp.setattr(settings, "db_pool_timeout", 2)
+        mp.setattr(settings, "contract_db_lock_timeout_ms", 300)
+        db = create_sqlalchemy_database(
+            InstanceConfig(
+                capability="database",
+                name="pool_probe",
+                driver="sqlalchemy",
+                options={"url": url},
+            )
         )
-    )
-    try:
-        yield db
-    finally:
-        await db.aclose()
+        try:
+            yield db
+        finally:
+            await db.aclose()
 
 
 def _core(db: SQLAlchemyDatabaseProvider) -> CoreFacade:
@@ -113,7 +114,7 @@ async def test_without_the_contract_pool_the_nested_call_starves(
     request_uow = core.get_uow_factory("default")()
     async with request_uow:
         await request_uow.session.execute(text("SELECT 1"))  # type: ignore[union-attr]
-        with pytest.raises(Exception, match="QueuePool limit|timed out"):
+        with pytest.raises(SATimeoutError, match="QueuePool limit|timed out"):
             await core.get_service("demo.pool.v1").one()
 
 
@@ -156,7 +157,7 @@ async def test_contract_waiting_on_callers_row_lock_fails_fast(
                 )
             )
             started = time.monotonic()
-            with pytest.raises(Exception, match="lock"):
+            with pytest.raises(DBAPIError, match="lock"):
                 await core.get_service("demo.pool.v1").touch("op-lock")
             assert time.monotonic() - started < 5
     finally:

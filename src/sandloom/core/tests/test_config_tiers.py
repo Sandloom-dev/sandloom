@@ -388,7 +388,7 @@ def test_accepted_risks_parse_json_or_comma_list(
     assert cfg.sandloom_accepted_risks == ["weak_password_hash", "relay_disabled"]
     assert cfg.accepts_risk("relay_disabled")
     assert not cfg.accepts_risk("local_storage_in_prod")
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError, match="no_such_risk"):
         cfg.accepts_risk("no_such_risk")
 
 
@@ -565,9 +565,8 @@ def test_an_empty_removed_url_in_dotenv_is_refused_on_the_process_load(
 
 
 def test_a_removed_setting_is_refused_first_and_another_failure_still_raises() -> None:
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(ValueError, match="CACHE_RETRY_ATTEMPTS was removed"):
         _settings(CACHE_RETRY_ATTEMPTS="1", SANDLOOM_ACCEPTED_RISKS="no_such_risk")
-    assert "CACHE_RETRY_ATTEMPTS was removed" in str(caught.value)
     with pytest.raises(ValueError, match="unknown risk id"):
         _settings(SANDLOOM_ACCEPTED_RISKS="no_such_risk")
 
@@ -576,10 +575,11 @@ def test_the_renamed_semaphore_limit_is_a_setting_and_the_old_name_is_refused() 
     assert _settings().EVENT_BUS_BROADCAST_SEMAPHORE_LIMIT == 100
     configured = _settings(EVENT_BUS_BROADCAST_SEMAPHORE_LIMIT="7")
     assert configured.EVENT_BUS_BROADCAST_SEMAPHORE_LIMIT == 7
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(
+        ValueError,
+        match=r"EVENT_BUS_REDIS_SEMAPHORE_LIMIT was removed.*EVENT_BUS_BROADCAST_SEMAPHORE_LIMIT",
+    ):
         _settings(EVENT_BUS_REDIS_SEMAPHORE_LIMIT="7")
-    assert "EVENT_BUS_REDIS_SEMAPHORE_LIMIT was removed" in str(caught.value)
-    assert "EVENT_BUS_BROADCAST_SEMAPHORE_LIMIT" in str(caught.value)
 
 
 def test_the_old_semaphore_name_in_lower_case_env_is_refused(

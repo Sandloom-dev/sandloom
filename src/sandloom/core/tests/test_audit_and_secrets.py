@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import cast
 
@@ -27,17 +27,21 @@ from sandloom.core.unit_of_work import scope as uow_mod_scope
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _load_test_env() -> None:
+def _load_test_env() -> Iterator[None]:
     backend_dir = Path(__file__).resolve().parents[4]
     env_test = backend_dir / ".env.test"
+    saved = os.environ.copy()
     if env_test.exists():
         reload_test_env(env_test)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
-@pytest_asyncio.fixture
-async def audit_session_factory() -> AsyncGenerator[
-    async_sessionmaker[AsyncSession], None
-]:
+@pytest_asyncio.fixture(scope="module")
+async def _audit_engine() -> AsyncGenerator[AsyncEngine, None]:
     url = os.getenv("DATABASE_URL")
     if not url:
         pytest.skip("DATABASE_URL not configured")
@@ -48,11 +52,23 @@ async def audit_session_factory() -> AsyncGenerator[
                 sync_conn, checkfirst=True
             )
         )
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def audit_session_factory(
+    _audit_engine: AsyncEngine,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+    async with _audit_engine.begin() as conn:
         await conn.execute(text("DELETE FROM audit_log"))
-    yield async_sessionmaker(bind=engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.execute(text("DELETE FROM audit_log"))
-    await engine.dispose()
+    try:
+        yield async_sessionmaker(bind=_audit_engine, expire_on_commit=False)
+    finally:
+        async with _audit_engine.begin() as conn:
+            await conn.execute(text("DELETE FROM audit_log"))
 
 
 @pytest.mark.asyncio
