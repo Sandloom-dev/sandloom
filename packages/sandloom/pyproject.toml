@@ -19,8 +19,8 @@ dependencies = [
     # route dependant pruning (sandloom.core.route_markers) and the OpenAPI
     # hooks rely on FastAPI internals: one minor at a time.
     "fastapi>=0.136.3,<0.137",
-    # the request middleware relies on Starlette internals (checked up to 1.6).
-    "starlette>=1.3.1,<1.7",
+    # the request middleware relies on Starlette internals (checked up to 1.11).
+    "starlette>=1.11.2,<1.12",
     "uvicorn[standard]>=0.54.0,<1",
     "uvicorn-worker>=0.4.0,<0.5",
     # the planner compiler (sql_alchemy/planner_adapter) uses 2.1 internals.
@@ -48,7 +48,7 @@ dependencies = [
     "jsonschema>=4.26.0,<5",
     # the CMD of the framework and every generated production image
     # (gunicorn -c python:sandloom.core.cli.gunicorn_conf).
-    "gunicorn>=26.2.0,<27",
+    "gunicorn>=27.0.1,<28",
 ]
 
 [project.urls]

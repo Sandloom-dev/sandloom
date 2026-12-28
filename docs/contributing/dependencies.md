@@ -216,7 +216,7 @@ meteorjson 3.13.0, msgpack 1.2.3 (GHSA-6v7p-g79w-8964), cryptography 50.0.2
 2026 advisories), prometheus-client 0.26.0, PyJWT 2.15.1 (GHSA-hxm8-2xgr-2p9m
 and the 2.14/2.15 batch; decode is slower — taken for the fixes), argon2-cffi
 25.1.0, authlib 1.9.1 (JOSE/OAuth validation hardening; Sandloom declares it but
-imports nothing from it) with joserfc 1.7.7 (JWE AAD / compact-size limits,
+imports nothing from it) with joserfc 1.8.0 (JWE AAD / compact-size limits,
 non-string `jti` rejected), pillow 13.0.0 (image-decoder and encoder security fixes),
 requests 2.34.2, python-dotenv 1.2.4,
 anyio 4.15.1, urllib3 2.8.0, idna 3.20.

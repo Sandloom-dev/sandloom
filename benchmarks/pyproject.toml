@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "sandloom[fast,standard]",
     "fastapi==0.136.3",
-    "starlette==1.6.0",
+    "starlette==1.11.2",
     "uvicorn[standard]==0.54.0",
     "uvloop==0.23.0",
     "httptools==0.9.0",
