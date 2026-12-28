@@ -232,13 +232,18 @@ async def _personal_premium_override() -> dict[str, str]:
 @pytest.fixture(autouse=True, scope="module")
 def _mount_org_router(sandloom_app: Any) -> Any:
     app = sandloom_app
-    app.include_router(_org_router)
-    yield
-    app.router.routes = [
-        r
-        for r in app.router.routes
-        if not getattr(r, "path", "").startswith("/api/v1/_billing_org_demo")
-    ]
+    before = {id(r) for r in app.router.routes}
+    try:
+        app.include_router(_org_router)
+        yield
+    finally:
+        app.router.routes = [
+            r
+            for r in app.router.routes
+            if id(r) in before
+            or not getattr(r, "path", "").startswith("/api/v1/_billing_org_demo")
+        ]
+        app.openapi_schema = None
 
 
 @pytest.mark.asyncio
