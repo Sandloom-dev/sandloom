@@ -43,6 +43,8 @@ from pydantic import BaseModel, Field
 from sandloom.core.archcheck.generated_rules import find_reserved_generated_problems
 from sandloom.core.cli import add, consumer_copies, generated
 from sandloom.core.cli.project import generate_project
+from sandloom.core.sql_alchemy.base import Base as _Base
+from sandloom.core.sql_alchemy.base import base_mappers as _base_mappers
 from sandloom.core.tests._root_support import redis_free_infra_env
 from sandloom.sdk import Event, define_module
 from sandloom.sdk._decl.errors import EventDefinitionError
@@ -50,14 +52,51 @@ from sandloom.sdk._decl.events import event_role, from_wire, to_wire
 from sandloom.sdk._decl.module import discover
 
 
+def _restore_s4_sqlalchemy_state(
+    saved: tuple[set[str], set[str], frozenset[object]],
+) -> None:
+    saved_tables, saved_registry, saved_mappers = saved
+    disposed_tables: set[str] = set()
+    disposed_classes: set[type[object]] = set()
+    for mapper in _base_mappers(_Base):
+        if mapper in saved_mappers:
+            continue
+        cls = mapper.class_
+        if not getattr(cls, "__module__", "").startswith("s4_"):
+            continue
+        disposed_classes.add(cls)
+        for table in mapper.tables:
+            disposed_tables.add(table.key)
+        manager = mapper.class_manager
+        _Base.registry._dispose_manager_and_mapper(manager)
+        _Base.registry._managers.pop(manager, None)
+    for name in list(_Base.metadata.tables):
+        if name not in saved_tables and name in disposed_tables:
+            _Base.metadata.remove(_Base.metadata.tables[name])
+    for key in list(_Base.registry._class_registry):
+        if key in saved_registry:
+            continue
+        entry = _Base.registry._class_registry.get(key)
+        if entry in disposed_classes or getattr(entry, "__module__", "").startswith(
+            "s4_"
+        ):
+            _Base.registry._class_registry.pop(key, None)
+
+
 @pytest.fixture(autouse=True)
 def _clean_sys_modules() -> Iterator[None]:
-    """Keep dynamically created test packages out of subsequent tests."""
+    """Keep dynamically created test packages and models out of subsequent tests."""
     path = list(sys.path)
     before = set(sys.modules)
+    saved_sqlalchemy = (
+        set(_Base.metadata.tables),
+        set(_Base.registry._class_registry),
+        _base_mappers(_Base),
+    )
     try:
         yield
     finally:
+        _restore_s4_sqlalchemy_state(saved_sqlalchemy)
         sys.path[:] = path
         for name in list(sys.modules):
             if name not in before and name.startswith("s4_"):
