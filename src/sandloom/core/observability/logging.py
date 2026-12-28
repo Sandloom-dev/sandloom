@@ -79,7 +79,9 @@ def _current_trace_id() -> str | None:
         return None
 
 
-def _redact_record(record: logging.LogRecord) -> None:  # noqa: C901
+def _redact_record(  # noqa: C901
+    record: logging.LogRecord, *, redact_extras: bool = True
+) -> None:
     """Apply value redaction to dict messages, args, and sensitive attrs."""
     if isinstance(record.msg, dict):
         record.msg = redact(record.msg)
@@ -97,6 +99,8 @@ def _redact_record(record: logging.LogRecord) -> None:  # noqa: C901
                 record.args = tuple(new_args)
         elif isinstance(record.args, dict):  # mapping style formatting
             record.args = redact(record.args)
+    if not redact_extras:
+        return
     # Extras (logger.x(..., extra={...})) are matched by SUBSTRING like every
     # other redaction path, so ``refresh_token`` / ``db_password`` are caught,
     # not just an attribute literally named ``token``.
@@ -134,7 +138,7 @@ class JsonFormatter(logging.Formatter):  # pragma: no cover
 
     def format(self, record: logging.LogRecord) -> str:
         try:
-            _redact_record(record)
+            _redact_record(record, redact_extras=False)
         except Exception:  # noqa: BLE001, S110 - redaction must never break logging
             pass
         payload: dict[str, Any] = {
@@ -151,20 +155,24 @@ class JsonFormatter(logging.Formatter):  # pragma: no cover
             payload["trace_id"] = tid
         if record.exc_info:
             payload["exc_info"] = scrub_text(self.formatException(record.exc_info))
-        # Include any structured extras passed via logger(..., extra={...}).
+        # Redact structured extras once into payload (no mutation/double pass).
         for key, value in record.__dict__.items():
             if key not in _RESERVED_RECORD_ATTRS and not key.startswith("_"):
-                payload[key] = _json_safe(value)
+                payload[key] = _json_safe(value, key=key)
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
-def _json_safe(value: Any) -> Any:
+def _json_safe(value: Any, *, key: str | None = None) -> Any:
+    if key is not None and is_sensitive_key(key):
+        return "***"
     if isinstance(value, str):
         return scrub_text(value)
     if isinstance(value, int | float | bool) or value is None:
         return value
     if isinstance(value, dict):
         return redact(value)
+    if isinstance(value, list | tuple):
+        return str(redact(value))
     return str(value)
 
 

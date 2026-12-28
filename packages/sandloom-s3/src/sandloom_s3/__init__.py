@@ -167,6 +167,9 @@ class S3ObjectStore(ObjectStoreProvider):
                 await to_thread.run_sync(client.close)
 
     async def _backend(self) -> Any:
+        client = self._client
+        if client is not None:
+            return client
         await self.aopen()
         return self._client
 
@@ -211,9 +214,8 @@ class S3ObjectStore(ObjectStoreProvider):
                     capability="objectstore",
                     instance=self.name,
                 )
-            await to_thread.run_sync(
-                partial(client.put_object, Body=bytes(data), **params)
-            )
+            payload = data if isinstance(data, bytes) else bytes(data)
+            await to_thread.run_sync(partial(client.put_object, Body=payload, **params))
         else:
             # A seekable body allows the SDK to sign and retry the request.
             # Spill larger inputs to disk and publish only after the whole

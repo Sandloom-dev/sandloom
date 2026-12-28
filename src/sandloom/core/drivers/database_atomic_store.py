@@ -59,6 +59,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import secrets
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, ClassVar
@@ -351,6 +352,7 @@ class DatabaseAtomicStoreProvider(AtomicStoreProvider):
                     "pool_timeout": self._opts.pool_timeout_seconds,
                     "pool_recycle": self._opts.pool_recycle_seconds,
                     "pool_pre_ping": self._opts.pool_pre_ping,
+                    "pool_use_lifo": True,
                 }
                 if backend == "postgresql"
                 else {
@@ -545,9 +547,11 @@ class DatabaseAtomicStoreProvider(AtomicStoreProvider):
         return total
 
     async def _purge_loop(self) -> None:
-        """Purge every interval until cancelled; a failure never ends the loop."""
+        """Purge at jittered intervals until cancelled; errors never stop the loop."""
+        interval = self._opts.purge_interval_seconds
         while True:
-            await asyncio.sleep(self._opts.purge_interval_seconds)
+            # Spread replicas so they do not seq-scan expired rows in lockstep.
+            await asyncio.sleep(interval * (0.5 + secrets.randbelow(1001) / 1000.0))
             try:
                 await self.purge_expired()
             except InfraError as exc:  # counted by ``_failure`` when a backend error

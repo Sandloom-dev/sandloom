@@ -357,19 +357,23 @@ class CeleryTaskQueueProvider(TaskQueueProvider):
             ContentDisallowed,
             EncodeError,
         )
-        from kombu.serialization import dumps  # type: ignore[import-untyped]
 
         serializer = str(
             getattr(getattr(self._app, "conf", None), "task_serializer", None) or "json"
         )
-        try:
-            dumps(kwargs, serializer=serializer)
-        except Exception as exc:  # nothing was sent
-            raise InvalidArgument(
-                f"task kwargs cannot be encoded ({type(exc).__name__})",
-                capability="taskqueue",
-                instance=self.name,
-            ) from exc
+        # JSON payloads were already validated by orjson.loads in send(), and
+        # kombu wraps JSON encode errors in EncodeError (caught below).
+        if serializer != "json":
+            from kombu.serialization import dumps  # type: ignore[import-untyped]
+
+            try:
+                dumps(kwargs, serializer=serializer)
+            except Exception as exc:  # nothing was sent
+                raise InvalidArgument(
+                    f"task kwargs cannot be encoded ({type(exc).__name__})",
+                    capability="taskqueue",
+                    instance=self.name,
+                ) from exc
         try:
             return send()
         except (EncodeError, ContentDisallowed, NotRegistered) as exc:
