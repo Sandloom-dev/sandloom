@@ -52,6 +52,7 @@ from sandloom.core.tenant.reach import (
     _scoped_text_param,
     _shown,
     _unsafe_core_reference,
+    _verdict_key,
 )
 from sandloom.core.tenant.upsert import _tenant_upsert_admitted, _UpsertBuilder
 from sandloom.core.tenant_context import (
@@ -700,14 +701,19 @@ def install_tenant_guard() -> None:  # noqa: C901
             state.is_select or state.is_update or state.is_delete or state.is_insert
         )
         is_text = isinstance(state.statement, TextClause)
-        if (scopable or not is_text) and _unsafe_core_reference(state.statement):
-            if not state.is_insert and _current_tenant.get() is None:
-                raise _missing_tenant("a Core statement", _model_names(tenant_mappers))
-            raise UnsafeTenantOperationError(
-                "Core statements on TenantScoped tables cannot be automatically "
-                "scoped; use the ORM entity or explicit unscoped() for trusted "
-                "system access"
-            )
+        cache_info: tuple[bool, Any] | None = None
+        if scopable or not is_text:
+            cache_info = _verdict_key(state.statement)
+            if _unsafe_core_reference(state.statement, _cache_info=cache_info):
+                if not state.is_insert and _current_tenant.get() is None:
+                    raise _missing_tenant(
+                        "a Core statement", _model_names(tenant_mappers)
+                    )
+                raise UnsafeTenantOperationError(
+                    "Core statements on TenantScoped tables cannot be automatically "
+                    "scoped; use the ORM entity or explicit unscoped() for trusted "
+                    "system access"
+                )
         if state.is_insert and tenant_mappers:
             raise UnsafeTenantOperationError(
                 "bulk INSERT of TenantScoped models is forbidden; use ORM "
@@ -722,7 +728,7 @@ def install_tenant_guard() -> None:  # noqa: C901
             # ``tenant_filter()``, the ``unsafe-tenant-sql`` check).
             if is_text:
                 _approve(state.statement, _TRUSTED)  # the caller's own SQL
-            elif _references_tenant_scoped(state.statement):
+            elif _references_tenant_scoped(state.statement, _cache_info=cache_info):
                 if _current_tenant.get() is None:
                     raise _missing_tenant(
                         "a " + type(state.statement).__name__ + " statement",
@@ -748,12 +754,16 @@ def install_tenant_guard() -> None:  # noqa: C901
             # — top-level entity, join target (incl. relationship joins),
             # select_from, EXISTS / IN / scalar subqueries, eager-load options
             # — not only top-level entities.
-            if tenant_mappers or _references_tenant_scoped(state.statement):
+            if tenant_mappers or _references_tenant_scoped(
+                state.statement, _cache_info=cache_info
+            ):
                 raise _missing_tenant(
                     "an ORM " + _statement_kind(state), _model_names(tenant_mappers)
                 )
             return
-        if not tenant_mappers and not _references_tenant_scoped(state.statement):
+        if not tenant_mappers and not _references_tenant_scoped(
+            state.statement, _cache_info=cache_info
+        ):
             # Bound tenant, but the statement provably touches no TenantScoped
             # table (memoized structural verdict — the same walk that decides
             # fail-closed above): the loader criteria would be a no-op, so do
