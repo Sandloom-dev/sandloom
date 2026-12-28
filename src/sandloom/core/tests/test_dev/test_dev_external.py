@@ -28,6 +28,9 @@ import pytest
 from sandloom.core.cli import dev as dev_cli
 from sandloom.core.cli import stack_service, ui
 from sandloom.core.cli.dev import commands, envfile, identity, services
+from sandloom.core.cli.dev import context as dev_context
+from sandloom.core.cli.dev import external as dev_external
+from sandloom.core.cli.dev import lifecycle as dev_lifecycle
 from sandloom.core.cli.dev.state import CheckoutRow, load_state, save_state
 from sandloom.core.tests._fake_stack import FakeStack
 
@@ -68,7 +71,7 @@ def _composition(monkeypatch: pytest.MonkeyPatch) -> None:
     """The test apps are not importable packages: give ``dev up`` the
     composition a generated app has."""
     monkeypatch.setattr(
-        commands,
+        dev_context,
         "composition_selection",
         lambda ctx, text, checkout=None: commands.CompositionSelection(
             _SELECTION, _URL_OPTIONS
@@ -243,7 +246,7 @@ def test_external_reset_and_prune_drop_only_a_marked_database(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The test server is shared by this run's other databases: prune only rows.
-    monkeypatch.setattr(commands, "_prune_test_databases", lambda ctx, state: [])
+    monkeypatch.setattr(dev_lifecycle, "_prune_test_databases", lambda ctx, state: [])
     database, redis = _servers()
     name = f"ux_ext_{uuid.uuid4().hex[:8]}"
     foreign = f"{name}_theirs"
@@ -387,7 +390,7 @@ def test_dev_run_with_external_servers_down_says_what_to_do(
     monkeypatch.setattr(commands._services, "pg_ready", lambda pg: None)
     monkeypatch.setattr(commands._services, "ensure_database", lambda pg, n: False)
     monkeypatch.setattr(commands._services, "has_tables", lambda pg, n: True)
-    monkeypatch.setattr(commands, "_claim_external", lambda *a, **k: None)
+    monkeypatch.setattr(dev_external, "_claim_external", lambda *a, **k: None)
     options = commands.UpOptions(
         services="external",
         database_url="postgresql://me@127.0.0.1:5432/postgres",
@@ -446,7 +449,7 @@ def _state_from_before_kv_url(
     monkeypatch.setattr(commands._services, "pg_ready", lambda pg: None)
     monkeypatch.setattr(commands._services, "ensure_database", lambda pg, n: False)
     monkeypatch.setattr(commands._services, "has_tables", lambda pg, n: True)
-    monkeypatch.setattr(commands, "_claim_external", lambda *a, **k: None)
+    monkeypatch.setattr(dev_external, "_claim_external", lambda *a, **k: None)
     root = _app(tmp_path, "shop")
     ctx = _ctx(root, environ)
     database = "postgresql://me@127.0.0.1:5432/postgres"
@@ -551,7 +554,7 @@ def _external_up_with_rows(
     monkeypatch.setattr(commands._services, "pg_ready", lambda pg: None)
     monkeypatch.setattr(commands._services, "ensure_database", lambda pg, n: False)
     monkeypatch.setattr(commands._services, "has_tables", lambda pg, n: True)
-    monkeypatch.setattr(commands, "_claim_external", lambda *a, **k: None)
+    monkeypatch.setattr(dev_external, "_claim_external", lambda *a, **k: None)
     root = _app(tmp_path, "shop")
     ctx = _ctx(root, environ)
     options = commands.UpOptions(
@@ -612,7 +615,7 @@ def test_going_external_docker_external_rechecks_the_rows_of_the_docker_period(
         commands._services, "database_mark", lambda pg, name: commands.dev_mark(row)
     )
     monkeypatch.setattr(commands._services, "drop_database", lambda pg, name: None)
-    monkeypatch.setattr(commands, "_prune_test_databases", lambda c, s: [])
+    monkeypatch.setattr(dev_lifecycle, "_prune_test_databases", lambda c, s: [])
     shutil.rmtree(others["wt"])
     assert commands.prune(_ctx(root, environ)) == 0
     assert fake_stack.keys[3] == {"theirs": "a"}
@@ -789,7 +792,7 @@ def test_a_rewrite_that_failed_is_repeated_by_the_next_up_on_the_same_server(
             raise commands.DevError(f"{row.path}/.env: bad INFRA")
         return real(ctx, state, row)
 
-    monkeypatch.setattr(commands, "write_checkout_files", write)
+    monkeypatch.setattr(dev_context, "write_checkout_files", write)
     ctx = _ctx(root, environ)
     again = commands.UpOptions(kv_url="redis://127.0.0.1:6391")
     assert commands.up(ctx, again) == 0
@@ -800,7 +803,7 @@ def test_a_rewrite_that_failed_is_repeated_by_the_next_up_on_the_same_server(
     assert "bad INFRA" in ctx.err.getvalue()  # type: ignore[attr-defined]
     assert "6391" in (others["first"] / ".env").read_text(encoding="utf-8")
     assert "6391" not in (others["broken"] / ".env").read_text(encoding="utf-8")
-    monkeypatch.setattr(commands, "write_checkout_files", real)
+    monkeypatch.setattr(dev_context, "write_checkout_files", real)
     assert commands.up(_ctx(root, environ), commands.UpOptions()) == 0
     assert "6391" in (others["broken"] / ".env").read_text(encoding="utf-8")
     done = load_state(ctx.state_dir)
@@ -826,7 +829,7 @@ def test_an_up_interrupted_before_its_own_checkout_is_written_stays_pending(
             raise commands.DevError(f"{row.path}/.env: interrupted")
         return real(ctx, state, row)
 
-    monkeypatch.setattr(commands, "write_checkout_files", write)
+    monkeypatch.setattr(dev_context, "write_checkout_files", write)
     ctx = _ctx(root, environ)
     with pytest.raises(commands.DevError, match="interrupted"):
         commands.up(ctx, commands.UpOptions(kv_url="redis://127.0.0.1:6391"))
@@ -836,7 +839,7 @@ def test_an_up_interrupted_before_its_own_checkout_is_written_stays_pending(
     assert saved.external[commands.REWRITE_PENDING]
     assert "6391" in (others["first"] / ".env").read_text(encoding="utf-8")
     assert "6391" not in (root / ".env").read_text(encoding="utf-8")
-    monkeypatch.setattr(commands, "write_checkout_files", real)
+    monkeypatch.setattr(dev_context, "write_checkout_files", real)
     assert commands.up(_ctx(root, environ), commands.UpOptions()) == 0
     assert "6391" in (root / ".env").read_text(encoding="utf-8")
     done = load_state(ctx.state_dir)
@@ -875,7 +878,7 @@ def test_a_new_checkout_interrupted_after_its_files_keeps_its_indexes_reserved(
     def stop(*_a: Any, **_k: Any) -> int:
         raise commands.DevError("interrupted")
 
-    monkeypatch.setattr(commands, "ensure_app_port", stop)
+    monkeypatch.setattr(dev_context, "ensure_app_port", stop)
     ctx = _ctx(first, environ)
     with pytest.raises(commands.DevError, match="interrupted"):
         commands.up(ctx, commands.UpOptions(kv_url="redis://127.0.0.1:6391"))
@@ -884,7 +887,7 @@ def test_a_new_checkout_interrupted_after_its_files_keeps_its_indexes_reserved(
     assert saved is not None
     row = saved.checkouts[str(first.resolve())]  # reserved before the files
     assert saved.external[commands.REWRITE_PENDING]
-    monkeypatch.setattr(commands, "ensure_app_port", real)
+    monkeypatch.setattr(dev_context, "ensure_app_port", real)
     assert commands.up(_ctx(second, environ), commands.UpOptions(kv_url=None)) == 0
     done = load_state(ctx.state_dir)
     assert done is not None
@@ -914,7 +917,7 @@ def test_reset_and_prune_name_the_keyed_server_before_dropping_a_database(
     )
     monkeypatch.setattr(commands._services, "sessions", lambda *a, **k: {})
     monkeypatch.setattr(commands._services, "mark_database", lambda *a: None)
-    monkeypatch.setattr(commands, "_prune_test_databases", lambda ctx, state: [])
+    monkeypatch.setattr(dev_lifecycle, "_prune_test_databases", lambda ctx, state: [])
     ctx = _ctx(root, environ)
     state = load_state(ctx.state_dir)
     assert state is not None
@@ -966,7 +969,7 @@ def test_prune_touches_nothing_when_no_keyed_server_is_named(
         commands._services, "drop_database", lambda pg, name: touched.append(name)
     )
     monkeypatch.setattr(
-        commands,
+        dev_lifecycle,
         "_prune_test_databases",
         lambda ctx, state: touched.append("test databases") or [],
     )

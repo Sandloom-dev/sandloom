@@ -1,5 +1,5 @@
 {
-  "core/cli/dev/commands.py": {
+  "core/cli/dev/context.py": {
     "sites": 1,
     "reason": "ops: `sandloom dev` names its PostgreSQL test container's port (ports[\"postgres_test\"]); dev services are Docker PostgreSQL and Redis, a SQLite checkout starts none"
   },

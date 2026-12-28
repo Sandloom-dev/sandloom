@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from sandloom.core.cli.dev import commands, process
+from sandloom.core.cli.dev import context as dev_context
 from sandloom.core.cli.dev.identity import Identity
 
 #: A worker stand-in: reports what it was started with, then runs until stopped.
@@ -871,7 +872,7 @@ def test_a_leftover_that_ignores_sigterm_is_killed_after_the_wait(
     sleepers: Callable[..., subprocess.Popen[bytes]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.5)
+    monkeypatch.setattr(dev_context, "LEFTOVER_STOP_SECONDS", 0.5)
     stubborn = sleepers(ignore_sigterm=True)
     _write_marker(ctx, {"worker": (stubborn.pid, _started(stubborn))})
     commands.stop_leftovers(ctx)
@@ -1285,7 +1286,7 @@ def test_a_leftover_that_is_another_process_by_the_time_of_the_kill_is_spared(
 ) -> None:
     """It ignored SIGTERM; during the wait its pid went to another process: the
     check made again before SIGKILL says so, and nothing is killed."""
-    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.3)
+    monkeypatch.setattr(dev_context, "LEFTOVER_STOP_SECONDS", 0.3)
     stubborn = sleepers(ignore_sigterm=True)
     recorded = _started(stubborn)
     _write_marker(ctx, {"worker": (stubborn.pid, recorded)})
@@ -1314,7 +1315,7 @@ def test_the_stopped_line_lists_only_leftovers_that_were_actually_stopped(
 ) -> None:
     """When one leftover is stopped and another is spared on the pre-SIGKILL
     recheck, the final summary names only the one that was stopped."""
-    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.3)
+    monkeypatch.setattr(dev_context, "LEFTOVER_STOP_SECONDS", 0.3)
     spared = sleepers(ignore_sigterm=True)
     stopped = sleepers()
     _write_marker(
@@ -1356,8 +1357,8 @@ def test_stop_leftovers_waits_for_the_killed_pid_to_exit(
 ) -> None:
     """After SIGKILL, ``stop_leftovers`` waits until the process is gone before
     returning to the port check that follows."""
-    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.2)
-    monkeypatch.setattr(commands, "LEFTOVER_KILL_SECONDS", 5.0)
+    monkeypatch.setattr(dev_context, "LEFTOVER_STOP_SECONDS", 0.2)
+    monkeypatch.setattr(dev_context, "LEFTOVER_KILL_SECONDS", 5.0)
     stubborn = sleepers(ignore_sigterm=True)
     _write_marker(ctx, {"worker": (stubborn.pid, _started(stubborn))})
 
@@ -1382,7 +1383,7 @@ def test_stop_leftovers_waits_for_the_killed_pid_to_exit(
         return real_alive(pid)
 
     monkeypatch.setattr(os, "kill", spy_kill)
-    monkeypatch.setattr(commands, "pid_alive", spy_alive)
+    monkeypatch.setattr(dev_context, "pid_alive", spy_alive)
     commands.stop_leftovers(ctx)
 
     assert killed
@@ -1399,11 +1400,11 @@ def test_the_wait_after_a_kill_is_bounded(
 ) -> None:
     """A process that SIGKILL does not take away at once (uninterruptible sleep)
     does not hold the run for ever."""
-    monkeypatch.setattr(commands, "LEFTOVER_STOP_SECONDS", 0.2)
-    monkeypatch.setattr(commands, "LEFTOVER_KILL_SECONDS", 0.3)
+    monkeypatch.setattr(dev_context, "LEFTOVER_STOP_SECONDS", 0.2)
+    monkeypatch.setattr(dev_context, "LEFTOVER_KILL_SECONDS", 0.3)
     stubborn = sleepers(ignore_sigterm=True)
     _write_marker(ctx, {"worker": (stubborn.pid, _started(stubborn))})
-    monkeypatch.setattr(commands, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(dev_context, "pid_alive", lambda pid: True)
     runner = threading.Thread(target=commands.stop_leftovers, args=(ctx,), daemon=True)
     runner.start()
     runner.join(timeout=30)

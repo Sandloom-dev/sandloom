@@ -219,6 +219,7 @@ jobs:
               - 'src/sandloom/core/schema/**'
               - 'src/sandloom/core/sql_alchemy/**'
               - 'src/sandloom/core/tasks/**'
+              - 'src/sandloom/core/tenant/**'
               - 'src/sandloom/core/unit_of_work/**'
               - '.github/workflows/admin.yml'
               - '.github/workflows/ci.yml'
@@ -446,7 +447,10 @@ jobs:
         run: uv run python tools/packaging/check_wheel_rpc_transport.py
 
       - name: Dependency vulnerability audit
-        run: uv run --with pip-audit pip-audit
+        # TEMPORARY: pillow 13.0.0 has no upstream fix yet for CVE-2026-137940
+        # (pinned by packages/sandloom-identity). Remove once a patched Pillow
+        # release ships and uv.lock is bumped.
+        run: uv run --with pip-audit pip-audit --ignore-vuln CVE-2026-137940
 
   supply-chain:
     # SBOM (CycloneDX from uv.lock). SAST is ruff rule family S in

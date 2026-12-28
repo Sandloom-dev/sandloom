@@ -32,7 +32,7 @@ from sandloom.core.migrations.migrations import (
     PROVISION_LOCK_CLASS,
     migration_lock,
 )
-from sandloom.core.sql_alchemy import portable, request_log
+from sandloom.core.sql_alchemy import portable, portable_dialect, request_log
 from sandloom.core.sql_alchemy.command_log import COMMAND_LOG
 from sandloom.core.sql_alchemy.durable_inbox import INBOX_LOG
 from sandloom.core.sql_alchemy.models.outbox import OutboxMessage
@@ -315,7 +315,7 @@ def test_the_helpers_read_the_dialect_of_any_bind() -> None:
 def isolated_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Registrations of the test stay in a copy of the registry."""
     portable.sql_dialect("sqlite")  # the entry points are read first
-    monkeypatch.setattr(portable, "_registered", dict(portable._registered))
+    monkeypatch.setattr(portable_dialect, "_registered", dict(portable._registered))
 
 
 @pytest.mark.usefixtures("isolated_registry")
