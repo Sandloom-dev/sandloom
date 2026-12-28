@@ -99,7 +99,7 @@ def test_live_holder_blocks_and_crash_releases(
         assert f"pid={proc.pid}\n" in ci_lock.holder_text(lock_path)
     finally:
         proc.kill()  # SIGKILL: no release code runs
-        proc.wait()
+        proc.wait(timeout=10)
     assert lock_path.exists()  # the file is left behind ...
     assert not ci_lock.is_held(lock_path)  # ... but nobody holds it
     lock = ci_lock.acquire({"tool": "t"}, lock_path, poll_s=0.01)
@@ -131,7 +131,7 @@ def test_legacy_holder_with_live_pid_is_respected(
         assert lock_path.read_text().startswith("run_id=old\n")
     finally:
         proc.kill()
-        proc.wait()
+        proc.wait(timeout=10)
     assert not ci_lock.is_held(lock_path)
 
 
@@ -174,20 +174,37 @@ def test_concurrent_acquire_across_processes(
     ci_lock: ModuleType, lock_path: Path
 ) -> None:
     proc = _holder(lock_path)
+    waiting = threading.Event()
     got: list[object] = []
-    waiter = threading.Thread(
-        target=lambda: got.append(
-            ci_lock.acquire({"tool": "w"}, lock_path, poll_s=0.01)
-        )
-    )
-    waiter.start()
-    time.sleep(0.2)
-    assert not got  # still waiting on the other process
-    proc.kill()
-    proc.wait()
-    waiter.join(timeout=10)
+    errors: list[BaseException] = []
+
+    def _run_waiter() -> None:
+        try:
+            got.append(
+                ci_lock.acquire(
+                    {"tool": "w"},
+                    lock_path,
+                    on_wait=lambda _holder: waiting.set(),
+                    poll_s=0.01,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    waiter = threading.Thread(target=_run_waiter)
+    try:
+        waiter.start()
+        assert waiting.wait(timeout=10), "waiter never blocked on the holder process"
+        assert not got  # still waiting on the other process
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+        waiter.join(timeout=10)
+        if got:
+            got[0].release()  # type: ignore[attr-defined]
+    assert not waiter.is_alive()
+    assert not errors, errors
     assert len(got) == 1
-    got[0].release()  # type: ignore[attr-defined]
 
 
 def test_ci_local_uses_the_shared_lock(ci_lock: ModuleType, lock_path: Path) -> None:

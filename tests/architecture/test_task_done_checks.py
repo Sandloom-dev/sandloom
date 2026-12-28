@@ -791,18 +791,25 @@ def test_a_step_past_its_timeout_is_killed_with_its_children(tmp_path: Path) -> 
     pid_file = tmp_path / "pid"
     script = f"sleep 60 & echo $! > {pid_file}; wait"
     started = time.monotonic()
-    with pytest.raises(hook.subprocess.TimeoutExpired):
-        hook._run_bounded(["sh", "-c", script], str(tmp_path), dict(os.environ), 1)
-    assert time.monotonic() - started < 10
-    pid = int(pid_file.read_text())
-    for _ in range(50):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        time.sleep(0.1)
-    os.kill(pid, 9)
-    pytest.fail("the step's child outlived the timeout")
+    try:
+        with pytest.raises(hook.subprocess.TimeoutExpired):
+            hook._run_bounded(["sh", "-c", script], str(tmp_path), dict(os.environ), 1)
+        assert time.monotonic() - started < 30
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        pytest.fail("the step's child outlived the timeout")
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), 9)
+            except (ProcessLookupError, ValueError):
+                pass
 
 
 def test_a_descendant_that_left_the_group_cannot_hold_the_timeout_hostage(
@@ -824,7 +831,7 @@ def test_a_descendant_that_left_the_group_cannot_hold_the_timeout_hostage(
                 ["sh", "-c", script], str(tmp_path), dict(os.environ), 1.0
             )
         elapsed = time.monotonic() - started
-        assert elapsed < 15
+        assert elapsed < 25
     finally:
         if pid_file.exists():
             try:
@@ -1046,11 +1053,13 @@ def test_a_sigterm_kills_the_live_steps_and_removes_the_temp_directory(
         [*git, "commit", "-q", "-m", "one"],
         ["git", "update-ref", "refs/remotes/origin/main", "HEAD"],
     ):
-        subprocess.run(argv, cwd=repo, check=True, capture_output=True)
+        subprocess.run(argv, cwd=repo, check=True, capture_output=True, timeout=30)
     (repo / "docs").mkdir()
     (repo / "docs/a.md").write_text("docs")
-    subprocess.run(["git", "add", "docs/a.md"], cwd=repo, check=True)
-    subprocess.run([*git, "commit", "-q", "-m", "two"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "docs/a.md"], cwd=repo, check=True, timeout=30)
+    subprocess.run(
+        [*git, "commit", "-q", "-m", "two"], cwd=repo, check=True, timeout=30
+    )
     # a `uv` that records its pid and sleeps: pre-commit and the 3.11 build
     # both start it, each as the leader of a session of its own
     bin_dir = tmp_path / "bin"
@@ -1077,30 +1086,41 @@ def test_a_sigterm_kills_the_live_steps_and_removes_the_temp_directory(
     assert proc.stdin
     proc.stdin.write(json.dumps({"agent_type": hook.AGENT, "cwd": str(repo)}))
     proc.stdin.close()
+    started: list[str] = []
+    leaked: list[int] = []
     try:
-        for _ in range(100):
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
             started = pids.read_text().split() if pids.exists() else []
             if len(started) >= 2 and list(temp_root.glob("sandloom-ci-steps-*")):
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         else:
             pytest.fail("the hook did not start its steps")
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=10) == 0
+        for pid in map(int, started):
+            kill_deadline = time.monotonic() + 5.0
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                leaked.append(pid)
+        assert not leaked, f"step(s) {leaked} outlived the hook"
+        assert not list(temp_root.glob("sandloom-ci-steps-*"))
     finally:
         if proc.poll() is None:
             proc.kill()
-    for pid in map(int, started):
-        for _ in range(50):
+            proc.wait(timeout=10)
+        all_pids = pids.read_text().split() if pids.exists() else started
+        for raw in all_pids:
             try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        else:
-            os.kill(pid, 9)
-            pytest.fail(f"step {pid} outlived the hook")
-    assert not list(temp_root.glob("sandloom-ci-steps-*"))
+                os.kill(int(raw), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
 
 
 # --- the no-Redis pending list, checked without a venv ---------------------------

@@ -567,6 +567,7 @@ def test_add_consumer_scaffolds_a_redelivery_test(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     # A type the scaffold has no sample for is marked, not guessed.

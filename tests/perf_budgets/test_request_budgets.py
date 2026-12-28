@@ -151,16 +151,19 @@ async def test_role_change_budget(
         )
         await s.commit()
     roles = iter(["admin", "member"] * 4)
+    sent_roles: list[str] = []
 
     def _change() -> Any:
+        role = next(roles)
+        sent_roles.append(role)
         return counted_client.patch(
             f"/api/v1/orgs/{org_id}/members/{member}",
-            json={"role": next(roles)},
+            json={"role": role},
             headers=headers,
         )
 
     resp, rts, report = await _measure(pg_proxy, _change)
-    assert resp.json()["role"] in ("admin", "member")
+    assert resp.json()["role"] == sent_roles[-1]
     print(f"\nPATCH member role: {rts} round trips\n{report}")
     assert rts <= BUDGETS["role_change"], report
 

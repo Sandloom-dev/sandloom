@@ -74,7 +74,7 @@ async def _connects(linger: float, monkeypatch: pytest.MonkeyPatch) -> int:
 async def test_bursts_above_pool_size_open_each_connection_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert await _connects(30.0, monkeypatch) <= POOL_SIZE + MAX_OVERFLOW
+    assert await _connects(30.0, monkeypatch) == POOL_SIZE + MAX_OVERFLOW
 
 
 async def test_stock_pool_behaviour_churns_for_reference(

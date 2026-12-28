@@ -46,17 +46,21 @@ def _source_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
         )
     )
     env = exporter.git_environment()
-    subprocess.run(["git", "init", "--quiet", str(root)], check=True, env=env)
+    subprocess.run(
+        ["git", "init", "--quiet", str(root)], check=True, env=env, timeout=30
+    )
     # Prevent background auto-maintenance from mutating the template while tests copy it.
     subprocess.run(
         ["git", "-C", str(root), "config", "maintenance.auto", "false"],
         check=True,
         env=env,
+        timeout=30,
     )
     subprocess.run(
         ["git", "-C", str(root), "config", "gc.auto", "0"],
         check=True,
         env=env,
+        timeout=30,
     )
     return root
 
@@ -76,6 +80,7 @@ def track(root: Path) -> None:
         ["git", "-C", str(root), "add", "-A"],
         check=True,
         env=exporter.git_environment(),
+        timeout=30,
     )
 
 
@@ -140,6 +145,7 @@ def test_approved_but_untracked_file_is_refused(source: Path) -> None:
         ["git", "-C", str(source), "add", exporter.POLICY],
         check=True,
         env=exporter.git_environment(),
+        timeout=30,
     )
     with pytest.raises(exporter.ExportError, match="not tracked by Git"):
         exporter.inspect_source(source)

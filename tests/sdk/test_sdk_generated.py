@@ -1202,6 +1202,7 @@ def test_a_generated_stub_is_ruff_formatted(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -1338,17 +1339,25 @@ def _stub_providers() -> dict[str, tuple[str, type]]:
     }
 
 
-@pytest.mark.parametrize("case", sorted(_stub_providers()))
-def test_a_rendered_stub_is_what_ruff_format_writes(case: str) -> None:
-    """``render_stub`` emits ``ruff format``'s own layout (default settings,
-    as every generated app's pyproject): formatting a generated stub is a
-    no-op, at each line-length edge of the signature, the imports and the
-    reference declaration."""
+@pytest.fixture(scope="module")
+def _rendered_and_formatted_stubs(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, tuple[str, str]]:
+    """Format all rendered stubs with a single ``ruff format`` invocation."""
     import subprocess
     import sys
 
-    contract, provider = _stub_providers()[case]
-    stub = render_stub(contract, provider)
+    root = tmp_path_factory.mktemp("stub-format")
+    rendered: dict[str, str] = {}
+    paths: dict[str, Path] = {}
+    for index, (case, (contract, provider)) in enumerate(
+        sorted(_stub_providers().items())
+    ):
+        stub = render_stub(contract, provider)
+        rendered[case] = stub
+        path = root / f"stub_{index}.py"
+        path.write_text(stub, encoding="utf-8")
+        paths[case] = path
     proc = subprocess.run(
         [
             sys.executable,
@@ -1356,14 +1365,28 @@ def test_a_rendered_stub_is_what_ruff_format_writes(case: str) -> None:
             "ruff",
             "format",
             "--isolated",
-            "--stdin-filename",
-            "stub.py",
-            "-",
+            "--no-cache",
+            *[str(p) for p in paths.values()],
         ],
-        input=stub,
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == stub
+    return {
+        case: (rendered[case], paths[case].read_text(encoding="utf-8"))
+        for case in rendered
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_stub_providers()))
+def test_a_rendered_stub_is_what_ruff_format_writes(
+    case: str, _rendered_and_formatted_stubs: dict[str, tuple[str, str]]
+) -> None:
+    """``render_stub`` emits ``ruff format``'s own layout (default settings,
+    as every generated app's pyproject): formatting a generated stub is a
+    no-op, at each line-length edge of the signature, the imports and the
+    reference declaration."""
+    stub, formatted = _rendered_and_formatted_stubs[case]
+    assert formatted == stub

@@ -52,12 +52,6 @@ def test_api_no_orm_leakage_in_endpoints(module_name: str, file_path: Path):
     # bodies are violations.
     all_violations = find_orm_leakage(file_path)
 
-    rel_path = str(file_path.relative_to(SANDLOOM_ROOT))
-    if all_violations and rel_path in ORM_LEAKAGE_BASELINE:
-        pytest.xfail(
-            f"known legacy ORM leakage in {rel_path}; tracked in ORM_LEAKAGE_BASELINE"
-        )
-
     if all_violations:
         header = f"API ORM LEAKAGE DETECTED in endpoints of module '{module_name}':"
         msg = (

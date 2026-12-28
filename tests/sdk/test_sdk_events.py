@@ -292,15 +292,16 @@ async def test_capture_effects_records_typed_publishes(
 
     resolve_role(Shipped, "app.modules.sdkev")
     event = Shipped(order_id=uuid4(), tenant_id=uuid4())
-    calls = capture_effects(monkeypatch, sys.modules[__name__])
-    await event.publish()
-    assert calls["events"] == [(Shipped.channel, event.model_dump(mode="json"))]
+    with monkeypatch.context() as mp:
+        calls = capture_effects(mp, sys.modules[__name__])
+        await event.publish()
+        assert calls["events"] == [(Shipped.channel, event.model_dump(mode="json"))]
 
-    monkeypatch.undo()
-    others = capture_effects(monkeypatch, json)
-    with pytest.raises(UnitOfWorkRequiredError):
-        await event.publish()  # not from a listed module: the real outbox path
-    assert others["events"] == []
+    with monkeypatch.context() as mp:
+        others = capture_effects(mp, json)
+        with pytest.raises(UnitOfWorkRequiredError):
+            await event.publish()  # not from a listed module: the real outbox path
+        assert others["events"] == []
 
 
 def test_the_wire_schema_requires_defaults_and_accepts_added_fields() -> None:

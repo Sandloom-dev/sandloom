@@ -74,9 +74,10 @@ class Env:
             ) in ("", None)
             return int(await raw.fetchval("SELECT pg_backend_pid()"))
 
-    async def assert_no_idle_in_transaction(self) -> None:
+    async def assert_no_idle_in_transaction(self, timeout: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
         async with self.admin.connect() as conn:
-            for _ in range(20):
+            while asyncio.get_running_loop().time() < deadline:
                 n = (
                     await conn.execute(
                         text(
@@ -88,8 +89,26 @@ class Env:
                 ).scalar_one()
                 if n == 0:
                     return
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.02)
         raise AssertionError("a backend of the app role is idle in transaction")
+
+    async def wait_for_pg_sleep(self, timeout: float = 10.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        async with self.admin.connect() as conn:
+            while asyncio.get_running_loop().time() < deadline:
+                n = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity WHERE usename = "
+                            ":r AND state = 'active' AND wait_event = 'PgSleep'"
+                        ),
+                        {"r": self.role},
+                    )
+                ).scalar_one()
+                if n > 0:
+                    return
+                await asyncio.sleep(0.01)
+        raise AssertionError("app backend never entered pg_sleep")
 
 
 @pytest_asyncio.fixture
@@ -110,12 +129,12 @@ async def env(pg_proxy: PgCountingProxy) -> AsyncIterator[Env]:
         )
         for sql in enable_tenant_rls_statements(name, dialect=conn):
             await conn.execute(text(sql))
-        # A table whose COMMIT takes 0.5 s (deferred constraint trigger).
+        # A table whose COMMIT blocks on pg_sleep until cancelled (deferred trigger).
         await conn.execute(text(f"CREATE TABLE {name}_slow (id int)"))
         await conn.execute(
             text(
                 f"CREATE FUNCTION {name}_sleep() RETURNS trigger LANGUAGE plpgsql "
-                "AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN NULL; END $$"
+                "AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$"
             )
         )
         await conn.execute(
@@ -347,14 +366,6 @@ async def test_malformed_tenant_in_context_sends_nothing(env: Env) -> None:
 
 
 # --- cancellation at every await point ------------------------------------- #
-async def _cancel_after(coro: Any, delay: float) -> None:
-    task = asyncio.ensure_future(coro, loop=asyncio.get_running_loop())
-    await asyncio.sleep(delay)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-
 @pytest.mark.parametrize("point", ["merged", "between", "select", "commit"])
 async def test_cancellation_leaves_nothing_on_the_pooled_connection(
     env: Env, monkeypatch: pytest.MonkeyPatch, point: str
@@ -362,36 +373,49 @@ async def test_cancellation_leaves_nothing_on_the_pooled_connection(
     engine = env.engine()
     try:
         pid = await env.assert_clean(engine)
-        if point == "merged":  # the BEGIN; set_config reply is 1 s away
-            original = dbapi_asyncpg._merged_begin_sql
-            monkeypatch.setattr(
-                dbapi_asyncpg,
-                "_merged_begin_sql",
-                lambda *args: original(*args) + "; SELECT pg_sleep(1)",
-            )
-        if point == "between":  # BEGIN + tenant done, SELECT not sent yet
-            prepare: Any = AsyncAdapt_asyncpg_connection._prepare
+        entered_prepare = asyncio.Event()
+        never_finish = asyncio.Event()
+        with monkeypatch.context() as mp:
+            if point == "merged":  # block inside the BEGIN; set_config message
+                original = dbapi_asyncpg._merged_begin_sql
+                mp.setattr(
+                    dbapi_asyncpg,
+                    "_merged_begin_sql",
+                    lambda *args: original(*args) + "; SELECT pg_sleep(10)",
+                )
+            if point == "between":  # BEGIN + tenant done, SELECT not sent yet
+                prepare: Any = AsyncAdapt_asyncpg_connection._prepare
 
-            async def slow_prepare(self: Any, *a: Any, **kw: Any) -> Any:
-                await asyncio.sleep(1)
-                return await prepare(self, *a, **kw)
+                async def slow_prepare(self: Any, *a: Any, **kw: Any) -> Any:
+                    entered_prepare.set()
+                    await never_finish.wait()
+                    return await prepare(self, *a, **kw)
 
-            monkeypatch.setattr(AsyncAdapt_asyncpg_connection, "_prepare", slow_prepare)
+                mp.setattr(AsyncAdapt_asyncpg_connection, "_prepare", slow_prepare)
 
-        async def request() -> None:
-            with bind_tenant(A):
-                async with AsyncSession(engine) as s, s.begin():
-                    if point == "select":
-                        await s.execute(
-                            text(f"SELECT pg_sleep(1), name FROM {env.name}")
-                        )
-                    elif point == "commit":
-                        await s.execute(text(f"INSERT INTO {env.slow} VALUES (1)"))
-                    else:
-                        await s.execute(select(env.t.c.name))
+            async def request() -> None:
+                with bind_tenant(A):
+                    async with AsyncSession(engine) as s, s.begin():
+                        if point == "select":
+                            await s.execute(
+                                text(f"SELECT pg_sleep(10), name FROM {env.name}")
+                            )
+                        elif point == "commit":
+                            await s.execute(text(f"INSERT INTO {env.slow} VALUES (1)"))
+                        else:
+                            await s.execute(select(env.t.c.name))
 
-        await _cancel_after(copy_context().run(request), 0.3)
-        monkeypatch.undo()
+            task = asyncio.ensure_future(copy_context().run(request))
+            try:
+                if point == "between":
+                    await asyncio.wait_for(entered_prepare.wait(), timeout=10)
+                else:
+                    await env.wait_for_pg_sleep(timeout=10)
+                assert not task.done(), f"request finished before cancel at {point}"
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
         await env.assert_no_idle_in_transaction()
         # a connection cancelled mid-transaction is never pooled again
         assert await env.assert_clean(engine) != pid
