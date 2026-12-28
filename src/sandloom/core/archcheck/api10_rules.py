@@ -168,6 +168,7 @@ SECURITY_CALLS = frozenset(
     {
         "revoke_user_tokens",
         "revoke_user_tokens_on_commit",
+        "revoke_users_tokens_on_commit",
         "block_user",
         "unblock_user",
     }
