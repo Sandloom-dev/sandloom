@@ -498,7 +498,7 @@ FINGERPRINTS: dict[str, str] = {
     "ci.yml:changes": "1777994394060a98",
     "ci.yml:backend-static": "a2683c31456434c4",
     "ci.yml:supply-chain": "f97313a67b7eacd0",
-    "ci.yml:backend-tests": "64b0a7375d6d759c",
+    "ci.yml:backend-tests": "0b1f62016f4dd9d8",
     "ci.yml:backend-coverage": "08dd2621cb73c68b",
     "ci.yml:backend-tests-isolation": "491af5bf4c05b3e2",
     "ci.yml:kernel-without-batteries": "0f599e8016196a1f",

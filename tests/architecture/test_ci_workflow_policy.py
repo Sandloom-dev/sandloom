@@ -141,7 +141,12 @@ def test_serial_gate_only_omits_probes_still_covered_by_the_full_matrix(runner):
     )
     assert "subprocess_probe" not in parallel
     full = runner._expand_matrix(jobs["backend-tests"], full_validation=True)
-    assert {r["python"] for r in full if r["slow"]} == {"3.11", "3.12"}
+    # Slow multi-process suites (including subprocess_probe + slow tests and
+    # pg_dump) run once in the dedicated parallel py3.12-slow leg, decoupled
+    # from py3.11 and the fast coverage shards.
+    assert [(r["python"], r.get("slow_only", False)) for r in full if r["slow"]] == [
+        ("3.12", True)
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -198,11 +203,19 @@ def test_pr_matrix_is_one_fast_312_and_full_matrix_retains_compatibility(runner)
     )
     full = runner._expand_matrix(job, full_validation=True)
     assert {row["python"] for row in full} == {"3.11", "3.12", "3.13", "3.14"}
-    assert {row["python"] for row in full if row["slow"]} == {"3.11", "3.12"}
-    assert [row["python"] for row in full if row["coverage"]] == ["3.12", "3.12"]
+    assert [
+        (row["python"], row.get("slow_only", False), row["ledger"])
+        for row in full
+        if row["slow"]
+    ] == [("3.12", True, "py3.12-slow")]
+    assert [row["python"] for row in full if row["coverage"]] == [
+        "3.12",
+        "3.12",
+        "3.12",
+    ]
     for python, expected_parts in (
         ("3.11", ["1/2", "2/2"]),
-        ("3.12", ["1/2", "2/2"]),
+        ("3.12", ["1/2", "2/2", "1/1"]),
         ("3.14", ["1/2", "2/2"]),
     ):
         assert [r["part"] for r in full if r["python"] == python] == expected_parts
