@@ -60,9 +60,12 @@ def _parse_ip(raw: str) -> _IPAddress | None:
     elif value.count(":") == 1 and "." in value:  # "203.0.113.7:51234"
         value = value.split(":", 1)[0]
     try:
-        return ipaddress.ip_address(value)
+        addr = ipaddress.ip_address(value)
     except ValueError:
         return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
 
 
 def is_trusted_proxy(ip: str, cidrs: list[str] | tuple[str, ...]) -> bool:
@@ -70,7 +73,23 @@ def is_trusted_proxy(ip: str, cidrs: list[str] | tuple[str, ...]) -> bool:
     addr = _parse_ip(ip)
     if addr is None:
         return False
-    return any(addr in net for net in _parse_networks(tuple(cidrs)))
+    mapped = (
+        ipaddress.IPv6Address(f"::ffff:{addr}")
+        if isinstance(addr, ipaddress.IPv4Address)
+        else None
+    )
+    for net in _parse_networks(tuple(cidrs)):
+        if addr in net:
+            return True
+        if (
+            mapped is not None
+            and isinstance(net, ipaddress.IPv6Network)
+            and net.prefixlen >= 96
+            and net.network_address.ipv4_mapped is not None
+            and mapped in net
+        ):
+            return True
+    return False
 
 
 def client_ip_from_parts(
@@ -102,7 +121,8 @@ def client_ip_from_parts(
             )
         if is_prod:
             return peer_ip
-        return hops[-1]
+        addr = _parse_ip(hops[-1])
+        return str(addr) if addr is not None else peer_ip
     if not is_trusted_proxy(peer_ip, trusted_proxy_ips):
         # Direct client (not via a trusted proxy): its headers are untrusted.
         return peer_ip
@@ -110,10 +130,10 @@ def client_ip_from_parts(
         if is_trusted_proxy(hop, trusted_proxy_ips):
             continue
         addr = _parse_ip(hop)
-        return str(addr) if addr is not None else hop
+        return str(addr) if addr is not None else peer_ip
     # Every hop is a trusted proxy: the leftmost is the closest we can get.
     addr = _parse_ip(hops[0])
-    return str(addr) if addr is not None else hops[0]
+    return str(addr) if addr is not None else peer_ip
 
 
 def get_client_ip(request: Any, *, config: Any | None = None) -> str:

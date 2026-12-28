@@ -211,7 +211,11 @@ async def ensure_token_not_revoked(request: Any, claims: dict[str, Any]) -> None
     """
     memo = _request_memo(request)
     memo_key = (claims.get("sub"), claims.get("jti"), claims.get("iat"))
-    outcome = memo.get(memo_key) if memo is not None else None
+    try:
+        outcome = memo.get(memo_key) if memo is not None else None
+    except TypeError:
+        memo = None
+        outcome = None
     if outcome is None:
         started = time.perf_counter()
         try:
