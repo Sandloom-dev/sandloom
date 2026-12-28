@@ -344,8 +344,8 @@ jobs:
 
   backend-static:
     # Lint / format / types / architecture: runs in parallel with the test
-    # matrix (it used to be serialized in front of the suite). Its one service
-    # is the PostgreSQL server the architecture tests' xdist workers need.
+    # matrix (it used to be serialized in front of the suite). No service is
+    # needed: the architecture tests run on SQLite via SANDLOOM_TEST_DATABASE_URL.
     needs: changes
     if: ${{ (needs.changes.outputs.backend == 'true' || needs.changes.outputs.typecheck == 'true') && !contains(fromJSON(inputs.reused_jobs || '[]'), 'backend-static') }}
     runs-on: ubuntu-latest
@@ -353,29 +353,12 @@ jobs:
     defaults:
       run:
         working-directory: .
-    services:
-      # The architecture tests run on 4 xdist workers (`-n 4`): each worker's
-      # conftest creates its own test database (sandloom_test_gwN) on the
-      # server .env.test names, and a worker cannot start without one. The
-      # tests themselves do not use it; without the service the workers
-      # crash at collection.
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: sandloom_test
-          POSTGRES_USER: test_user
-          POSTGRES_PASSWORD: test_password
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U test_user"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
     env:
-      # Importing the package instantiates Settings at module load, so the
-      # architecture-test collection needs a valid (dummy) settings env.
-      DATABASE_URL: postgresql+asyncpg://ci:ci@127.0.0.1:5433/ci
+      # Importing the package instantiates Settings at module load, and xdist
+      # workers read SANDLOOM_TEST_DATABASE_URL ahead of .env.test (so no
+      # PostgreSQL service is contacted).
+      DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/arch-static/sandloom_test.db
+      SANDLOOM_TEST_DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/arch-static/sandloom_test.db
       JWT_SECRET: ci-architecture-tests-not-a-real-secret
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -423,10 +406,6 @@ jobs:
         run: uv run mypy src/ tools/ .claude/hooks/
 
       - name: Architecture tests
-        env:
-          # The service's own credentials (the job-level dummy URL names a role
-          # the server does not have): the workers create their databases here.
-          DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
         run: >-
           uv run pytest tests/architecture/ -q --no-cov -p no:cacheprovider -n 4 --dist worksteal --durations=25
           --deselect tests/architecture/test_docs_generated.py::test_the_docs_generator_output_is_current
@@ -1106,6 +1085,14 @@ jobs:
           uv run --no-sync ruff check --no-fix packages/sandloom-redis
           uv run --no-sync ruff format --check packages/sandloom-redis
 
+      - name: Restore mypy cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-redis-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml', 'packages/sandloom-redis/pyproject.toml') }}-${{ github.sha }}
+          restore-keys: |
+            mypy-redis-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml', 'packages/sandloom-redis/pyproject.toml') }}-
+
       - name: Driver package types
         run: uv run --no-sync mypy packages/sandloom-redis/src
 
@@ -1118,7 +1105,7 @@ jobs:
 
       - name: Driver tests, their conformance kits and the kernel's tests over the driver
         run: >-
-          uv run --no-sync pytest -q -n 2 --dist loadfile
+          uv run --no-sync pytest -q -n 4 --dist loadfile --durations=25
           -p sandloom.core.testing.skip_ledger --sandloom-skip-ledger-lane=redis
           --sandloom-skip-ledger=skip-ledger/redis.json
           packages/sandloom-redis/tests
@@ -1151,22 +1138,9 @@ jobs:
     defaults:
       run:
         working-directory: .
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: sandloom_test
-          POSTGRES_USER: test_user
-          POSTGRES_PASSWORD: test_password
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U test_user"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
     env:
-      DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5433/sandloom_test
+      DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/celery-drivers/sandloom_test.db
+      SANDLOOM_TEST_DATABASE_URL: sqlite+aiosqlite:///${{ runner.temp }}/celery-drivers/sandloom_test.db
       JWT_SECRET: ci-celery-drivers-not-a-real-secret
       SANDLOOM_TEST_OWNER: ci-celery-drivers
       SANDLOOM_CELERY_REQUIRED: "1"
@@ -1208,6 +1182,14 @@ jobs:
           uv run --no-sync ruff check --no-fix packages/sandloom-celery
           uv run --no-sync ruff format --check packages/sandloom-celery
 
+      - name: Restore mypy cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-celery-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml', 'packages/sandloom-celery/pyproject.toml') }}-${{ github.sha }}
+          restore-keys: |
+            mypy-celery-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml', 'packages/sandloom-celery/pyproject.toml') }}-
+
       - name: Driver package types
         run: uv run --no-sync mypy packages/sandloom-celery/src
 
@@ -1229,7 +1211,7 @@ jobs:
 
       - name: Driver tests and the conformance kit against a real broker
         run: >-
-          uv run --no-sync pytest -q -n 2 --dist loadfile
+          uv run --no-sync pytest -q -n 4 --dist loadfile --durations=25
           -p sandloom.core.testing.skip_ledger --sandloom-skip-ledger-lane=celery
           --sandloom-skip-ledger=skip-ledger/celery.json
           packages/sandloom-celery/tests
@@ -1337,16 +1319,46 @@ jobs:
         # framework from this commit; keys are prefixed with the example's
         # directory (--sandloom-skip-ledger-base). Run when the examples job
         # runs: its PostgreSQL ledgers are this one's other lane.
+        # Two examples run at a time (2 x -n 2 = 4 workers) on disjoint Redis
+        # DB ranges (80+/160+, away from quickstart_check's --redis-db-base 4).
         if: ${{ !cancelled() && needs.changes.outputs.examples == 'true' && !contains(fromJSON(inputs.reused_jobs || '[]'), 'examples') }}
         run: |
-          for app in linkly helpdesk projecthub academy oidc-identity tutorial; do
+          set -euo pipefail
+          log_dir="${{ runner.temp }}/example-sqlite-logs"
+          mkdir -p "$log_dir"
+          run_example() {
+            local app="$1" cache_db="$2" broker_db="$3"
             (cd "examples/$app" && \
+              SANDLOOM_TEST_OWNER="ci-second-db-example-$app" \
               SANDLOOM_TEST_DATABASE_URL="sqlite+aiosqlite:///${{ runner.temp }}/sandloom-sqlite/${app}_test.db" \
+              SANDLOOM_TEST_CACHE_URL="redis://127.0.0.1:6380/${cache_db}" \
+              SANDLOOM_TEST_BROKER_URL="redis://127.0.0.1:6380/${broker_db}" \
               "${{ github.workspace }}/.venv/bin/python" -m pytest -q -n 2 -p no:cacheprovider \
                 -p sandloom.core.testing.skip_ledger --sandloom-skip-ledger-lane=sqlite \
                 --sandloom-skip-ledger="${{ github.workspace }}/skip-ledger/sqlite-example-$app.json" \
-                --sandloom-skip-ledger-base="${{ github.workspace }}")
-          done
+                --sandloom-skip-ledger-base="${{ github.workspace }}") \
+              > "$log_dir/$app.log" 2>&1
+          }
+          run_pair() {
+            local a="$1" b="$2"
+            local pid_a pid_b rc=0
+            run_example "$a" 81 80 &
+            pid_a=$!
+            run_example "$b" 161 160 &
+            pid_b=$!
+            wait "$pid_a" || rc=1
+            wait "$pid_b" || rc=1
+            echo "=== examples/$a ==="
+            cat "$log_dir/$a.log"
+            echo "=== examples/$b ==="
+            cat "$log_dir/$b.log"
+            return "$rc"
+          }
+          overall_rc=0
+          run_pair helpdesk projecthub || overall_rc=1
+          run_pair academy oidc-identity || overall_rc=1
+          run_pair linkly tutorial || overall_rc=1
+          exit "$overall_rc"
 
       - name: A generated application on SQLite (sandloom new, serve, its own gate)
         if: ${{ !cancelled() }}

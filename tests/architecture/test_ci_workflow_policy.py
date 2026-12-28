@@ -888,21 +888,17 @@ def test_every_kernel_directory_is_in_the_admin_filter_or_named_as_left_out():
 
 
 def test_architecture_tests_of_backend_static_run_on_four_workers_with_a_server():
-    """Each xdist worker's conftest creates its own test database: without the
-    PostgreSQL service the workers crash at collection (the service is not
-    for the tests, which keep their own checks)."""
+    """The architecture tests run on 4 xdist workers against SQLite: no
+    PostgreSQL service is needed, and SANDLOOM_TEST_DATABASE_URL overrides
+    .env.test so workers never connect to PostgreSQL at collection."""
     job = workflow("ci.yml")["jobs"]["backend-static"]
     step = next(s for s in job["steps"] if "tests/architecture" in s.get("run", ""))
     assert "-n 4 --dist worksteal " in step["run"]
-    service = job["services"]["postgres"]
-    assert service["ports"] == ["5433:5432"]
-    # The workers connect with the step's DATABASE_URL, not the job's dummy one
-    # (a role the server lacks: every worker crashed on the first PR run).
-    env = service["env"]
-    assert step["env"]["DATABASE_URL"] == (
-        f"postgresql+asyncpg://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}"
-        f"@127.0.0.1:5433/{env['POSTGRES_DB']}"
-    )
+    assert "postgres" not in job.get("services", {})
+    expected_url = "sqlite+aiosqlite:///${{ runner.temp }}/arch-static/sandloom_test.db"
+    assert job["env"]["DATABASE_URL"] == expected_url
+    assert job["env"]["SANDLOOM_TEST_DATABASE_URL"] == expected_url
+    assert "DATABASE_URL" not in step.get("env", {})
 
 
 def test_packages_workflow_keeps_only_the_wheel_matrix_of_module_subsets():
