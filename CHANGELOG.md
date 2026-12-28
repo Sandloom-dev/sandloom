@@ -13,6 +13,27 @@ website renders this same changelog.
 
 ## [Unreleased]
 
+## [0.7.0a21] — 2026-12-28
+
+### Added
+
+- **Batched token revocation** (PR #423). Added optional `get_many` and `set_subject_states` methods on `AtomicStoreProvider` (Redis `MGET` + `EVALSHA` pipeline; database sorted-key `FOR UPDATE` + batched upsert) and `revoke_users_tokens_on_commit`, preserving fail-closed `require_immediate=True` (`503` rollback on failure) and durable outbox rows. Adopted in `role_service.revoke_permission_from_role` and `organization_service.soft_delete`.
+- **Admin batch user lookup and billing attention summary** (PR #423). Added `GET /api/v1/users?ids=...` (cap 100, strict `Role(Roles.ADMIN)` authz, no `COUNT(*)`) and `GET /api/v1/platform/billing/attention-summary` (`require_platform_admin`, bounded `LIMIT 101` subqueries), with admin console adoption and rolling-deploy fallbacks.
+- **Single-serialization event publishing and stream info reuse** (PR #423). Added optional `publish_encoded` and `publish_many_encoded` on `EventTransport` / `EventTransportProvider` (using `meteorjson.Fragment` to eliminate double serialization) and optional `group_info` on `oldest_unacked_age_seconds` to skip duplicate `XINFO GROUPS` calls on non-idle streams.
+- **Fast test lane and template DB harness** (PR #419, PR #420, PR #421). Added `sandloom test --fast` with `fast_guard.py` (enforced in CI `backend-static`), `sandloom.core.testing.template_db` (adopted in `test_split_conformance.py` and `test_backup_pg_dump_roundtrip.py`), and `.github/workflows/nightly-tests.yml`.
+
+### Changed
+
+- **Database migrations: saga leases and operational indexes** (PR #423). Added `core` revision `0016_saga_lease_and_indexes` (`saga_instances.claimed_until` and `claim_token` plus three partial deadline indexes, `audit_log (occurred_at, id)` plus a PostgreSQL-only `action varchar_pattern_ops` index via portable `prefix_index`, and `infra_lease (fence)`) and `billing` revision `0013_billing` (`ix_billing_psp_payment_states_updated_intent` on `billing_psp_payment_states (updated_at DESC, psp_payment_intent_id)` and partial `ix_billing_intents_open_compensations` on `billing_operation_intents (followup_at)`, created `CONCURRENTLY` on PostgreSQL and portably on SQLite). No index was added on `outbox_messages`.
+- **Lease-based saga execution** (PR #423). `SagaRuntime.advance` releases `FOR UPDATE` and the database connection before `_claim_start` / `_invoke` on non-serial-writer databases, claiming leases through `UnitOfWorkContract` and CAS-updating by `(id, expected_version, claim_token)`.
+- **Runtime and admin console performance improvements** (PR #422). Deferred heavy CLI imports and single-pass `archcheck/runner.py` indexing (`import run_tests`: `5469 ms → 170 ms`, `check_architecture.py`: `1813 ms → 997 ms`); added LRU/TTL/singleflight caches across token verification, tenant scope, remote authz facts, client IP parsing, metrics, and fingerprinting; cached probe/system DB engines, bounded `purge_terminal` with portable `skip_locked`, batched relay failure/held updates, and slimmed audit projections; pipelined Redis `XRANGE`/`XCLAIM`, added `EVALSHA` `renew_pending`, cached consumer inventory, and throttled stream lease heartbeats; streamlined logging redaction, tracing lookup, Celery JSON serialization, SMTP `SSLContext`, async filesystem storage ops, S3 zero-copy `bytes`, and atomic store LIFO pooling; moved Argon2id/IdP HTTP calls outside `FOR UPDATE` in SSO/password flows, pooled OAuth `httpx.AsyncClient`, switched token revocation to `UPDATE ... RETURNING`, and cached the admin console manifest/gzip; split admin console routes with `React.lazy` and trailing-slash `manualChunks` (`/login` initial JS `202.60 → 166.77 KiB gz`, −17.7%).
+- **Test suite and CI pipeline architecture optimizations** (PR #416, PR #417, PR #418, PR #419, PR #420, PR #421). Expanded reusable CI jobs, introduced 4-way PR shards (`backend-tests`, `kernel-without-batteries`) and `isolation` sharding with LPT duration profiles, decoupled `backend-tests (py3.12, coverage, slow)`, split `admin.yml`, dropped unused Postgres setup in static/packages lanes, cached `RepoScan` AST scans, promoted safe module-scoped DDL fixtures (verified under single-file and randomized order checks), and fixed `writing-tests` audit findings across test suites.
+
+### Security
+
+- **Classify `revoke_users_tokens_on_commit` as a security call** (PR #424). Added `"revoke_users_tokens_on_commit"` to `SECURITY_CALLS` in `src/sandloom/core/archcheck/api10_rules.py`, tagged `PermissionService.revoke_permission_from_role` with `@sensitive_effect("admin")` (removing the stale `SANDLOOM-C022` waiver), and committed the English `writing-tests` skill mirrors (`.agents/skills/writing-tests/`, `.claude/skills/writing-tests/`).
+- **Retain temporary `pip-audit` ignore for `CVE-2026-137940`** (PR #413). `pillow` `13.0.0` remains the latest version on PyPI with no upstream patch available yet; the temporary `--ignore-vuln CVE-2026-137940` in `.github/workflows/ci.yml` remains in place for this release.
+
 ## [0.7.0a20] — 2026-12-28
 
 ### Security
