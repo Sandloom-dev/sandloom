@@ -68,6 +68,7 @@ _FACADE_COUNTER: Any = None
 _FACADE_COUNTER_LOCK = threading.Lock()
 _FACADE_METRIC_NAME_LIMIT = 1024
 _FACADE_COUNTER_NAMES: set[str] = set()
+_FACADE_COUNTER_CHILDREN: dict[str, Any] = {}
 
 
 def _facade_counter() -> Any:
@@ -314,13 +315,18 @@ class CoreFacade(_ClaimsMixin, _RegistriesMixin):
             base = current if isinstance(current, (int, float)) else 0
             self._metrics[name] = base + amount
         try:
-            counter = _facade_counter()
-            with _FACADE_COUNTER_LOCK:
-                if name not in _FACADE_COUNTER_NAMES:
-                    if len(_FACADE_COUNTER_NAMES) >= _FACADE_METRIC_NAME_LIMIT:
-                        return
-                    _FACADE_COUNTER_NAMES.add(name)
-                counter.labels(name=name).inc(amount)
+            child = _FACADE_COUNTER_CHILDREN.get(name)
+            if child is None:
+                counter = _facade_counter()
+                with _FACADE_COUNTER_LOCK:
+                    child = _FACADE_COUNTER_CHILDREN.get(name)
+                    if child is None:
+                        if len(_FACADE_COUNTER_NAMES) >= _FACADE_METRIC_NAME_LIMIT:
+                            return
+                        _FACADE_COUNTER_NAMES.add(name)
+                        child = counter.labels(name=name)
+                        _FACADE_COUNTER_CHILDREN[name] = child
+            child.inc(amount)
         except Exception:  # pragma: no cover  # noqa: BLE001 - metric export is best effort
             self.logger.debug("Failed to export facade counter '%s'", name)
 

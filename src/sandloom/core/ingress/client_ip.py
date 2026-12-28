@@ -36,6 +36,12 @@ logger = logging.getLogger("sandloom.core.http.client_ip")
 
 _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_ParsedNetworks = tuple[
+    tuple[ipaddress.IPv4Network, ...],
+    tuple[ipaddress.IPv6Network, ...],
+    tuple[ipaddress.IPv6Network, ...],
+]
+_CLIENT_IP_STATE_KEY = "_sandloom_client_ip"
 
 # Guard so the "trusting XFF without an allowlist" warning is emitted once.
 _warned_no_allowlist = False
@@ -43,14 +49,23 @@ _warned_untrusted_forwarding = False
 
 
 @lru_cache(maxsize=32)
-def _parse_networks(cidrs: tuple[str, ...]) -> tuple[_IPNetwork, ...]:
-    nets: list[_IPNetwork] = []
+def _parse_networks(cidrs: tuple[str, ...]) -> _ParsedNetworks:
+    v4_nets: list[ipaddress.IPv4Network] = []
+    v6_nets: list[ipaddress.IPv6Network] = []
+    v4_mapped_v6_nets: list[ipaddress.IPv6Network] = []
     for cidr in cidrs:
         try:
-            nets.append(ipaddress.ip_network(cidr.strip(), strict=False))
+            net = ipaddress.ip_network(cidr.strip(), strict=False)
         except ValueError:  # pragma: no cover - rejected by settings validation
             logger.warning("Ignoring invalid TRUSTED_PROXY_IPS entry %r", cidr)
-    return tuple(nets)
+            continue
+        if isinstance(net, ipaddress.IPv4Network):
+            v4_nets.append(net)
+        else:
+            v6_nets.append(net)
+            if net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+                v4_mapped_v6_nets.append(net)
+    return (tuple(v4_nets), tuple(v6_nets), tuple(v4_mapped_v6_nets))
 
 
 def _parse_ip(raw: str) -> _IPAddress | None:
@@ -68,28 +83,25 @@ def _parse_ip(raw: str) -> _IPAddress | None:
     return addr
 
 
+def _addr_in_networks(addr: _IPAddress, parsed: _ParsedNetworks) -> bool:
+    v4_nets, v6_nets, v4_mapped_v6_nets = parsed
+    if isinstance(addr, ipaddress.IPv4Address):
+        if any(addr in net for net in v4_nets):
+            return True
+        if not v4_mapped_v6_nets:
+            return False
+        mapped = ipaddress.IPv6Address(f"::ffff:{addr}")
+        return any(mapped in net for net in v4_mapped_v6_nets)
+    return any(addr in net for net in v6_nets)
+
+
 def is_trusted_proxy(ip: str, cidrs: list[str] | tuple[str, ...]) -> bool:
     """True if ``ip`` falls within any of the trusted-proxy ``cidrs``."""
     addr = _parse_ip(ip)
     if addr is None:
         return False
-    mapped = (
-        ipaddress.IPv6Address(f"::ffff:{addr}")
-        if isinstance(addr, ipaddress.IPv4Address)
-        else None
-    )
-    for net in _parse_networks(tuple(cidrs)):
-        if addr in net:
-            return True
-        if (
-            mapped is not None
-            and isinstance(net, ipaddress.IPv6Network)
-            and net.prefixlen >= 96
-            and net.network_address.ipv4_mapped is not None
-            and mapped in net
-        ):
-            return True
-    return False
+    cidr_tuple = cidrs if isinstance(cidrs, tuple) else tuple(cidrs)
+    return _addr_in_networks(addr, _parse_networks(cidr_tuple))
 
 
 def client_ip_from_parts(
@@ -123,14 +135,23 @@ def client_ip_from_parts(
             return peer_ip
         addr = _parse_ip(hops[-1])
         return str(addr) if addr is not None else peer_ip
-    if not is_trusted_proxy(peer_ip, trusted_proxy_ips):
+    cidr_tuple = (
+        trusted_proxy_ips
+        if isinstance(trusted_proxy_ips, tuple)
+        else tuple(trusted_proxy_ips)
+    )
+    parsed_nets = _parse_networks(cidr_tuple)
+    peer_addr = _parse_ip(peer_ip)
+    if peer_addr is None or not _addr_in_networks(peer_addr, parsed_nets):
         # Direct client (not via a trusted proxy): its headers are untrusted.
         return peer_ip
     for hop in reversed(hops):
-        if is_trusted_proxy(hop, trusted_proxy_ips):
+        hop_addr = _parse_ip(hop)
+        if hop_addr is None:
+            return peer_ip
+        if _addr_in_networks(hop_addr, parsed_nets):
             continue
-        addr = _parse_ip(hop)
-        return str(addr) if addr is not None else peer_ip
+        return str(hop_addr)
     # Every hop is a trusted proxy: the leftmost is the closest we can get.
     addr = _parse_ip(hops[0])
     return str(addr) if addr is not None else peer_ip
@@ -144,6 +165,15 @@ def get_client_ip(request: Any, *, config: Any | None = None) -> str:
     object (defaults to the process settings).
     """
     global _warned_untrusted_forwarding
+    state: dict[str, Any] | None = None
+    if config is None:
+        scope = getattr(request, "scope", None)
+        raw_state = scope.get("state") if isinstance(scope, dict) else None
+        if isinstance(raw_state, dict):
+            state = raw_state
+            cached = state.get(_CLIENT_IP_STATE_KEY)
+            if isinstance(cached, str):
+                return cached
     cfg = config if config is not None else settings
     client = getattr(request, "client", None)
     peer = getattr(client, "host", None) if client is not None else None
@@ -158,7 +188,8 @@ def get_client_ip(request: Any, *, config: Any | None = None) -> str:
             if callable(getlist)
             else headers.get("x-forwarded-for")
         )
-    if forwarded and not getattr(cfg, "trust_proxy_headers", False):
+    trust_proxy_headers = bool(getattr(cfg, "trust_proxy_headers", False))
+    if forwarded and not trust_proxy_headers:
         # Every occurrence counts (the warning is once): a sustained rate means
         # a proxy sits in front while client-IP policies key on its address.
         http_untrusted_forwarded_headers_total.inc()
@@ -169,13 +200,20 @@ def get_client_ip(request: Any, *, config: Any | None = None) -> str:
                 "using the direct peer for client-IP policies. Configure "
                 "TRUSTED_PROXY_IPS and opt in if a trusted proxy is intended."
             )
-    return client_ip_from_parts(
+    raw_trusted = getattr(cfg, "trusted_proxy_ips", ()) or ()
+    trusted_proxy_ips = (
+        raw_trusted if isinstance(raw_trusted, (tuple, list)) else tuple(raw_trusted)
+    )
+    resolved = client_ip_from_parts(
         peer,
         forwarded,
-        trust_proxy_headers=bool(getattr(cfg, "trust_proxy_headers", False)),
-        trusted_proxy_ips=list(getattr(cfg, "trusted_proxy_ips", []) or []),
+        trust_proxy_headers=trust_proxy_headers,
+        trusted_proxy_ips=trusted_proxy_ips,
         is_prod=bool(getattr(cfg, "is_prod", False)),
     )
+    if state is not None:
+        state[_CLIENT_IP_STATE_KEY] = resolved
+    return resolved
 
 
 __all__ = ["get_client_ip", "client_ip_from_parts", "is_trusted_proxy"]
