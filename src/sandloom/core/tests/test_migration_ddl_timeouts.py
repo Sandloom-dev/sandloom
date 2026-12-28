@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import textwrap
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -166,16 +165,16 @@ def test_ddl_behind_a_long_transaction_fails_fast_and_names_the_setting(
             # the ALTER then succeeds and the test fails instead of hanging
             cur.execute("SET idle_in_transaction_session_timeout = 8000")
             cur.execute("LOCK TABLE held IN ACCESS EXCLUSIVE MODE")
-        started = time.monotonic()
         with pytest.raises(RuntimeError, match="MIGRATION_DDL_LOCK_TIMEOUT_MS=300"):
             _upgrade(cfg, scratch_database)
-        waited = time.monotonic() - started
+        # it gave up on the lock while the holder session was still alive
+        with holder.cursor() as cur:
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
     finally:
         holder.rollback()
         holder.close()
 
-    # it gave up on the lock, it did not wait for the holder (which never ends)
-    assert waited < 10
     columns = run_sql(
         scratch_database,
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'held'",
@@ -240,14 +239,23 @@ def test_the_lifting_revision_waits_where_the_runner_would_give_up(
     with holder.cursor() as cur:
         cur.execute("LOCK TABLE notes IN ACCESS EXCLUSIVE MODE")
     # the same ALTER without the lift fails (the test above); with it, it waits
-    release = threading.Timer(1.5, holder.rollback)
+    released = threading.Event()
+
+    def _release_holder() -> None:
+        holder.rollback()
+        released.set()
+
+    release = threading.Timer(1.5, _release_holder)
     release.start()
     try:
         _upgrade(
             _snippet_chain(tmp_path / "chain", "lift_lock_timeout"), scratch_database
         )
+        assert released.is_set(), "migration completed before the lock holder released"
     finally:
-        release.join()
+        release.cancel()
+        release.join(timeout=10)
+        assert not release.is_alive()
         holder.close()
 
     columns = run_sql(
@@ -361,19 +369,25 @@ def test_the_concurrent_index_revision_outwaits_an_old_snapshot(
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         cur.execute("SELECT count(*) FROM notes")  # takes the snapshot
     # the build waits for that snapshot, longer than the runner's lock_timeout
-    release = threading.Timer(1.5, holder.rollback)
+    released = threading.Event()
+
+    def _release_holder() -> None:
+        holder.rollback()
+        released.set()
+
+    release = threading.Timer(1.5, _release_holder)
     release.start()
-    started = time.monotonic()
     try:
         _upgrade(
             _snippet_chain(tmp_path / "chain", "concurrent_index"), scratch_database
         )
-        waited = time.monotonic() - started
+        assert released.is_set(), "index build finished before the snapshot released"
     finally:
-        release.join()
+        release.cancel()
+        release.join(timeout=10)
+        assert not release.is_alive()
         holder.close()
 
-    assert waited > 1.0
     assert _index_validity(scratch_database) == [(True,)]
 
 

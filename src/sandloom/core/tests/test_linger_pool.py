@@ -85,6 +85,26 @@ def _pool(cls: type[AsyncAdaptedQueuePool], creator: _Creator, **kw: Any) -> Any
     )
 
 
+async def _wait_for_waiters(pool: LingeringQueuePool, count: int) -> None:
+    """Yield until ``count`` contended checkouts are parked in ``pool._waiters``."""
+    for _ in range(100):
+        if pool.checkout_waiters() >= count:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"expected {count} waiters, saw {pool.checkout_waiters()}")
+
+
+async def _wait_for_requeue(
+    pool: LingeringQueuePool, prev_fut: asyncio.Future[Any]
+) -> None:
+    """Yield until a barged waiter has re-queued on a fresh future."""
+    for _ in range(100):
+        if pool._waiters and pool._waiters[0].fut is not prev_fut:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("barged waiter never re-queued on a fresh future")
+
+
 def _wave(pool: Any, n: int = TOTAL) -> None:
     """``n`` concurrent checkouts, then all returned (a load burst)."""
     held = [pool.connect() for _ in range(n)]
@@ -294,7 +314,7 @@ async def test_a_waiter_still_gets_the_connection_released_to_it(
     )
     held = await greenlet_spawn(lambda: [pool.connect() for _ in range(TOTAL)])
     waiter = asyncio.ensure_future(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
     assert not waiter.done()
     last = held.pop()
     released = last.dbapi_connection
@@ -337,7 +357,7 @@ async def test_new_arrival_cannot_overtake_a_blocked_checkout(fast_get: bool) ->
         await greenlet_spawn(conn.close)
 
     waiting = asyncio.create_task(checkout("waiting"))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
     assert not waiting.done()
     await greenlet_spawn(held.close)
     await checkout("new")
@@ -347,20 +367,34 @@ async def test_new_arrival_cannot_overtake_a_blocked_checkout(fast_get: bool) ->
     pool.dispose()
 
 
-async def test_contended_checkouts_keep_one_timeout_and_survive_cancellation() -> None:
-    # Margins are wide for loaded CI: the waiter must fail within ONE pool
-    # timeout (0.2 s) plus slack, well before a second full timeout (0.4 s).
+async def test_contended_checkouts_keep_one_timeout_and_survive_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Spy on deadline timers so we verify no second timeout is armed after
+    # cancellation without relying on a tight wall-clock race.
+    loop = asyncio.get_running_loop()
+    real_call_at = loop.call_at
+    expire_timers = 0
+
+    def spy_call_at(when: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal expire_timers
+        if callback is linger_pool._expire:
+            expire_timers += 1
+        return real_call_at(when, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_at", spy_call_at)
     pool = LingeringQueuePool(_Creator(), pool_size=1, max_overflow=0, timeout=0.2)
     held = await greenlet_spawn(pool.connect)
     first = asyncio.create_task(greenlet_spawn(pool.connect))
     second = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 2)
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
     # Includes time spent queued at the fair gate, not a second full timeout.
     with pytest.raises(exc.TimeoutError, match="connection timed out"):
-        await asyncio.wait_for(second, 0.35)
+        await asyncio.wait_for(second, 5.0)
+    assert expire_timers == 2
     assert not pool._waiters
     await greenlet_spawn(held.close)
     recovered = await greenlet_spawn(pool.connect)
@@ -463,7 +497,7 @@ async def test_released_connections_serve_every_waiter_in_one_iteration() -> Non
         return conn
 
     waiters = [asyncio.create_task(checkout(n)) for n in range(size)]
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, size)
     assert not any(w.done() for w in waiters)
 
     def _release_all() -> None:
@@ -487,7 +521,7 @@ async def test_a_waiter_cancelled_after_its_handoff_passes_the_connection_on() -
     held = await greenlet_spawn(pool.connect)
     first = asyncio.create_task(greenlet_spawn(pool.connect))
     second = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 2)
     await greenlet_spawn(held.close)  # reserved for `first` ...
     first.cancel()  # ... which is cancelled before it resumes
     with pytest.raises(asyncio.CancelledError):
@@ -507,7 +541,7 @@ async def test_room_for_a_connection_wakes_the_oldest_waiter() -> None:
     pool = LingeringQueuePool(creator, pool_size=1, max_overflow=0, timeout=5)
     held = await greenlet_spawn(pool.connect)
     waiter = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
     assert not waiter.done()
     pool.dispose()  # forgets the checked-out connection: room for one
     fresh = await asyncio.wait_for(waiter, 1)
@@ -526,7 +560,7 @@ async def test_a_failed_connect_releases_the_reserved_slot() -> None:
     pool = LingeringQueuePool(creator, pool_size=1, max_overflow=0, timeout=5)
     held = await greenlet_spawn(pool.connect)
     waiter = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
 
     def down() -> _FakeConn:
         raise _Down
@@ -547,7 +581,7 @@ async def test_checkout_waiters_counts_contended_checkouts() -> None:
     held = await greenlet_spawn(pool.connect)
     assert pool.checkout_waiters() == 0
     waiting = [asyncio.create_task(greenlet_spawn(pool.connect)) for _ in range(2)]
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 2)
     assert pool.checkout_waiters() == 2
     await greenlet_spawn(held.close)
     first = await waiting[0]
@@ -587,7 +621,7 @@ async def test_a_newcomer_may_barge_under_the_bound(clock: _Clock) -> None:
         return conn
 
     waiting = asyncio.create_task(checkout("waiting"))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
     assert pool.checkout_waiters() == 1
     clock.now += 0.01  # 10 ms < the 50 ms bound
 
@@ -627,7 +661,7 @@ async def test_a_waiter_past_the_bound_is_served_before_a_barging_newcomer(
         await greenlet_spawn(conn.close)
 
     waiting = asyncio.create_task(checkout("waiting"))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
     clock.now += 0.051  # past the 50 ms bound
     await greenlet_spawn(held.close)
     assert pool.checkedin() == 0  # reserved, not in the idle queue
@@ -654,17 +688,18 @@ async def test_a_barged_waiter_crossing_the_bound_is_served_next(
         return conn
 
     old = asyncio.create_task(checkout("old"))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
+    prev_fut = pool._waiters[0].fut
 
     def _release_then_take() -> Any:
         held.close()
         return pool.connect()  # barges under the bound
 
     barger = await greenlet_spawn(_release_then_take)
-    await asyncio.sleep(0.01)  # `old` resumed, found nothing, re-queued
+    await _wait_for_requeue(pool, prev_fut)  # `old` resumed, found nothing, re-queued
     clock.now += 0.02
     young = asyncio.create_task(checkout("young"))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 2)
     clock.now += 0.04  # old: 60 ms (past the bound), young: 40 ms
     assert pool.checkout_waiters() == 2
 
@@ -690,7 +725,7 @@ async def test_a_cancelled_woken_waiter_passes_its_wake_up_on(clock: _Clock) -> 
     held = await greenlet_spawn(pool.connect)
     first = asyncio.create_task(greenlet_spawn(pool.connect))
     second = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 2)
     await greenlet_spawn(held.close)  # wakes `first`, connection queued
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -702,24 +737,39 @@ async def test_a_cancelled_woken_waiter_passes_its_wake_up_on(clock: _Clock) -> 
     pool.dispose()
 
 
-async def test_barging_keeps_one_timeout(clock: _Clock) -> None:
+async def test_barging_keeps_one_timeout(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Losing wake-ups to newcomers never restarts the pool timeout."""
+    loop = asyncio.get_running_loop()
+    real_call_at = loop.call_at
+    expire_timers = 0
+
+    def spy_call_at(when: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal expire_timers
+        if callback is linger_pool._expire:
+            expire_timers += 1
+        return real_call_at(when, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_at", spy_call_at)
     pool = LingeringQueuePool(
         _Creator(), pool_size=1, max_overflow=0, timeout=0.2, fair_barge_ms=1e6
     )
     held = await greenlet_spawn(pool.connect)
     waiting = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
 
     def _release_then_take(conn: Any) -> Any:
         conn.close()
         return pool.connect()
 
     for _ in range(3):  # three wake-ups, each lost to a newcomer
+        prev_fut = pool._waiters[0].fut
         held = await greenlet_spawn(_release_then_take, held)
-        await asyncio.sleep(0.03)
+        await _wait_for_requeue(pool, prev_fut)
     with pytest.raises(exc.TimeoutError, match="connection timed out"):
-        await asyncio.wait_for(waiting, 0.35)
+        await asyncio.wait_for(waiting, 5.0)
+    assert expire_timers == 1
     assert not pool._waiters
     await greenlet_spawn(held.close)
     assert pool.checkedout() == 0
@@ -730,7 +780,7 @@ async def test_zero_bound_is_the_strict_handoff(clock: _Clock) -> None:
     pool = _barging_pool(bound_ms=0)
     held = await greenlet_spawn(pool.connect)
     waiting = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
     await greenlet_spawn(held.close)
     assert pool.checkedin() == 0  # reserved at once
     conn = await asyncio.wait_for(waiting, 1)
@@ -748,7 +798,7 @@ async def test_barging_allocates_no_future_or_timer(
     pool = _barging_pool()
     held = await greenlet_spawn(pool.connect)
     waiting = asyncio.create_task(greenlet_spawn(pool.connect))
-    await asyncio.sleep(0.01)
+    await _wait_for_waiters(pool, 1)
 
     def _no_loop() -> Any:
         raise AssertionError("the uncontended path touched the event loop")

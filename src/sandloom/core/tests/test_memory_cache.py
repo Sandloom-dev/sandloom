@@ -83,13 +83,19 @@ async def test_the_memory_driver_declares_what_it_is() -> None:
     assert identity == await _memory().isolation_identity()
 
 
-async def test_the_memory_driver_expires_a_key_in_real_time() -> None:
+async def test_the_memory_driver_expires_a_key_in_real_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     provider = MemoryCacheProvider.from_config(
         InstanceConfig("cache", "default", "memory", {})
     )
+    assert provider.clock() == 100.0
     await provider.set("k", "v", ttl_seconds=1)
+    now = 100.999
     assert await provider.get("k") == "v"
-    time.sleep(1.1)
+    now = 101.0
     assert await provider.get("k") is None
 
 

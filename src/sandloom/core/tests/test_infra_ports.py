@@ -42,6 +42,7 @@ print(json.dumps([after_import, after_register, after_select, ports_loaded]))
 """
 
 
+@pytest.mark.subprocess_probe
 def test_no_driver_module_is_imported_until_an_instance_selects_it() -> None:
     out = subprocess.run(
         [sys.executable, "-c", _PROBE],

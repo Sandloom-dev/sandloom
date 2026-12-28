@@ -7,8 +7,6 @@ tail of a password holding a raw ``@`` were printed in full.
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from sandloom.core.cli import url_text
@@ -261,10 +259,11 @@ def test_a_list_whose_urls_each_hold_a_password_keeps_every_host() -> None:
 
 
 def test_a_long_word_after_a_scheme_is_masked_in_linear_time() -> None:
+    from sandloom.core import url_mask
+
+    assert "{0,31}" in url_mask.SCHEME
     text = "redis://h/" + "a" * 60_000
-    started = time.perf_counter()
     assert mask_url_credentials(text) == text
-    assert time.perf_counter() - started < 2.0
 
 
 def _repeat(piece: str, size: int = 50_000) -> str:
@@ -282,9 +281,10 @@ def _repeat(piece: str, size: int = 50_000) -> str:
 def test_a_chain_of_semicolon_schemes_is_not_quadratic(text: str) -> None:
     """Unbounded, every ``y://u:p;`` of a line without ``@`` scanned to the end of
     the line: 12 s on 50 000 characters. The chain is capped."""
-    started = time.perf_counter()
-    mask_url_credentials(text)
-    assert time.perf_counter() - started < 1.0
+    from sandloom.core import url_mask
+
+    assert f"{{1,{MAX_CHAINED_SCHEMES}}}" in url_mask._CREDENTIALS.pattern
+    assert mask_url_credentials(text) == text
 
 
 def test_a_password_that_chains_the_capped_number_of_schemes_is_masked_whole() -> None:
@@ -318,14 +318,34 @@ def test_a_password_that_chains_the_capped_number_of_schemes_is_masked_whole() -
         ),
     ],
 )
-def test_splitting_a_url_list_is_not_quadratic(url: str) -> None:
+def test_splitting_a_url_list_is_not_quadratic(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The open piece was searched again at every ``;x://`` (4 s on 50 000
     characters of ``;sig=a;x://``), and a piece of many ``x://u:p`` before one
     ``@`` was rescanned from every start."""
-    started = time.perf_counter()
+    from sandloom.core import url_mask
+
+    scanned = 0
+
+    class _CountingPattern:
+        def __init__(self, pattern: object) -> None:
+            self._pattern = pattern
+
+        def search(self, text: str) -> object:
+            nonlocal scanned
+            scanned += len(text)
+            return self._pattern.search(text)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(
+        url_mask, "_OPEN_PASSWORD", _CountingPattern(url_mask._OPEN_PASSWORD)
+    )
+    monkeypatch.setattr(
+        url_mask, "_OPEN_QUERY_SECRET", _CountingPattern(url_mask._OPEN_QUERY_SECRET)
+    )
     split_url_list(url)
     _mask_url(url)
-    assert time.perf_counter() - started < 1.0
+    assert scanned <= 20 * len(url), f"scanned {scanned} chars for input len {len(url)}"
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 import types
 from itertools import permutations
 from typing import Any
@@ -276,23 +275,37 @@ def test_migration_lock_serialises_concurrent_runs() -> None:
 
         # A second runner waits for the first to finish.
         order: list[str] = []
+        acquired = threading.Event()
         release = threading.Event()
+        errors: list[BaseException] = []
 
         def first() -> None:
-            with migration_lock([url]):
-                order.append("first-acquired")
-                release.wait(5)
-                order.append("first-released")
+            try:
+                with migration_lock([url]):
+                    order.append("first-acquired")
+                    acquired.set()
+                    release.wait(10)
+                    order.append("first-released")
+            except Exception as exc:  # noqa: BLE001  # pragma: no cover - surfaced below
+                errors.append(exc)
+                acquired.set()
 
         t = threading.Thread(target=first)
-        t.start()
-        while "first-acquired" not in order:
-            time.sleep(0.01)
         timer = threading.Timer(0.3, release.set)
-        timer.start()
-        with migration_lock([url]):
-            order.append("second-acquired")
-        t.join()
+        t.start()
+        try:
+            assert acquired.wait(10), "first runner never acquired the migration lock"
+            timer.start()
+            with migration_lock([url]):
+                order.append("second-acquired")
+        finally:
+            timer.cancel()
+            timer.join(timeout=10)
+            release.set()
+            t.join(timeout=10)
+            assert not timer.is_alive()
+            assert not t.is_alive()
+        assert not errors, errors
         assert order == ["first-acquired", "first-released", "second-acquired"]
     finally:
         probe.dispose()
