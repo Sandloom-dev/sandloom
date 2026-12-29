@@ -843,7 +843,7 @@ environment rather than given an index over every row.
 ### `PlannedReads`
 
 ```python
-PlannedReads = Annotated[Any, Depends(dependency=<function get_planned_reads>, use_cache=True, scope='function')]
+PlannedReads = Annotated[Any, Depends(dependency=<function get_planned_reads>, use_cache=True, scope='function', max_concurrency=None)]
 ```
 
 *(no docstring)*
@@ -985,7 +985,7 @@ the reads share the unit's transaction, connection and tenant context
 ### `SnapshotReads`
 
 ```python
-SnapshotReads = Annotated[Any, Depends(dependency=<function get_snapshot_reads>, use_cache=True, scope='function')]
+SnapshotReads = Annotated[Any, Depends(dependency=<function get_snapshot_reads>, use_cache=True, scope='function', max_concurrency=None)]
 ```
 
 *(no docstring)*
@@ -1082,7 +1082,7 @@ feature `transaction_locks`: declare it in `define_module` with
 ### `UowReads`
 
 ```python
-UowReads = Annotated[Any, Depends(dependency=<function get_uow_reads>, use_cache=True, scope='function')]
+UowReads = Annotated[Any, Depends(dependency=<function get_uow_reads>, use_cache=True, scope='function', max_concurrency=None)]
 ```
 
 *(no docstring)*

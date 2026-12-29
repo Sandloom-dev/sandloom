@@ -974,7 +974,7 @@ requirement cannot be evaluated at all.
 ```python
 async def current_context(
     request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(dependency=<fastapi.security.http.HTTPBearer object>, use_cache=True, scope=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(dependency=<fastapi.security.http.HTTPBearer object>, use_cache=True, scope=None, max_concurrency=None),
 ) -> UserContext
 ```
 

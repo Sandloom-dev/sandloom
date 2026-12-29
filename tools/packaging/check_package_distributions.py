@@ -1077,7 +1077,9 @@ def check_console_install(
         f"assert m.core.loaded_modules == {loaded!r}, "
         "m.core.loaded_modules; "
         "assert any(getattr(r, 'path', '') == "
-        f"{console['route']!r} for r in m.app.routes); "
+        f"{console['route']!r} for r in "
+        "__import__('sandloom.core.route_markers', fromlist=['iter_routes'])"
+        ".iter_routes(m.app.routes)); "
         f"print('{package.module} console OK:', m.core.loaded_modules)",
         cwd=temp,
         env=_smoke_environment(),
