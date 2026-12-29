@@ -523,7 +523,7 @@ def check_lean_install(temp: Path, wheel: Path) -> None:
         "asyncpg",
         "sentry-sdk",
         # The `otel` extra: imported only when TRACING_URL is set.
-        "opentelemetry-api",
+        # (`opentelemetry-api` is required by FastAPI >=0.163/0.170.)
         "opentelemetry-sdk",
         "opentelemetry-exporter-otlp-proto-http",
         "opentelemetry-exporter-otlp-proto-grpc",

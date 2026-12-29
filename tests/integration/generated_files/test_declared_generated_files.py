@@ -36,13 +36,14 @@ import json, tempfile
 from pathlib import Path
 from sandloom.core.cli import generated
 from sandloom.core.composition import load_composition_app
+from sandloom.core.route_markers import iter_routes
 app = load_composition_app()
 planned = [f for f in generated.plan(app, Path(tempfile.mkdtemp()), None)
            if f.code == "SANDLOOM-T016"]
 print(json.dumps({
     "files": {f.path.name: {"content": f.content, "problems": f.problems}
               for f in planned},
-    "paths": sorted({getattr(r, "path", "") for r in app.routes}),
+    "paths": sorted({getattr(r, "path", "") for r in iter_routes(app.routes)}),
 }))
 """
 

@@ -42,7 +42,9 @@ def _fresh_core() -> CoreFacade:
 
 
 def _route_paths(core: CoreFacade) -> set[str]:
-    return {getattr(r, "path", "") for r in core.app.router.routes}
+    from sandloom.core.route_markers import iter_routes
+
+    return {getattr(r, "path", "") for r in iter_routes(core.app.router.routes)}
 
 
 def test_blacklist_excludes_module(monkeypatch: pytest.MonkeyPatch) -> None:

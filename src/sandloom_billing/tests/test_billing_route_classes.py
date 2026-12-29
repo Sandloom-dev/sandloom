@@ -38,9 +38,11 @@ WEBHOOK_ROUTES = {("POST", f"{PREFIX}/webhooks/stripe")}
 
 
 def _billing_routes(app: FastAPI) -> dict[tuple[str, str], APIRoute]:
+    from sandloom.core.route_markers import is_api_route, iter_routes
+
     out: dict[tuple[str, str], APIRoute] = {}
-    for route in app.router.routes:
-        if isinstance(route, APIRoute) and route.path.startswith(PREFIX):
+    for route in iter_routes(app.router.routes):
+        if is_api_route(route) and route.path.startswith(PREFIX):
             for method in route.methods:
                 out[(method, route.path)] = route
     return out

@@ -233,7 +233,8 @@ with core.module_registration("gen_probe.widgets") as api:
 assert isinstance(desc, ModuleDescriptor), desc
 assert desc.name == "gen_probe.widgets", desc.name
 assert core.module_settings.get(WidgetsSettings).default_page_size == 37
-paths = {getattr(r, "path", "") for r in core.app.routes}
+from sandloom.core.route_markers import iter_routes
+paths = {getattr(r, "path", "") for r in iter_routes(core.app.routes)}
 assert "/api/v1/widgets/items" in paths, paths
 assert core.get_event_schema("widgets.item.created.v1") is not None
 with use_active_core(core), patch.object(routes.services, "list_items", new_callable=AsyncMock) as query:

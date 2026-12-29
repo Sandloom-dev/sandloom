@@ -48,8 +48,10 @@ def test_bundled_public_routes_are_exactly_the_reviewed_set() -> None:
         ("POST", "/auth/sso/mfa"),
         ("GET", "/auth/sso/{provider}/callback"),
     }
+    from sandloom.core.route_markers import iter_routes
+
     found: dict[tuple[str, str], Any] = {}
-    for route in app.routes:
+    for route in iter_routes(app.routes):
         if not getattr(route, "sandloom_module", None):
             continue
         for method in getattr(route, "methods", ()) or ():

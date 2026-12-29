@@ -21,8 +21,13 @@ def test_include_router_delegates_to_app() -> None:
     def _handler() -> dict[str, bool]:  # pragma: no cover - not called
         return {"ok": True}
 
+    from sandloom.core.route_markers import iter_routes
+
     api.include_router(router)
-    assert any("/mod-thing" in getattr(r, "path", "") for r in core.app.router.routes)
+    assert any(
+        "/mod-thing" in getattr(r, "path", "")
+        for r in iter_routes(core.app.router.routes)
+    )
 
 
 def test_service_register_and_get_delegate() -> None:

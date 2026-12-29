@@ -374,9 +374,11 @@ async def test_the_set_password_page_is_named_only_while_it_is_served(
     monkeypatch.setattr(settings, "sandloom_modules", ["sandloom_admin"])
 
     def named(application: object) -> list[str]:
+        from sandloom.core.route_markers import iter_routes
+
         return [
             r.path
-            for r in application.routes  # type: ignore[attr-defined]
+            for r in iter_routes(application.routes)  # type: ignore[attr-defined]
             if getattr(r, "name", None) == api.LINK_PAGE_ROUTE
         ]
 
