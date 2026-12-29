@@ -50,6 +50,7 @@ from starlette.routing import compile_path
 from sandloom.core.config import module_settings as _ms
 from sandloom.core.descriptors.module_names import module_name as _module_name
 from sandloom.core.descriptors.module_names import resolve_module_names
+from sandloom.core.route_markers import iter_routes
 from sandloom.core.rpc_identity import allowlist_from_bindings
 from sandloom.core.signing_keys import (
     generate_private_key,
@@ -406,7 +407,7 @@ def service_topology(modules: list[str]) -> ServiceTopology:
         for entry in entries
         if entry["resolution"] != "local"
     }
-    paths = [str(getattr(r, "path", "")) for r in core.app.router.routes]
+    paths = [str(getattr(r, "path", "")) for r in iter_routes(core.app.router.routes)]
     claims = {
         str(owner): bool(critical)
         for owner, critical in core._local_claim_owners().items()

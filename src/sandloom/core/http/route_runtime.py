@@ -171,7 +171,7 @@ def _handled(
 ) -> None:
     """After the handler returned, before the unit commits."""
     if capturing:
-        pending = asgi["state"].get(_durable._DURABLE_ATTR)
+        pending = asgi.get("state", {}).get(_durable._DURABLE_ATTR)
         if pending is not None:
             # the durable record completes with the response before the unit
             # commits (explicit and automatic guards)
@@ -596,12 +596,14 @@ def install_route_runtime(routes: Iterable[Any], core: Any) -> int:
             if (mode := _automatic.automatic_mode(policy, bool(guard_modes)))
         }
         installed = _automatic.install_automatic_guard(route, auto)
-        handler = route.get_route_handler()
+        handler = _durable._build_route_handler(route)
         if installed or any(m.kind == "durable" for m in guard_modes):
             # the runtime wrapper hands the response to the claim
             route.__dict__[_durable._CAPTURING_ATTR] = True
         capturing = bool(route.__dict__.get(_durable._CAPTURING_ATTR))
-        route.app = _runtime_app(handler, policies, core, capturing)
+        route.app = _durable._wrap_body_limit(
+            route, _runtime_app(handler, policies, core, capturing)
+        )
         route.__dict__[_RUNTIME_ATTR] = True
         wrapped += 1
     return wrapped

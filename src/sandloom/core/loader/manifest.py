@@ -28,6 +28,7 @@ from typing import Any, Literal
 from sandloom.core.descriptors import ContractRequirement, ModuleDescriptor
 from sandloom.core.module_api import contract_spec
 from sandloom.core.orm import TenantScoped
+from sandloom.core.route_markers import iter_routes
 from sandloom.core.sql_alchemy.base import base_mappers
 
 EventRole = Literal["producer", "view"]
@@ -268,7 +269,7 @@ def _routes(module: str, draft: Any) -> tuple[RouteEntry, ...]:
     out: list[RouteEntry] = []
     for router, kwargs in getattr(draft, "routers", ()):
         prefix = str((kwargs or {}).get("prefix", "") or "")
-        for route in getattr(router, "routes", ()):
+        for route in iter_routes(getattr(router, "routes", ())):
             path = getattr(route, "path", None)
             if path is None:
                 continue

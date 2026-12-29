@@ -16,19 +16,28 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
 import fastapi.routing as fastapi_routing
 import pytest
-from fastapi import Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import FastAPIError
+from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import Message, Scope
 
+from sandloom.core.facade._tenant_witness import (
+    bound_tenant_policies,
+    bound_tenant_routes,
+)
 from sandloom.core.http import route_runtime
+from sandloom.core.idempotency import automatic as _automatic
 from sandloom.core.idempotency import durable as _durable
-from sandloom.core.route_policy import RoutePolicy
+from sandloom.core.loader.manifest import _routes as _manifest_routes
+from sandloom.core.route_policy import RoutePolicy, public
 from sandloom.core.unit_of_work import request as _request
 
 pytestmark = pytest.mark.asyncio
@@ -435,3 +444,300 @@ async def test_missing_or_partial_head_fallback_helpers_stay_compatible(
     )
     assert status == 200
     assert body == b"hello"
+
+
+# --------------------------------------------------------------------------- #
+# FastAPI >=0.163 _EffectiveRouteContext & slotted Dependant compatibility
+# --------------------------------------------------------------------------- #
+
+
+class _FakeEffectiveContext:
+    """Minimal stand-in for FastAPI >=0.163 ``_EffectiveRouteContext``:
+    no ``get_route_handler`` method, writable ``app`` and ``__dict__``."""
+
+    def __init__(
+        self,
+        original_route: APIRoute,
+        *,
+        path: str,
+        max_body_size: int | None = None,
+    ) -> None:
+        self.original_route = original_route
+        self.dependant = original_route.dependant
+        self.methods = original_route.methods
+        self.path = path
+        self.name = original_route.name
+        self.app: Any = None
+        self.max_body_size = max_body_size
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "get_route_handler":
+            raise AttributeError(name)
+        return getattr(self.original_route, name)
+
+
+class _FakeIncludedRouter:
+    """Minimal stand-in for FastAPI >=0.163 ``_IncludedRouter``."""
+
+    def __init__(self, contexts: list[_FakeEffectiveContext]) -> None:
+        self.dependant = None
+        self._contexts = contexts
+
+    def effective_route_contexts(self) -> list[_FakeEffectiveContext]:
+        return self._contexts
+
+
+async def test_runtime_handled_tolerates_missing_state_in_scope() -> None:
+    async def handler(request: Request) -> Response:
+        return JSONResponse({"ok": True})
+
+    asgi = _http_scope()
+    asgi.pop("state")
+    app = route_runtime._runtime_app(
+        handler, {"GET": _policy()}, SimpleNamespace(), capturing=True
+    )
+    status, _, body, _ = await _call_asgi(app, asgi)
+
+    assert status == 200
+    assert json.loads(body) == {"ok": True}
+
+
+async def test_build_route_handler_and_wrap_body_limit_for_effective_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx_var: ContextVar[Any | None] = ContextVar("fake_eff_ctx", default=None)
+    seen_ctx: list[Any] = []
+    limit_calls: list[int] = []
+
+    def fake_wrap(app: Any, max_body_size: int | None) -> Any:
+        if max_body_size is None:
+            return app
+        limit_calls.append(max_body_size)
+
+        async def limited(scope: Scope, receive: Any, send: Any) -> None:
+            await app(scope, receive, send)
+
+        return limited
+
+    monkeypatch.setattr(
+        fastapi_routing, "_effective_route_context_var", ctx_var, raising=False
+    )
+    monkeypatch.setattr(
+        fastapi_routing, "wrap_app_with_body_limit", fake_wrap, raising=False
+    )
+
+    router = APIRouter()
+
+    @router.get("/items", dependencies=[public(reason="test")])
+    async def items() -> dict[str, bool]:
+        return {"ok": True}
+
+    original = router.routes[0]
+    assert isinstance(original, APIRoute)
+    ctx = _FakeEffectiveContext(original, path="/v1/items", max_body_size=64)
+
+    def spy_get_handler() -> Any:
+        seen_ctx.append(ctx_var.get())
+
+        async def _handler(request: Request) -> Response:
+            return JSONResponse({"ok": True})
+
+        return _handler
+
+    monkeypatch.setattr(original, "get_route_handler", spy_get_handler)
+
+    handler = _durable._build_route_handler(ctx)
+    assert callable(handler)
+    assert seen_ctx == [ctx]
+    assert ctx_var.get() is None
+
+    wrapped = _durable._wrap_body_limit(ctx, handler)
+    assert wrapped is not handler
+    assert limit_calls == [64]
+
+    ctx_unlimited = _FakeEffectiveContext(original, path="/v1/items")
+    assert _durable._wrap_body_limit(ctx_unlimited, handler) is handler
+
+
+async def test_install_route_runtime_and_durable_capture_wrap_effective_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx_var: ContextVar[Any | None] = ContextVar("fake_eff_ctx", default=None)
+    monkeypatch.setattr(
+        fastapi_routing, "_effective_route_context_var", ctx_var, raising=False
+    )
+
+    router = APIRouter()
+
+    @router.get("/pub", dependencies=[public(reason="test")])
+    async def pub() -> dict[str, bool]:
+        return {"pub": True}
+
+    async def durable_dep() -> str:
+        return "key"
+
+    setattr(durable_dep, _durable._MODE_ATTR, _durable.GuardMode("durable", True))
+
+    @router.post("/dur", dependencies=[public(reason="test"), Depends(durable_dep)])
+    async def dur() -> dict[str, bool]:
+        return {"dur": True}
+
+    @router.post("/cap-only", dependencies=[Depends(durable_dep)])
+    async def cap_only() -> dict[str, bool]:
+        return {"cap": True}
+
+    pub_route, dur_route, cap_route = router.routes
+    assert isinstance(pub_route, APIRoute)
+    assert isinstance(dur_route, APIRoute)
+    assert isinstance(cap_route, APIRoute)
+
+    pub_ctx = _FakeEffectiveContext(pub_route, path="/v1/pub")
+    dur_ctx = _FakeEffectiveContext(dur_route, path="/v1/dur")
+    cap_ctx = _FakeEffectiveContext(cap_route, path="/v1/cap-only")
+    included = _FakeIncludedRouter([pub_ctx, dur_ctx])
+    cap_included = _FakeIncludedRouter([cap_ctx])
+
+    # install_route_runtime wraps both contexts once and marks durable capture.
+    assert route_runtime.install_route_runtime([included], SimpleNamespace()) == 2
+    assert route_runtime.install_route_runtime([included], SimpleNamespace()) == 0
+    assert pub_ctx.app is not None
+    assert dur_ctx.app is not None
+    assert pub_ctx.__dict__.get(route_runtime._RUNTIME_ATTR) is True
+    assert dur_ctx.__dict__.get(route_runtime._RUNTIME_ATTR) is True
+    assert dur_ctx.__dict__.get(_durable._CAPTURING_ATTR) is True
+    assert _durable.install_durable_capture([included]) == 0
+
+    # install_durable_capture standalone wraps effective contexts idempotently.
+    assert _durable.install_durable_capture([cap_included]) == 1
+    assert _durable.install_durable_capture([cap_included]) == 0
+    assert cap_ctx.app is not None
+    assert cap_ctx.__dict__.get(_durable._CAPTURING_ATTR) is True
+
+
+async def test_install_automatic_guard_handles_slotted_and_dict_dependants() -> None:
+    @dataclass(slots=True)
+    class _SlottedDependant:
+        call: Any
+
+    async def slotted_ep() -> dict[str, bool]:
+        return {"slotted": True}
+
+    slotted_route = SimpleNamespace(dependant=_SlottedDependant(call=slotted_ep))
+    assert not hasattr(slotted_route.dependant, "__dict__")
+    assert _automatic.install_automatic_guard(slotted_route, {"POST": "S"}) is True
+    assert slotted_route.__dict__[_automatic.AUTO_ATTR] == {"POST": "S"}
+    assert slotted_route.dependant.call is not slotted_ep
+    assert _automatic.install_automatic_guard(slotted_route, {"POST": "S"}) is False
+
+    class _DictDependant:
+        def __init__(self, call: Any) -> None:
+            self.call = call
+            self.__dict__["is_coroutine_callable"] = False
+
+    async def dict_ep() -> dict[str, bool]:
+        return {"dict": True}
+
+    dict_route = SimpleNamespace(dependant=_DictDependant(call=dict_ep))
+    assert _automatic.install_automatic_guard(dict_route, {"POST": "S"}) is True
+    assert "is_coroutine_callable" not in dict_route.dependant.__dict__
+
+
+async def test_durable_guard_checks_effective_context_before_original_route(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def _fake_session_dep() -> AsyncIterator[Any]:
+        yield SimpleNamespace(info={})
+
+    monkeypatch.setattr(_durable, "_REQUEST_SESSION", (_fake_session_dep, "function"))
+
+    async def _noop_claim(*args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(_durable, "claim_durable", _noop_claim)
+
+    router = APIRouter()
+
+    async def dummy_dep() -> str:
+        return "k"
+
+    setattr(dummy_dep, _durable._MODE_ATTR, _durable.GuardMode("durable", True))
+
+    @router.post("/pay", dependencies=[Depends(dummy_dep)])
+    async def pay() -> dict[str, bool]:
+        return {"paid": True}
+
+    original = router.routes[0]
+    assert isinstance(original, APIRoute)
+    wrapped_ctx = _FakeEffectiveContext(original, path="/v1/pay")
+    wrapped_ctx.__dict__[_durable._CAPTURING_ATTR] = True
+    unwrapped_ctx = _FakeEffectiveContext(original, path="/v2/pay")
+
+    dep = _durable._durable_guard(scope="pay", ttl_seconds=60, required=True)
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            core=SimpleNamespace(
+                database=lambda _name="default": SimpleNamespace(
+                    request_log=lambda: object()
+                )
+            )
+        )
+    )
+
+    def _make_request(ctx: Any) -> Request:
+        scope: Scope = _http_scope(method="POST", path=ctx.path)
+        scope["app"] = fake_app
+        scope["route"] = original
+        scope["headers"] = [(b"idempotency-key", b"k-1")]
+        scope["fastapi"] = {"effective_route_context": ctx}
+        return Request(scope)
+
+    # Already-wrapped context suppresses warning and leaves original untouched.
+    with caplog.at_level("WARNING", logger="sandloom.core.idempotency"):
+        key = await dep(_make_request(wrapped_ctx), db=SimpleNamespace(info={}))
+    assert key == "k-1"
+    assert caplog.records == []
+    assert not original.__dict__.get(_durable._CAPTURING_ATTR)
+
+    # Unwrapped context warns once and wraps the context (not original_route).
+    with caplog.at_level("WARNING", logger="sandloom.core.idempotency"):
+        await dep(_make_request(unwrapped_ctx), db=SimpleNamespace(info={}))
+    assert len(caplog.records) == 1
+    assert unwrapped_ctx.__dict__.get(_durable._CAPTURING_ATTR) is True
+    assert not original.__dict__.get(_durable._CAPTURING_ATTR)
+
+
+async def test_bound_tenant_and_manifest_unwrap_included_routers() -> None:
+    class _FakeBoundPolicy:
+        account = SimpleNamespace(kind="bound_tenant")
+
+        def describe(self) -> str:
+            return "BoundTenant()"
+
+    async def policy_dep() -> None:
+        return None
+
+    policy_dep.__sandloom_policy__ = _FakeBoundPolicy()  # type: ignore[attr-defined]
+
+    router = APIRouter()
+
+    @router.post("/org-op", dependencies=[Depends(policy_dep)])
+    async def org_op() -> dict[str, bool]:
+        return {"ok": True}
+
+    original = router.routes[0]
+    assert isinstance(original, APIRoute)
+    ctx = _FakeEffectiveContext(original, path="/v1/org-op")
+    included = _FakeIncludedRouter([ctx])
+
+    fake_app = SimpleNamespace(routes=[included])
+    assert bound_tenant_routes(fake_app) == [(ctx, "BoundTenant()")]
+    assert bound_tenant_policies(fake_app) == [("POST /v1/org-op", "BoundTenant()")]
+
+    fake_draft = SimpleNamespace(
+        routers=[(SimpleNamespace(routes=[included]), {"prefix": "/api"})]
+    )
+    entries = _manifest_routes("demo", fake_draft)
+    assert [(e.module, e.method, e.path) for e in entries] == [
+        ("demo", "POST", "/api/v1/org-op")
+    ]

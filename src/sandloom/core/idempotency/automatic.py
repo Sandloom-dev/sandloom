@@ -118,6 +118,14 @@ def _mark_coroutine_function(fn: Any) -> None:
         fn._is_coroutine = marker
 
 
+def _invalidate_coroutine_cache(dependant: Any) -> None:
+    """Drop FastAPI <0.170's cached ``is_coroutine_callable`` (no-op on the
+    slotted ``Dependant`` of FastAPI >=0.170)."""
+    dependant_dict = getattr(dependant, "__dict__", None)
+    if dependant_dict is not None:
+        dependant_dict.pop("is_coroutine_callable", None)
+
+
 def install_automatic_guard(route: Any, modes: dict[str, str]) -> bool:
     """Wrap ``route``'s endpoint call for the methods in ``modes`` (before the
     route handler is built). Generator / streaming endpoints are left alone."""
@@ -158,7 +166,7 @@ def install_automatic_guard(route: Any, modes: dict[str, str]) -> bool:
 
     _mark_coroutine_function(endpoint)
     dependant.call = endpoint
-    dependant.__dict__.pop("is_coroutine_callable", None)
+    _invalidate_coroutine_cache(dependant)
     route.__dict__[AUTO_ATTR] = dict(modes)
     return True
 
