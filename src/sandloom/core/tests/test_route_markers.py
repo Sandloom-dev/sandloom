@@ -565,3 +565,253 @@ async def test_dependency_overrides_still_apply_on_pruned_routes() -> None:
             resp = await client.get(path)
             assert resp.status_code == 200, path
             assert resp.json()["uid"] == str(fixed)
+
+
+# --------------------------------------------------------------------------- #
+# FastAPI >=0.163 _IncludedRouter compatibility (synthetic wrapper tests)
+# --------------------------------------------------------------------------- #
+class _FakeEffectiveContext:
+    """Mimics ``fastapi.routing._EffectiveRouteContext`` (non-APIRoute dataclass)."""
+
+    def __init__(
+        self,
+        original_route: Any,
+        *,
+        path: str = "",
+        methods: set[str] | None = None,
+        dependant: Any = None,
+        endpoint: Any = None,
+        starlette_route: Any = None,
+    ) -> None:
+        self.original_route = original_route
+        self.starlette_route = starlette_route
+        self.path = path
+        self.methods = set() if methods is None else methods
+        self.dependant = dependant
+        self.endpoint = endpoint
+
+
+class _FakeIncludedRouter:
+    """Mimics ``fastapi.routing._IncludedRouter``: no ``.routes`` or ``.dependant``."""
+
+    def __init__(
+        self,
+        contexts: list[Any],
+        *,
+        low_priority: list[Any] | None = None,
+        original_router: Any = None,
+    ) -> None:
+        self._contexts = contexts
+        self._low_priority = list(low_priority or ())
+        self.original_router = original_router
+
+    def effective_route_contexts(self) -> Any:
+        return iter(self._contexts)
+
+    def effective_low_priority_routes(self) -> list[Any]:
+        return list(self._low_priority)
+
+
+def _api_route_context(
+    router: APIRouter,
+    *,
+    full_path: str,
+    extra_dependencies: tuple[Any, ...] = (),
+) -> _FakeEffectiveContext:
+    """Build a synthetic ``_EffectiveRouteContext`` with its own ``Dependant``."""
+    from fastapi.dependencies.utils import get_dependant
+
+    orig = next(r for r in router.routes if isinstance(r, APIRoute))
+    # Build a distinct dependant (like FastAPI >=0.163 does on include_router)
+    dep = get_dependant(path=full_path, call=orig.endpoint)
+    for param in [*extra_dependencies, *orig.dependencies]:
+        sub = get_dependant(path=full_path, call=param.dependency, name=None)
+        dep.dependencies.append(sub)
+    return _FakeEffectiveContext(
+        orig,
+        path=full_path,
+        methods=set(orig.methods or ()),
+        dependant=dep,
+        endpoint=orig.endpoint,
+    )
+
+
+def test_iter_routes_unwraps_nested_included_router_and_low_priority() -> None:
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Mount, Route
+
+    r_api = APIRouter()
+
+    @r_api.get("/items", dependencies=[public(reason="probe")])
+    async def _items() -> dict[str, int]:
+        return {"ok": 1}
+
+    r_low = APIRouter()
+
+    @r_low.get("/fallback", dependencies=[public(reason="probe")])
+    async def _fallback() -> dict[str, int]:
+        return {"low": 1}
+
+    sub_app = FastAPI()
+
+    @sub_app.get("/sub-item", dependencies=[public(reason="probe")])
+    async def _sub_item() -> dict[str, int]:
+        return {"sub": 1}
+
+    async def _plain(request: Any) -> Any:  # pragma: no cover - not served
+        return PlainTextResponse("ok")
+
+    api_ctx = _api_route_context(r_api, full_path="/api/v1/items")
+    low_ctx = _api_route_context(r_low, full_path="/api/v1/fallback")
+    plain_route = Route("/api/v1/plain", _plain, methods=["GET"])
+    plain_ctx = _FakeEffectiveContext(plain_route, starlette_route=plain_route)
+    mount_route = Mount("/sub", app=sub_app)
+    mount_ctx = _FakeEffectiveContext(mount_route, starlette_route=mount_route)
+
+    inner = _FakeIncludedRouter([api_ctx, plain_ctx], original_router=r_api)
+    outer = _FakeIncludedRouter([inner, mount_ctx], low_priority=[low_ctx])
+
+    assert not hasattr(outer, "routes") and not hasattr(outer, "dependant")
+    unwrapped = list(route_markers.iter_routes([outer]))
+    assert api_ctx in unwrapped
+    assert plain_route in unwrapped
+    assert mount_route in unwrapped
+    assert low_ctx in unwrapped
+    assert any(getattr(r, "path", None) == "/sub-item" for r in unwrapped)
+
+
+def test_included_router_prunes_effective_dependant_and_keeps_readable() -> None:
+    calls: list[int] = []
+    router_marker = _counting_marker(calls, "security")
+    route_marker = _counting_marker(calls, "admin")
+
+    router = APIRouter()
+
+    @router.get("/guarded", dependencies=[Depends(route_marker)])
+    async def _guarded() -> dict[str, int]:
+        return {"ok": 1}
+
+    ctx = _api_route_context(
+        router,
+        full_path="/api/v1/guarded",
+        extra_dependencies=(Depends(router_marker),),
+    )
+    orig_dep_count = len(ctx.original_route.dependant.dependencies)
+    wrapper = _FakeIncludedRouter([ctx], original_router=router)
+
+    assert prune_marker_dependencies([wrapper]) == 2
+    assert ctx.dependant.dependencies == []
+    # original_route.dependant is untouched
+    assert len(ctx.original_route.dependant.dependencies) == orig_dep_count
+    # pruned markers remain readable via route_marker_calls and resolve_route_policy
+    assert set(resolve_route_policy(ctx).risk) == {"admin", "security"}
+    # idempotent
+    assert prune_marker_dependencies([wrapper]) == 0
+
+
+def test_included_router_policy_validation_fails_closed() -> None:
+    from sandloom.core.route_policy import RoutePolicyError, validate_route_policy
+
+    r_bad = APIRouter()
+
+    @r_bad.get("/unprotected")
+    async def _unprotected() -> dict[str, int]:
+        return {}
+
+    r_ok = APIRouter()
+
+    @r_ok.get("/healthz", dependencies=[public(reason="probe")])
+    async def _healthz() -> dict[str, int]:
+        return {}
+
+    bad_ctx = _api_route_context(r_bad, full_path="/api/v1/unprotected")
+    ok_ctx = _api_route_context(r_ok, full_path="/api/v1/healthz")
+
+    validate_route_policy([_FakeIncludedRouter([ok_ctx], original_router=r_ok)])
+    with pytest.raises(RoutePolicyError, match="/api/v1/unprotected"):
+        validate_route_policy([_FakeIncludedRouter([bad_ctx], original_router=r_bad)])
+
+
+def test_included_router_stamp_and_route_module_fallback() -> None:
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    router = APIRouter()
+
+    @router.get("/stamped", dependencies=[public(reason="probe")])
+    async def _stamped() -> dict[str, int]:
+        return {}
+
+    async def _plain(request: Any) -> Any:  # pragma: no cover - not served
+        return PlainTextResponse("ok")
+
+    orig_plain = Route("/plain", _plain, methods=["GET"])
+    copied_plain = Route("/api/plain", _plain, methods=["GET"])
+    plain_ctx = _FakeEffectiveContext(orig_plain, starlette_route=copied_plain)
+    ctx = _api_route_context(router, full_path="/api/stamped")
+    inner = _FakeIncludedRouter([ctx, plain_ctx], original_router=router)
+    outer = _FakeIncludedRouter([inner])
+
+    route_markers.stamp_routes([outer], "sandloom_demo")
+    assert route_markers.route_module(ctx) == "sandloom_demo"
+    assert route_markers.route_module(ctx.original_route) == "sandloom_demo"
+    assert route_markers.route_module(copied_plain) == "sandloom_demo"
+    assert route_markers.route_module(orig_plain) == "sandloom_demo"
+
+    # A freshly rebuilt context (no direct attribute) falls back to original_route
+    rebuilt = _api_route_context(router, full_path="/api/stamped")
+    assert route_markers.MODULE_ATTR not in rebuilt.__dict__
+    assert route_markers.route_module(rebuilt) == "sandloom_demo"
+
+
+def test_pages_and_generation_input_unwrap_included_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    from sandloom.core.app_factory import pages
+    from sandloom.core.cli import generation_input
+
+    monkeypatch.setattr(settings, "environment", "development")
+
+    router = APIRouter()
+
+    @router.post("/login", dependencies=[public(reason="probe")])
+    async def _login() -> dict[str, int]:
+        return {}
+
+    async def _noop(request: Any) -> Any:  # pragma: no cover - not served
+        return PlainTextResponse("ok")
+
+    admin_route = Route("/admin/", _noop, methods=["GET"])
+    favicon_route = Route("/favicon.ico", _noop, methods=["GET"])
+    root_route = Route("/", _noop, methods=["GET"])
+
+    login_ctx = _api_route_context(router, full_path="/api/v1/auth/login")
+    wrapper = _FakeIncludedRouter(
+        [
+            login_ctx,
+            _FakeEffectiveContext(admin_route, starlette_route=admin_route),
+            _FakeEffectiveContext(favicon_route, starlette_route=favicon_route),
+            _FakeEffectiveContext(root_route, starlette_route=root_route),
+        ],
+        original_router=router,
+    )
+
+    app = FastAPI()
+    app.routes.append(wrapper)  # type: ignore[arg-type]
+
+    # pages.py sees /admin/, /favicon.ico, and / inside _IncludedRouter
+    assert "/admin/" in pages._docs_bar(app, "/docs")
+    before = len(app.routes)
+    pages._install_favicon(app)
+    pages._install_start_page(app)
+    assert len(app.routes) == before
+
+    # generation_input.collect() sees full effective path and endpoint module
+    app.state.module_summary = SimpleNamespace(loaded=(), failed=())
+    collected = generation_input.collect(app)
+    assert collected.routes[("/api/v1/auth/login", "POST")] == _login.__module__

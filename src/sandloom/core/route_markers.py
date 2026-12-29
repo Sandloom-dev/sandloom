@@ -161,9 +161,48 @@ def _is_bare(sub: Any) -> bool:
     return not getattr(sub, "own_oauth_scopes", None)
 
 
+def _is_included_router(route: Any) -> bool:
+    """FastAPI >=0.163 ``_IncludedRouter`` (no ``.routes`` or ``.dependant``)."""
+    return getattr(route, "dependant", None) is None and callable(
+        getattr(route, "effective_route_contexts", None)
+    )
+
+
+def _included_contexts(route: Any) -> Iterator[Any]:
+    """Effective route contexts of an ``_IncludedRouter`` wrapper."""
+    yield from route.effective_route_contexts()
+    low_priority = getattr(route, "effective_low_priority_routes", None)
+    if callable(low_priority):
+        yield from low_priority()
+
+
+def is_api_route(route: Any) -> bool:
+    """``True`` for an ``APIRoute`` or an ``_EffectiveRouteContext`` wrapping one."""
+    return isinstance(route, APIRoute) or isinstance(
+        getattr(route, "original_route", None), APIRoute
+    )
+
+
 def iter_routes(routes: Iterable[Any]) -> Iterator[Any]:
-    """Every route of ``routes``, mounted sub-applications' routes included."""
+    """Every route of ``routes``, included routers and mounted sub-apps included.
+
+    Unwraps both Starlette ``Mount`` containers (``.routes``) and FastAPI
+    >=0.163 opaque ``_IncludedRouter`` wrappers (``effective_route_contexts`` /
+    ``effective_low_priority_routes``).
+    """
     for route in routes:
+        if _is_included_router(route):
+            yield from iter_routes(_included_contexts(route))
+            continue
+        starlette_route = getattr(route, "starlette_route", None)
+        if starlette_route is not None and getattr(route, "dependant", None) is None:
+            # Non-APIRoute contexts (Route, WebSocketRoute, APIWebSocketRoute, Mount)
+            # leave ctx.path/ctx.methods empty; the starlette_route carries them.
+            yield starlette_route
+            nested = getattr(starlette_route, "routes", None)
+            if nested and getattr(starlette_route, "dependant", None) is None:
+                yield from iter_routes(nested)
+            continue
         yield route
         nested = getattr(route, "routes", None)
         if nested and getattr(route, "dependant", None) is None:
@@ -196,12 +235,17 @@ def prune_marker_dependencies(routes: Iterable[Any]) -> int:
 
     pruned = 0
     for route in iter_routes(routes):
-        if not isinstance(route, APIRoute):
+        if not is_api_route(route):
             continue
         # typed Any: the shape is re-checked at runtime (fail safe)
         dependant: Any = route.dependant
         subs: Any = getattr(dependant, "dependencies", None)
-        if not isinstance(dependant, Dependant) or not isinstance(subs, list):
+        route_dict: Any = getattr(route, "__dict__", None)
+        if (
+            not isinstance(dependant, Dependant)
+            or not isinstance(subs, list)
+            or not isinstance(route_dict, dict)
+        ):
             continue  # pragma: no cover - unexpected shape: leave it alone
         markers = [
             sub
@@ -210,8 +254,8 @@ def prune_marker_dependencies(routes: Iterable[Any]) -> int:
         ]
         if not markers:
             continue
-        record = route.__dict__.get(_PRUNED_ATTR, ())
-        route.__dict__[_PRUNED_ATTR] = (*record, *(sub.call for sub in markers))
+        record = route_dict.get(_PRUNED_ATTR, ())
+        route_dict[_PRUNED_ATTR] = (*record, *(sub.call for sub in markers))
         drop = {id(sub) for sub in markers}
         subs[:] = [sub for sub in subs if id(sub) not in drop]
         pruned += len(markers)
@@ -222,30 +266,54 @@ def prune_marker_dependencies(routes: Iterable[Any]) -> int:
 MODULE_ATTR = "sandloom_module"
 
 
+def _set_module_attr(target: Any, module: str) -> None:
+    if getattr(target, MODULE_ATTR, None) is None:
+        try:
+            setattr(target, MODULE_ATTR, module)
+        except AttributeError:  # pragma: no cover - a slotted custom route
+            pass
+
+
 def stamp_routes(routes: Iterable[Any], module: str) -> None:
     """Attribute ``routes`` to the module that mounted them.
 
     Called by the registration draft for the routes a module's routers add;
     routes the kernel mounts carry no stamp (:mod:`sandloom.core.route_snapshots`).
+    Unwraps FastAPI >=0.163 ``_IncludedRouter`` wrappers so every effective
+    route context, its ``original_route``, and its ``starlette_route`` carry
+    the stamp.
     """
     for route in routes:
-        if getattr(route, MODULE_ATTR, None) is None:
-            try:
-                setattr(route, MODULE_ATTR, module)
-            except AttributeError:  # pragma: no cover - a slotted custom route
-                continue
+        if _is_included_router(route):
+            stamp_routes(_included_contexts(route), module)
+            continue
+        _set_module_attr(route, module)
+        orig = getattr(route, "original_route", None)
+        if orig is not None:
+            _set_module_attr(orig, module)
+        star = getattr(route, "starlette_route", None)
+        if star is not None:
+            _set_module_attr(star, module)
 
 
 def route_module(route: Any) -> str | None:
     """The module that mounted ``route`` (``None``: the kernel did)."""
     module = getattr(route, MODULE_ATTR, None)
-    return module if isinstance(module, str) else None
+    if isinstance(module, str):
+        return module
+    orig = getattr(route, "original_route", None)
+    if orig is not None:
+        module = getattr(orig, MODULE_ATTR, None)
+        if isinstance(module, str):
+            return module
+    return None
 
 
 __all__ = [
     "iter_routes",
     "MODULE_ATTR",
     "VERIFIED_FASTAPI_RANGE",
+    "is_api_route",
     "is_marker",
     "prune_marker_dependencies",
     "pruning_supported",

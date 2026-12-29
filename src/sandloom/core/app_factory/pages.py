@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse
 
 import sandloom.core.route_policy as _route_policy
 from sandloom.core.config.settings import settings
+from sandloom.core.route_markers import iter_routes
 
 _START_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -132,7 +133,7 @@ def _docs_bar(application: FastAPI, current: str) -> str:
     mark = re.sub(r"<style>.*?</style>", "", _FAVICON_SVG)
     console = any(
         str(getattr(route, "path", "")).startswith("/admin")
-        for route in application.routes
+        for route in iter_routes(application.routes)
     )
     links = []
     if console:
@@ -253,7 +254,7 @@ def _install_favicon(application: FastAPI) -> None:
     stops logging a 404. Production leaves it to the app."""
     if settings.is_prod:
         return
-    for route in application.routes:
+    for route in iter_routes(application.routes):
         if getattr(route, "path", None) == "/favicon.ico":
             return
 
@@ -279,7 +280,7 @@ def _install_start_page(application: FastAPI) -> None:
     unrouted."""
     if settings.is_prod:
         return
-    for route in application.routes:
+    for route in iter_routes(application.routes):
         if getattr(route, "path", None) == "/" and "GET" in (
             getattr(route, "methods", None) or ()
         ):
@@ -287,7 +288,7 @@ def _install_start_page(application: FastAPI) -> None:
     # The console is whatever serves /admin/ (the kernel names no module).
     console = any(
         str(getattr(route, "path", "")).startswith("/admin")
-        for route in application.routes
+        for route in iter_routes(application.routes)
     )
     links = []
     if console:
