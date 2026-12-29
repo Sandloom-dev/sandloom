@@ -64,7 +64,9 @@ _EVENTS = f"""
 
 
 def _routes(core: CoreFacade) -> set[str]:
-    return {getattr(r, "path", "") for r in core.app.routes}
+    from sandloom.core.route_markers import iter_routes
+
+    return {getattr(r, "path", "") for r in iter_routes(core.app.routes)}
 
 
 def test_conventions_mount_router_and_register_schemas(

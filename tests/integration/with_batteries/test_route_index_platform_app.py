@@ -22,6 +22,7 @@ from sandloom.core.http.route_index import (
     MAX_DEPTH,
     IndexedDispatch,
 )
+from sandloom.core.route_markers import iter_routes
 
 _PARAM = re.compile(r"\{([^}:]+)(?::([^}]+))?\}")
 
@@ -44,10 +45,12 @@ def _resolve(routes: Any, scope: Scope) -> tuple[BaseRoute | None, str]:
     for route in routes:
         match, _ = route.matches(dict(scope))
         if match == Match.FULL:
-            return route, "full"
+            return getattr(route, "original_route", route), "full"
         if match == Match.PARTIAL and partial is None:
             partial = route
-    return (partial, "partial") if partial is not None else (None, "none")
+    if partial is not None:
+        return getattr(partial, "original_route", partial), "partial"
+    return None, "none"
 
 
 def test_platform_app_resolution_is_identical_to_linear_scan() -> None:
@@ -59,7 +62,7 @@ def test_platform_app_resolution_is_identical_to_linear_scan() -> None:
         "create_app did not install the route index (IndexedDispatch)",
         "a router-level middleware replaced Router.app; see install_route_index",
     )
-    routes = list(router.routes)
+    routes = list(iter_routes(router.routes))
     assert len(routes) > 40, _t011(
         f"the platform app mounts only {len(routes)} routes",
         "sandloom_standard.main's installed modules did not load; run `sandloom check`",

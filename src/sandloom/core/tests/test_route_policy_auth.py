@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, WebSocket
 from sandloom.core import error_codes
 from sandloom.core.claims import NO_AUTHORITIES
 from sandloom.core.guard_order import authenticates, authenticator_kind
-from sandloom.core.route_markers import prune_marker_dependencies
+from sandloom.core.route_markers import iter_routes, prune_marker_dependencies
 from sandloom.core.route_policy import (
     RoutePolicyError,
     no_idempotency,
@@ -77,7 +77,7 @@ def test_public_with_a_reason_passes_and_is_recorded() -> None:
         ("POST", "/login", [public(reason="password login", issues_tokens=True)])
     )
     assert route_policy_problems(app.routes) == []
-    policy = resolve_route_policy(app.routes[-1])
+    policy = resolve_route_policy(list(iter_routes(app.routes))[-1])
     assert policy.auth == "public"
     assert policy.public is not None and policy.public.issues_tokens
     assert policy.public.reason == "password login"
@@ -86,14 +86,14 @@ def test_public_with_a_reason_passes_and_is_recorded() -> None:
 def test_a_service_gated_route_passes() -> None:
     app = _app(("GET", "/ops", [Depends(_service_token)]))
     assert route_policy_problems(app.routes) == []
-    assert resolve_route_policy(app.routes[-1]).auth == "service"
+    assert resolve_route_policy(list(iter_routes(app.routes))[-1]).auth == "service"
     assert authenticator_kind(_service_token) == "service"
 
 
 def test_a_user_route_passes_and_is_user() -> None:
     app = _app(("PATCH", "/me", [_user()]))
     assert route_policy_problems(app.routes) == []
-    policy = resolve_route_policy(app.routes[-1])
+    policy = resolve_route_policy(list(iter_routes(app.routes))[-1])
     assert (policy.auth, policy.effect) == ("user", "write")
 
 
@@ -134,7 +134,7 @@ def test_the_markers_are_pruned_and_still_read() -> None:
     app = _app(("GET", "/x", [public(reason="probe")]))
     assert prune_marker_dependencies(app.routes) == 1
     assert route_policy_problems(app.routes) == []
-    assert resolve_route_policy(app.routes[-1]).public is not None
+    assert resolve_route_policy(list(iter_routes(app.routes))[-1]).public is not None
 
 
 def test_websocket_and_plain_routes_are_out_of_scope() -> None:
@@ -186,7 +186,7 @@ def test_every_platform_route_is_authenticated_or_public() -> None:
 
     kernel = {
         (m, r.path): resolve_route_policy(r, m)
-        for r in app.routes
+        for r in iter_routes(app.routes)
         if getattr(r, "dependant", None) is not None and getattr(r, "methods", None)
         for m in r.methods
         if not getattr(r, "sandloom_module", None)

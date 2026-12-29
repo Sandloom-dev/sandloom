@@ -18,7 +18,7 @@ dependencies = [
     "certifi>=2026.10.19",
     # route dependant pruning (sandloom.core.route_markers) and the OpenAPI
     # hooks rely on FastAPI internals: one minor at a time.
-    "fastapi>=0.136.3,<0.137",
+    "fastapi>=0.170.1,<0.171",
     # the request middleware relies on Starlette internals (checked up to 1.11).
     "starlette>=1.11.2,<1.12",
     "uvicorn[standard]>=0.54.0,<1",

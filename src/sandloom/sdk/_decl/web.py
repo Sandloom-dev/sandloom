@@ -144,7 +144,7 @@ class ModuleRouter(APIRouter):
         self,
         path: str,
         endpoint: Callable[..., Any],
-        dependencies: Sequence[params.Depends] | None,
+        dependencies: Sequence[params.Dependency] | None,
         tenant: RouteTenant,
     ) -> list[params.Depends]:
         """The dependencies :meth:`add_api_route` adds in front of the route's."""
@@ -179,7 +179,7 @@ class ModuleRouter(APIRouter):
         endpoint: Callable[..., Any],
         *,
         tenant: RouteTenant = None,
-        dependencies: Sequence[params.Depends] | None = None,
+        dependencies: Sequence[params.Dependency] | None = None,
         **kwargs: Any,
     ) -> None:
         injected = self.route_policy(path, endpoint, dependencies, tenant)

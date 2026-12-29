@@ -34,6 +34,7 @@ from typing import Any
 from uuid import UUID
 
 import sandloom.core.contract_compat as _compat
+from sandloom.core.route_markers import iter_routes
 
 #: The claim key whose authority classifies tenants (ADR-0014 decision 1).
 TENANT_GRANT = "tenant_ids"
@@ -256,7 +257,7 @@ def bound_tenant_routes(app: Any) -> list[tuple[Any, str]]:
                     out.append((route, str(label)))
             visit(sub, route, seen)
 
-    for route in getattr(app, "routes", None) or ():
+    for route in iter_routes(getattr(app, "routes", None) or ()):
         visit(getattr(route, "dependant", None), route, set())
     return out
 

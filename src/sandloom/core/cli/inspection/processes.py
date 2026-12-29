@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from sandloom.core.cli.inspection.model import Doc
 from sandloom.core.descriptors.module_names import module_name
-from sandloom.core.route_markers import route_module
+from sandloom.core.route_markers import iter_routes, route_module
 
 
 def identity(kind: str, name: str) -> str:
@@ -48,11 +48,11 @@ def _location(callback: Any, root: Path) -> Doc | None:
 
 def route_sources(app: Any, root: Path) -> dict[tuple[str, str, str], Doc | None]:
     result = {}
-    for route in getattr(app, "routes", ()):
+    for route in iter_routes(getattr(app, "routes", ())):
         owner = route_module(route)
         if owner is None or not getattr(route, "endpoint", None):
             continue
-        for method in getattr(route, "methods", ()):
+        for method in getattr(route, "methods", None) or ():
             result[owner, method, route.path] = _location(
                 inspect.unwrap(route.endpoint), root
             )

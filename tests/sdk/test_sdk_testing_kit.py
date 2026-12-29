@@ -16,7 +16,6 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
-from fastapi.routing import APIRoute
 from sdkfix_shared.contracts.sdkfix_stats_quota_v1 import SDKFIX_STATS_QUOTA_V1
 
 from sandloom.core.eventing.memory_bus import InMemoryEventBus
@@ -178,14 +177,15 @@ def test_route_policy_reads_auth_risk_and_the_public_reason() -> None:
     app's suite, without the kernel's route-policy internals."""
     from fastapi import APIRouter, Depends
 
+    from sandloom.core.route_markers import is_api_route, iter_routes
     from sandloom.sdk.authz import Role, require
     from sandloom.sdk.web import sensitive
 
     app = _notes_app()
     by_path = {
         (r.path, m): route_policy(r)
-        for r in app.routes
-        if isinstance(r, APIRoute)
+        for r in iter_routes(app.routes)
+        if is_api_route(r)
         for m in r.methods
     }
     create = by_path[("/api/v1/sdkfix_notes/", "POST")]

@@ -38,11 +38,15 @@ WEBHOOK_ROUTES = {("POST", f"{PREFIX}/webhooks/stripe")}
 
 
 def _billing_routes(app: FastAPI) -> dict[tuple[str, str], APIRoute]:
+    from fastapi.routing import iter_route_contexts
+
     out: dict[tuple[str, str], APIRoute] = {}
-    for route in app.router.routes:
-        if isinstance(route, APIRoute) and route.path.startswith(PREFIX):
+    for ctx in iter_route_contexts(app.router.routes):
+        route = ctx.original_route
+        path = ctx.path or ""
+        if isinstance(route, APIRoute) and path.startswith(PREFIX):
             for method in route.methods:
-                out[(method, route.path)] = route
+                out[(method, path)] = route
     return out
 
 

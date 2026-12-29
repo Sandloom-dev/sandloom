@@ -10,10 +10,11 @@ commits. Also the startup checks that read a route's guard mode
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
+import fastapi.routing as _fastapi_routing
 import meteorjson
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.routing import request_response
@@ -38,7 +39,11 @@ from sandloom.core.idempotency.replay import (
     stored_response,
 )
 from sandloom.core.infra.contracts import RequestLogBusy
-from sandloom.core.route_policy import CapabilityReplayError, resolve_route_policy
+from sandloom.core.route_policy import (
+    CapabilityReplayError,
+    api_routes,
+    resolve_route_policy,
+)
 from sandloom.core.unit_of_work.hooks import queue_before_commit
 
 logger = logging.getLogger("sandloom.core.idempotency")
@@ -244,16 +249,27 @@ def _durable_guard(
             )
         await claim_durable(request, db, store, scope, key, ttl)
         route = request.scope.get("route")
-        if route is not None and not route.__dict__.get(_CAPTURING_ATTR):
+        effective_ctx = _effective_route_context(request.scope)
+        target = (
+            effective_ctx
+            if effective_ctx is not None
+            and (
+                route is None or getattr(effective_ctx, "original_route", None) is route
+            )
+            else route
+        )
+        if target is not None and not (getattr(target, "__dict__", None) or {}).get(
+            _CAPTURING_ATTR
+        ):
             # A route outside the route index's reach (an app without it,
             # added after startup): wrap it now for the NEXT request; this
             # one completes without a response (a retry gets 409).
             logger.warning(
                 "durable idempotency_guard on %s ran without response capture; "
                 "installing it (call install_durable_capture after adding routes)",
-                getattr(route, "path", "?"),
+                getattr(target, "path", getattr(route, "path", "?")),
             )
-            install_durable_capture([route])
+            install_durable_capture([target])
         return key
 
     setattr(_dependency, _MODE_ATTR, GuardMode("durable", True))
@@ -284,6 +300,58 @@ def _guard_modes(route: Any) -> Iterator[GuardMode]:
             yield mode
 
 
+def _effective_route_context(scope: Mapping[str, Any]) -> Any | None:
+    """FastAPI >=0.163's ``_EffectiveRouteContext`` for ``scope``, if any."""
+    getter = getattr(_fastapi_routing, "_get_scope_effective_route_context", None)
+    if callable(getter):
+        ctx = getter(scope)
+        if ctx is not None:
+            return ctx
+    fastapi_scope = scope.get(
+        getattr(_fastapi_routing, "_FASTAPI_SCOPE_KEY", "fastapi")
+    )
+    if isinstance(fastapi_scope, Mapping):
+        key = getattr(
+            _fastapi_routing,
+            "_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY",
+            "effective_route_context",
+        )
+        return fastapi_scope.get(key)
+    return None
+
+
+def _build_route_handler(route: Any) -> Callable[[Request], Awaitable[Response]]:
+    """Build a request handler for an ``APIRoute`` or a FastAPI >=0.163
+    ``_EffectiveRouteContext`` (which lacks ``get_route_handler``; its
+    ``original_route.get_route_handler()`` reads the active context via
+    ``_effective_route_context_var``)."""
+    get_handler = getattr(route, "get_route_handler", None)
+    if callable(get_handler):
+        return cast(Callable[[Request], Awaitable[Response]], get_handler())
+    original = getattr(route, "original_route", None)
+    original_get_handler = getattr(original, "get_route_handler", None)
+    if not callable(original_get_handler):
+        raise AttributeError(f"{type(route).__name__!r} has no get_route_handler()")
+    ctx_var = getattr(_fastapi_routing, "_effective_route_context_var", None)
+    if ctx_var is None:
+        return cast(Callable[[Request], Awaitable[Response]], original_get_handler())
+    token = ctx_var.set(route)
+    try:
+        return cast(Callable[[Request], Awaitable[Response]], original_get_handler())
+    finally:
+        ctx_var.reset(token)
+
+
+def _wrap_body_limit(route: Any, app: Any) -> Any:
+    """Preserve FastAPI >=0.163 per-route ``max_body_size`` wrapping when
+    replacing ``route.app`` (no-op when absent or ``None``)."""
+    wrap = getattr(_fastapi_routing, "wrap_app_with_body_limit", None)
+    max_body_size = getattr(route, "max_body_size", None)
+    if callable(wrap) and max_body_size is not None:
+        return wrap(app, max_body_size)
+    return app
+
+
 def install_durable_capture(routes: Iterable[Any]) -> int:
     """Let every route with a durable guard hand its response to the claim.
 
@@ -295,12 +363,14 @@ def install_durable_capture(routes: Iterable[Any]) -> int:
     Returns the number of routes wrapped.
     """
     wrapped = 0
-    for route in iter_api_routes(routes):
+    for route in api_routes(routes):
         if route.__dict__.get(_CAPTURING_ATTR) or not any(
             mode.kind == "durable" for mode in _guard_modes(route)
         ):
             continue
-        route.app = request_response(_capturing(route.get_route_handler()))
+        route.app = _wrap_body_limit(
+            route, request_response(_capturing(_build_route_handler(route)))
+        )
         route.__dict__[_CAPTURING_ATTR] = True
         wrapped += 1
     return wrapped

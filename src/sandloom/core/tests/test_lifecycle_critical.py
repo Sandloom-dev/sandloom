@@ -82,8 +82,13 @@ def test_failed_register_commits_nothing() -> None:
 
     assert core.service_registry.try_get("broken.thing.v1") is None
     assert core.startup_tasks == []
+    from sandloom.core.route_markers import iter_routes
+
     assert core.get_schema_registry().get("broken.thing.v1") is None
-    assert all("/broken" not in getattr(r, "path", "") for r in core.app.router.routes)
+    assert all(
+        "/broken" not in getattr(r, "path", "")
+        for r in iter_routes(core.app.router.routes)
+    )
 
 
 def test_successful_register_commits_atomically() -> None:
@@ -102,8 +107,13 @@ def test_successful_register_commits_atomically() -> None:
         # Buffered, not yet applied: the kernel is untouched until commit.
         assert core.service_registry.try_get("ok.thing.v1") is None
 
+    from sandloom.core.route_markers import iter_routes
+
     assert core.service_registry.try_get("ok.thing.v1") is not None
-    assert any("/ok-route" in getattr(r, "path", "") for r in core.app.router.routes)
+    assert any(
+        "/ok-route" in getattr(r, "path", "")
+        for r in iter_routes(core.app.router.routes)
+    )
 
 
 def test_loader_records_no_register_module_as_failed(
@@ -192,8 +202,12 @@ def test_loaded_descriptor_routes_still_included() -> None:
         _load_list(["sandloom.good"], core, summary)
     finally:
         importlib.import_module = orig_import  # type: ignore[assignment]
+    from sandloom.core.route_markers import iter_routes
+
     assert [d.name for d in summary.loaded] == ["sandloom.good"]
-    assert any("/mod-ok" in getattr(r, "path", "") for r in core.app.router.routes)
+    assert any(
+        "/mod-ok" in getattr(r, "path", "") for r in iter_routes(core.app.router.routes)
+    )
 
 
 @pytest.mark.asyncio

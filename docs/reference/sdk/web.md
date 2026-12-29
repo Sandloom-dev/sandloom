@@ -60,7 +60,7 @@ later hand-off raises `NotImplementedError` naming it.
 ### `CurrentUser`
 
 ```python
-CurrentUser = Annotated[sandloom.shared.subject.UserContext, Depends(dependency=<function current_context>, use_cache=True, scope=None)]
+CurrentUser = Annotated[sandloom.shared.subject.UserContext, Depends(dependency=<function current_context>, use_cache=True, scope=None, max_concurrency=None)]
 ```
 
 *(no docstring)*
@@ -202,7 +202,7 @@ taking it is service-authenticated, never user-authenticated (spec §2.3).
 
 ```python
 async def current_user_id(
-    subject: sandloom.shared.subject.UserContext = Depends(dependency=<function current_context>, use_cache=True, scope=None),
+    subject: sandloom.shared.subject.UserContext = Depends(dependency=<function current_context>, use_cache=True, scope=None, max_concurrency=None),
 ) -> uuid.UUID
 ```
 
@@ -211,7 +211,7 @@ Extract the authenticated user id from the Bearer access token.
 ### `CurrentService`
 
 ```python
-CurrentService = Annotated[sandloom.shared.subject.UserContext, Depends(dependency=<function current_service>, use_cache=True, scope=None)]
+CurrentService = Annotated[sandloom.shared.subject.UserContext, Depends(dependency=<function current_service>, use_cache=True, scope=None, max_concurrency=None)]
 ```
 
 *(no docstring)*
@@ -234,7 +234,7 @@ async def handler(db: Annotated[AsyncSession, Database("analytics")]):
 ### `DbSession`
 
 ```python
-DbSession = Annotated[sqlalchemy.ext.asyncio.session.AsyncSession, Depends(dependency=<function get_db>, use_cache=True, scope='function')]
+DbSession = Annotated[sqlalchemy.ext.asyncio.session.AsyncSession, Depends(dependency=<function get_db>, use_cache=True, scope='function', max_concurrency=None)]
 ```
 
 *(no docstring)*
@@ -318,7 +318,7 @@ def route_policy(
     self,
     path: str,
     endpoint: Callable[..., Any],
-    dependencies: Sequence[params.Depends] | None,
+    dependencies: Sequence[params.Dependency] | None,
     tenant: RouteTenant,
 ) -> list[params.Depends]
 ```
@@ -334,7 +334,7 @@ def add_api_route(
     endpoint: Callable[..., Any],
     *,
     tenant: RouteTenant = None,
-    dependencies: Sequence[params.Depends] | None = None,
+    dependencies: Sequence[params.Dependency] | None = None,
     **kwargs: Any,
 ) -> None
 ```
@@ -645,7 +645,7 @@ silently lifting the limit.
 ### `ReadOnlyDbSession`
 
 ```python
-ReadOnlyDbSession = Annotated[sqlalchemy.ext.asyncio.session.AsyncSession, Depends(dependency=<function get_read_only_db>, use_cache=True, scope='function')]
+ReadOnlyDbSession = Annotated[sqlalchemy.ext.asyncio.session.AsyncSession, Depends(dependency=<function get_read_only_db>, use_cache=True, scope='function', max_concurrency=None)]
 ```
 
 *(no docstring)*
@@ -698,7 +698,7 @@ or `None` (no key, or no guard). Pass it as a money effect's
 
 ```python
 async def require_platform_admin(
-    subject: sandloom.shared.subject.UserContext = Depends(dependency=<function current_context>, use_cache=True, scope=None),
+    subject: sandloom.shared.subject.UserContext = Depends(dependency=<function current_context>, use_cache=True, scope=None, max_concurrency=None),
 ) -> None
 ```
 
@@ -725,7 +725,7 @@ applies what that risk triggers (ADR-0009 item 9).
 ### `TenantId`
 
 ```python
-TenantId = Annotated[uuid.UUID, Depends(dependency=<function TenantScope.<locals>._dep>, use_cache=True, scope=None)]
+TenantId = Annotated[uuid.UUID, Depends(dependency=<function TenantScope.<locals>._dep>, use_cache=True, scope=None, max_concurrency=None)]
 ```
 
 *(no docstring)*

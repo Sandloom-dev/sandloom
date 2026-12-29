@@ -41,6 +41,8 @@ import weakref
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal, TypeVar, overload
 
+from sandloom.core.route_markers import iter_routes
+
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 #: What an authenticator proves: a USER subject (a bearer access token, read
@@ -176,7 +178,7 @@ def resolution_order(dependant: Any) -> list[Any]:
 
 def iter_api_routes(routes: Iterable[Any]) -> Iterator[Any]:
     """The HTTP API routes of ``routes`` (those with a dependant and methods)."""
-    for route in routes:
+    for route in iter_routes(routes):
         if getattr(route, "dependant", None) is not None and hasattr(route, "methods"):
             yield route
 

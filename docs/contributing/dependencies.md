@@ -35,7 +35,15 @@ Redis and ORM numbers run against the real test Redis / PostgreSQL. Wall-clock
 was not used (shared, heavily loaded machine). Run-to-run noise is about ±1 %
 at N = 1000 and ±3 % at N = 100.
 
-## Web stack: FastAPI 0.136.x, Starlette 1.6.x, pydantic 2.14
+## Web stack: FastAPI 0.170.x, Starlette 1.11.x, pydantic 2.14
+
+> **Update (2026-12-29):** Upgraded FastAPI from `0.136.3` to `0.170.1`
+> (pulls in `opentelemetry-api`). This picks up the quadratic
+> parameter-extraction DoS fix from FastAPI `>=0.163.2` and closes Snyk PR
+> #408. Kernel route walkers, route index, runtime, marker pruning, and
+> idempotency now unwrap `_IncludedRouter` / `_EffectiveRouteContext` and
+> handle slotted `Dependant`. Paired with `starlette 1.11.2` and
+> `gunicorn 27.0.1` (PR #429). Historical 0.136.x / 1.6.x tables follow.
 
 | instr / request (N = 1000)                         | before (FastAPI 0.116.1, Starlette 0.47.2, pydantic 2.11.7, SQLAlchemy 2.0.42) | after (0.136.3, 1.6.0, 2.14.0, 2.1.4) | after, GC frozen (before → after) |
 |----------------------------------------------------|---------:|---------:|------------------:|

@@ -654,7 +654,9 @@ async def hot(
     monkeypatch.setattr(rclient.Redis, "execute_command", traced)
     references = _reference_handlers()
     routes: dict[tuple[str, str], tuple[APIRoute, Any, Any]] = {}
-    for r in app.router.routes:
+    from sandloom.core.route_markers import iter_routes
+
+    for r in iter_routes(app.router.routes):
         for method in getattr(r, "methods", None) or ():
             if (method, getattr(r, "path", None)) in references:
                 old = APIRoute(

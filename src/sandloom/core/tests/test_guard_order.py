@@ -34,9 +34,11 @@ from sandloom.shared.guards.auth import get_current_user_id
 
 
 def _routes(router: APIRouter) -> list[Any]:
+    from sandloom.core.route_markers import iter_routes
+
     app = FastAPI()
     app.include_router(router)
-    return list(app.routes)
+    return list(iter_routes(app.routes))
 
 
 def test_guard_in_route_dependencies_before_param_auth_is_refused() -> None:

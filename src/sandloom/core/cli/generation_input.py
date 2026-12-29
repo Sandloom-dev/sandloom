@@ -21,14 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fastapi.routing import APIRoute
-
 from sandloom.core.descriptors import (
     GenerationInput,
     GenerationIssuer,
     GenerationModule,
 )
 from sandloom.core.descriptors.module_names import module_name
+from sandloom.core.route_markers import is_api_route, iter_routes
 
 #: What a declaration or a renderer raises for a declaration to fix.
 DECLARATION_ERRORS = (ValueError, KeyError, AttributeError, ImportError, TypeError)
@@ -74,8 +73,8 @@ def collect(app: Any) -> GenerationInput:
         )
     routes = {
         (route.path, method): getattr(route.endpoint, "__module__", "") or ""
-        for route in app.routes
-        if isinstance(route, APIRoute)
+        for route in iter_routes(app.routes)
+        if is_api_route(route)
         for method in sorted(route.methods)
     }
     return GenerationInput(

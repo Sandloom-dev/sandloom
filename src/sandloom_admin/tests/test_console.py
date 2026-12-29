@@ -374,10 +374,13 @@ async def test_the_set_password_page_is_named_only_while_it_is_served(
     monkeypatch.setattr(settings, "sandloom_modules", ["sandloom_admin"])
 
     def named(application: object) -> list[str]:
+        from fastapi.routing import iter_route_contexts
+
         return [
-            r.path
-            for r in application.routes  # type: ignore[attr-defined]
-            if getattr(r, "name", None) == api.LINK_PAGE_ROUTE
+            ctx.path
+            for ctx in iter_route_contexts(application.routes)  # type: ignore[attr-defined]
+            if ctx.path is not None
+            and getattr(ctx.original_route, "name", None) == api.LINK_PAGE_ROUTE
         ]
 
     served = create_app()

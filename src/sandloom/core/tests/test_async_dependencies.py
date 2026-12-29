@@ -20,8 +20,13 @@ from typing import Any
 
 from fastapi import params
 from fastapi.dependencies.models import Dependant
-from fastapi.dependencies.utils import get_dependant
-from fastapi.routing import APIRoute
+from fastapi.dependencies.utils import (
+    _is_async_gen_callable,
+    _is_coroutine_callable,
+    get_dependant,
+)
+
+from sandloom.core.route_markers import is_api_route, iter_routes
 
 FRAMEWORK_PREFIXES = ("sandloom.",)
 
@@ -32,13 +37,19 @@ def _name(call: Any) -> str:
     return f"{mod}.{qual}"
 
 
+def _is_async_dep(dep: Dependant, call: Any) -> bool:
+    if hasattr(dep, "is_coroutine_callable"):
+        return bool(dep.is_coroutine_callable or dep.is_async_gen_callable)
+    return bool(_is_coroutine_callable(call) or _is_async_gen_callable(call))
+
+
 def _sync_framework_calls(dep: Dependant, where: str, out: list[str]) -> None:
     for sub in dep.dependencies:
         call = sub.call
         if (
             call is not None
             and _name(call).startswith(FRAMEWORK_PREFIXES)
-            and not (sub.is_coroutine_callable or sub.is_async_gen_callable)
+            and not _is_async_dep(sub, call)
         ):
             out.append(f"{where}: {_name(call)}")
         _sync_framework_calls(sub, where, out)
@@ -102,7 +113,7 @@ def test_composition_root_routes_have_no_sync_framework_dependency() -> None:
 
     app = load_composition_app(None)
     offenders: list[str] = []
-    routes = [r for r in app.routes if isinstance(r, APIRoute)]
+    routes = [r for r in iter_routes(app.routes) if is_api_route(r)]
     assert routes, "the composition root mounted no API routes"
     for route in routes:
         _sync_framework_calls(route.dependant, route.path, offenders)

@@ -36,7 +36,12 @@ from sandloom.core.guard_order import (
     resolution_order,
 )
 from sandloom.core.idempotency.durable import guard_mode
-from sandloom.core.route_markers import MODULE_ATTR, route_module, stamp_routes
+from sandloom.core.route_markers import (
+    MODULE_ATTR,
+    iter_routes,
+    route_module,
+    stamp_routes,
+)
 from sandloom.core.route_policy import RoutePolicy, resolve_route_policy
 
 #: File name of a module's route snapshot (in its package directory).
@@ -139,8 +144,7 @@ def route_policy(route: Any, method: str | None = None) -> dict[str, Any]:
     return {k: v for k, v in policy.items() if v is not None}
 
 
-def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
-    """``[{method, path, auth, policy}]`` of the API routes, sorted."""
+def _route_entries_flat(routes: Iterable[Any]) -> list[dict[str, Any]]:
     entries = [
         {
             "method": method,
@@ -155,6 +159,11 @@ def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
         if method != "HEAD"
     ]
     return sorted(entries, key=lambda e: (e["path"], e["method"]))
+
+
+def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
+    """``[{method, path, auth, policy}]`` of the API routes, sorted."""
+    return _route_entries_flat(iter_routes(routes))
 
 
 def _describe(entry: Mapping[str, Any]) -> str:
@@ -175,7 +184,7 @@ def module_route_snapshots(
     up as a diff).
     """
     by_module: dict[str, list[Any]] = {}
-    for route in getattr(app, "routes", ()):
+    for route in iter_routes(getattr(app, "routes", ())):
         module = route_module(route)
         if module is not None:
             by_module.setdefault(module, []).append(route)
@@ -187,7 +196,7 @@ def module_route_snapshots(
         module: {
             "format": SNAPSHOT_FORMAT,
             "module": module,
-            "routes": route_entries(by_module.get(module, ())),
+            "routes": _route_entries_flat(by_module.get(module, ())),
         }
         for module in sorted(set(modules))
     }
@@ -199,7 +208,9 @@ def module_route_snapshots(
 
 def kernel_routes(app: Any) -> list[dict[str, Any]]:
     """The routes the kernel mounted (no module stamp)."""
-    return route_entries(r for r in getattr(app, "routes", ()) if not route_module(r))
+    return _route_entries_flat(
+        r for r in iter_routes(getattr(app, "routes", ())) if not route_module(r)
+    )
 
 
 #: Entry key of the INFORMATIONAL effects the module's own tests saw on a

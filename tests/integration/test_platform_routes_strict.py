@@ -15,10 +15,10 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from fastapi.routing import APIRoute
 
 from sandloom.core.auth import marks
 from sandloom.core.guard_order import authenticator_kind, resolution_order
+from sandloom.core.route_markers import is_api_route, iter_routes
 from sandloom.core.testing.auth import mint_test_token
 from sandloom.core.testing.fixtures import *  # noqa: F403
 
@@ -27,8 +27,8 @@ _PARAM = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
 
 def _authenticated_routes(app: Any) -> list[tuple[str, str]]:
     out = []
-    for route in app.routes:
-        if not isinstance(route, APIRoute):
+    for route in iter_routes(app.routes):
+        if not is_api_route(route):
             continue
         kinds = {authenticator_kind(c) for c in resolution_order(route.dependant)}
         if "user" not in kinds:  # service routes take a system credential
