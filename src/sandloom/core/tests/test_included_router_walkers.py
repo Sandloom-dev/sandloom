@@ -175,6 +175,49 @@ def test_route_snapshots_unwrap_included_router() -> None:
     assert [(r["method"], r["path"]) for r in kernel] == [("GET", "/internal/health")]
 
 
+def test_route_snapshots_mount_no_duplicate_or_leak() -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Mount
+
+    sub_app = FastAPI()
+    sub_mod = APIRouter()
+    sub_mod.get("/mod-in-mount", dependencies=[public(reason="probe")])(
+        _make_endpoint()
+    )
+    sub_kernel = APIRouter()
+    sub_kernel.get("/kern-in-mount", dependencies=[public(reason="probe")])(
+        _make_endpoint()
+    )
+    sub_app.include_router(sub_mod)
+    stamp_routes(sub_app.routes[-1:], "demo.mounted")
+    sub_app.include_router(sub_kernel)
+
+    # Unstamped Mount holding both a module-stamped and an unstamped APIRoute.
+    app = SimpleNamespace(routes=[Mount("/sub", app=sub_app)])
+
+    snaps = module_route_snapshots(app)
+    assert list(snaps) == ["demo.mounted"]
+    assert [(r["method"], r["path"]) for r in snaps["demo.mounted"]["routes"]] == [
+        ("GET", "/mod-in-mount")
+    ]
+
+    kernel = kernel_routes(app)
+    assert [(r["method"], r["path"]) for r in kernel] == [("GET", "/kern-in-mount")]
+
+    # Module-stamped Mount holding an unstamped APIRoute must not claim it.
+    stamped_mount = Mount("/other", app=sub_app)
+    stamp_routes([stamped_mount], "demo.owner")
+    app2 = SimpleNamespace(routes=[stamped_mount])
+    snaps2 = module_route_snapshots(app2)
+    assert snaps2["demo.owner"]["routes"] == []
+    assert [(r["method"], r["path"]) for r in snaps2["demo.mounted"]["routes"]] == [
+        ("GET", "/mod-in-mount")
+    ]
+    assert [(r["method"], r["path"]) for r in kernel_routes(app2)] == [
+        ("GET", "/kern-in-mount")
+    ]
+
+
 def test_cli_admin_page_path_unwraps_included_router() -> None:
     r_console = APIRouter()
     r_console.get("/admin")(_make_endpoint())

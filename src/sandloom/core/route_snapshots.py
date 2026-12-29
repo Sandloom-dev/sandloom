@@ -144,8 +144,7 @@ def route_policy(route: Any, method: str | None = None) -> dict[str, Any]:
     return {k: v for k, v in policy.items() if v is not None}
 
 
-def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
-    """``[{method, path, auth, policy}]`` of the API routes, sorted."""
+def _route_entries_flat(routes: Iterable[Any]) -> list[dict[str, Any]]:
     entries = [
         {
             "method": method,
@@ -153,13 +152,18 @@ def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
             "auth": route_auth(route),
             "policy": route_policy(route, method),
         }
-        for route in iter_routes(routes)
+        for route in routes
         if getattr(route, "dependant", None) is not None
         and getattr(route, "methods", None)
         for method in sorted(route.methods)
         if method != "HEAD"
     ]
     return sorted(entries, key=lambda e: (e["path"], e["method"]))
+
+
+def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
+    """``[{method, path, auth, policy}]`` of the API routes, sorted."""
+    return _route_entries_flat(iter_routes(routes))
 
 
 def _describe(entry: Mapping[str, Any]) -> str:
@@ -192,7 +196,7 @@ def module_route_snapshots(
         module: {
             "format": SNAPSHOT_FORMAT,
             "module": module,
-            "routes": route_entries(by_module.get(module, ())),
+            "routes": _route_entries_flat(by_module.get(module, ())),
         }
         for module in sorted(set(modules))
     }
@@ -204,7 +208,7 @@ def module_route_snapshots(
 
 def kernel_routes(app: Any) -> list[dict[str, Any]]:
     """The routes the kernel mounted (no module stamp)."""
-    return route_entries(
+    return _route_entries_flat(
         r for r in iter_routes(getattr(app, "routes", ())) if not route_module(r)
     )
 
