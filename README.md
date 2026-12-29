@@ -2,7 +2,7 @@
 
 **Python backend framework for AI-driven development.**
 
-[![PyPI alpha](https://img.shields.io/badge/PyPI-0.7.0a23-d7bd91)](https://pypi.org/project/sandloom/0.7.0a23/)
+[![PyPI beta](https://img.shields.io/badge/PyPI-0.7.0b1-d7bd91)](https://pypi.org/project/sandloom/0.7.0b1/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](docs/getting-started/installation.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 [![Known Vulnerabilities](https://snyk.io/test/github/Sandloom-dev/sandloom/badge.svg)](https://snyk.io/test/github/Sandloom-dev/sandloom)
@@ -25,7 +25,7 @@ services with the same modules. Add identity, organizations or billing as needed
 [Quickstart](#quickstart) · [See architecture checks](#see-architecture-checks-in-action) ·
 [Documentation](docs/index.md) · [Examples](examples/README.md)
 
-> **Alpha:** `0.7.0a23`. <!-- sandloom-release -->
+> **Beta:** `0.7.0b1`. <!-- sandloom-release -->
 > [Release notes](https://sandloom.dev/docs/changelog/) ·
 > [Compatibility and stability](docs/contributing/versioning.md).
 
@@ -59,12 +59,12 @@ Compose** for PostgreSQL and Redis, or [use servers you already run](docs/gettin
 To see what Sandloom checks without Docker or a database, try the
 [architecture check](#see-architecture-checks-in-action) first.
 
-Create a backend with one module from the alpha. This example uses
+Create a backend with one module from the beta. This example uses
 the framework without the optional identity, tenancy and billing packages:
 
 <!-- readme:quickstart:start -->
 ```bash
-uvx --from "sandloom==0.7.0a23" sandloom new myapp --no-batteries --module notes
+uvx --from "sandloom==0.7.0b1" sandloom new myapp --no-batteries --module notes
 cd myapp
 uv sync
 uv run sandloom generate
@@ -78,7 +78,7 @@ uv run sandloom dev run
 compose files of the stack. If it printed "Fix it and continue with:", run the
 commands it lists: `uv sync`, then `uv run sandloom add stack`.
 
-At a terminal, `uvx --from "sandloom==0.7.0a23" sandloom new` with no name asks
+At a terminal, `uvx --from "sandloom==0.7.0b1" sandloom new` with no name asks
 for the name, the modules and the coding agents, and can run the setup.
 Scripts and coding agents pass `--yes`.
 
@@ -267,7 +267,7 @@ configuration, credentials and operations. See the
 
 ## Project status
 
-Sandloom is in alpha. See [stability](docs/contributing/versioning.md) and the
+Sandloom is in beta. See [stability](docs/contributing/versioning.md) and the
 [changelog](CHANGELOG.md) for compatibility and changes. Events use
 **at-least-once delivery**; durable consumers deduplicate by envelope ID within
 the documented retention conditions. Review the
