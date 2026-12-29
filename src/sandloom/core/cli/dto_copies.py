@@ -300,6 +300,44 @@ def _split_body(body: str, indent: str, bracket: str) -> list[str]:
     return out
 
 
+def _top_level_eq(line: str) -> int:
+    """Index of ``" = "`` at bracket depth 0 outside strings, or ``-1``."""
+    depth = 0
+    quote: str | None = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote is not None:
+            quote = None if char == quote else quote
+            index += 2 if char == "\\" else 1
+            continue
+        if char in "\"'":
+            quote = char
+        elif char in _CLOSE:
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif depth == 0 and line[index : index + 3] == " = ":
+            return index
+        index += 1
+    return -1
+
+
+def _top_level_assign(line: str) -> tuple[str, str] | None:
+    """``(head, rhs)`` when ``line`` is a standalone assignment statement whose
+    RHS has no brackets or commas outside string literals; ``None`` otherwise
+    (never matches ``def``/``class``/decorator lines or keyword defaults)."""
+    if line.lstrip(" ").startswith(("def ", "async def ", "class ", "@")):
+        return None
+    eq_at = _top_level_eq(line)
+    if eq_at < 0:
+        return None
+    rhs = line[eq_at + 3 :]
+    if _scan(rhs) or rhs.rstrip().endswith(":"):
+        return None
+    return line[:eq_at], rhs
+
+
 def fit_lines(line: str) -> list[str]:
     """``line`` (one statement) wrapped the way ``ruff format`` wraps it at
     :data:`LINE`: split at the last bracket whose head fits (an earlier one
@@ -308,11 +346,12 @@ def fit_lines(line: str) -> list[str]:
     if len(line) <= LINE:
         return [line]
     indent = _indent(line)
-    # Match ruff format: when the RHS after " = " is a short bracket-free scalar
-    # (e.g. `kind: Literal[...] = "observation"`), parenthesise the RHS before
-    # splitting brackets on the LHS.
-    head_eq, sep, rhs = line.partition(" = ")
-    if sep and "(" not in rhs and "[" not in rhs and "{" not in rhs:
+    # Match ruff format: for a standalone assignment whose RHS is a short
+    # bracket-free scalar (e.g. `kind: Literal[...] = "observation"`),
+    # parenthesise the RHS before splitting brackets on the LHS.
+    assign = _top_level_assign(line)
+    if assign is not None:
+        head_eq, rhs = assign
         inner = f"{indent}    {rhs}"
         if len(inner) <= LINE and len(f"{head_eq} = (") <= LINE:
             return [f"{head_eq} = (", inner, f"{indent})"]

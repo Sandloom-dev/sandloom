@@ -3,9 +3,13 @@
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
+
 from sandloom.sdk.testing import as_user, published
 
 from ..events import ItemCreated
+
+pytestmark = pytest.mark.integration
 
 
 def _app_tenant(core: Any) -> UUID:

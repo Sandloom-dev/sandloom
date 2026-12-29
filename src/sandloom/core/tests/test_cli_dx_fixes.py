@@ -28,6 +28,22 @@ def test_fit_wraps_short_literal_default_rhs_like_ruff_format() -> None:
     )
 
 
+def test_fit_does_not_parenthesize_def_signature_or_kwarg_defaults() -> None:
+    sig = (
+        "    def __init__(self, a: str, b: str, c: str, d: str, "
+        'e: str = "features") -> None:'
+    )
+    out = fit(sig)
+    compile(f"class C:\n{out}\n        pass\n", "<stub>", "exec")
+    assert '"features") -> None:' in out
+
+    param = (
+        '        kind: Literal["blocker", "decision", "replan_trigger", '
+        '"insight", "observation"] = "observation",'
+    )
+    assert ' = (\n            "observation",' not in fit(param)
+
+
 def test_ensure_contract_imports_merges_missing_names_without_substring_check() -> None:
     single = "from sandloom.sdk import contract\n\nclass Existing:\n    pass\n"
     merged = _ensure_contract_imports(single, Path("contracts.py"))
