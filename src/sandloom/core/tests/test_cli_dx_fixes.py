@@ -10,7 +10,7 @@ from sandloom.core.cli.add.contract import (
     _check_contract_dto_target,
     _ensure_contract_imports,
 )
-from sandloom.core.cli.add.layout import GeneratorError
+from sandloom.core.cli.add.layout import GeneratorError, _import_requirement
 from sandloom.core.cli.add.module import _module_files
 from sandloom.core.cli.dto_copies import fit
 
@@ -74,3 +74,44 @@ def test_scaffolded_module_tests_are_marked_integration() -> None:
     files = _module_files("notes", with_settings=False)
     assert "pytestmark = pytest.mark.integration" in files["tests/test_notes.py"]
     assert "pytestmark = pytest.mark.integration" in files["tests/test_migrations.py"]
+
+
+def test_import_requirement_wraps_long_merged_import_like_ruff_format() -> None:
+    import ast
+
+    source = (
+        "from sandloom.sdk import define_module\n"
+        "from sandloom.sdk.module import ContractRequirement  "
+        "# sandloom: advanced contract\n"
+    )
+    out = _import_requirement(
+        source,
+        ast.parse(source),
+        "CapabilityRequirement",
+        "from sandloom.sdk.module import CapabilityRequirement  "
+        "# sandloom: advanced capability",
+    )
+    assert out == (
+        "from sandloom.sdk import define_module\n"
+        "from sandloom.sdk.module import (  # sandloom: advanced contract\n"
+        "    CapabilityRequirement,\n"
+        "    ContractRequirement,\n"
+        ")\n"
+    )
+    assert all(len(line) <= 88 for line in out.splitlines())
+
+
+def test_testing_plugin_registers_integration_marker() -> None:
+    from sandloom.core.testing.plugin import pytest_configure
+
+    class _Cfg:
+        def __init__(self) -> None:
+            self.markers: list[str] = []
+
+        def addinivalue_line(self, name: str, line: str) -> None:
+            if name == "markers":
+                self.markers.append(line)
+
+    cfg = _Cfg()
+    pytest_configure(cfg)  # type: ignore[arg-type]
+    assert any(m.startswith("integration:") for m in cfg.markers)
