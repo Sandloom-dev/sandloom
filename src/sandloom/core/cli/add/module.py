@@ -124,9 +124,13 @@ on PostgreSQL this compares the two (it skips on SQLite). A model change
 without its revision fails here: ``sandloom migrate new {name} "<message>"``.
 """
 
+import pytest
+
 from sandloom.sdk.testing import (  # sandloom: advanced migrations gate
     assert_migrations_match_models,
 )
+
+pytestmark = pytest.mark.integration
 
 
 def test_migrations_match_models() -> None:
@@ -449,9 +453,13 @@ async def list_{ents}(
 
 from typing import Any
 {uuid_import}
+import pytest
+
 from sandloom.sdk.testing import as_user, published
 
 from ..events import {created_event}
+
+pytestmark = pytest.mark.integration
 {tenant_helper}
 
 {create_test}

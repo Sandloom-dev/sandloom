@@ -17,13 +17,73 @@ from .layout import (
     _check_name,
     _define_module_site,
     _import_requirement,
-    _imports_present,
     _require_module,
     _stubs,
     _with_keyword,
     _write,
     camel,
 )
+
+
+def _ensure_contract_imports(source: str, path: Path) -> str:
+    """Ensure ``command`` and ``contract`` are imported from ``sandloom.sdk``.
+
+    Accepts any order, aliases-free single- or multi-line imports, or separate
+    lines; merges missing names into an existing ``from sandloom.sdk import``
+    line rather than failing on a rigid substring check.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise GeneratorError(f"{path} does not parse ({exc}); fix it first") from exc
+    present: set[str] = set()
+    target_node: ast.ImportFrom | None = None
+    after = 0
+    for node in tree.body:
+        if not isinstance(node, ast.Import | ast.ImportFrom):
+            continue
+        after = node.end_lineno or node.lineno
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "sandloom.sdk"
+        ):
+            present.update(a.name for a in node.names if a.asname is None)
+            if target_node is None and all(a.asname is None for a in node.names):
+                target_node = node
+    missing = [n for n in ("command", "contract") if n not in present]
+    if not missing:
+        return source
+    lines = source.split("\n")
+    if target_node is not None and target_node.end_lineno is not None:
+        names = sorted({*(a.name for a in target_node.names), *missing})
+        new_line = f"from sandloom.sdk import {', '.join(names)}"
+        if len(new_line) > _LINE:
+            inner = "".join(f"    {n},\n" for n in names)
+            new_line = f"from sandloom.sdk import (\n{inner})"
+        lines[target_node.lineno - 1 : target_node.end_lineno] = new_line.split("\n")
+        return "\n".join(lines)
+    lines[after:after] = [f"from sandloom.sdk import {', '.join(missing)}"]
+    return "\n".join(lines)
+
+
+def _check_contract_dto_target(directory: Path) -> Path:
+    """Validate schemas.py before mutating any file (prevents orphan DTOs)."""
+    path = directory / "schemas.py"
+    if (directory / "schemas").is_dir():
+        path = directory / "schemas" / "__init__.py"
+    needed = ["from pydantic import BaseModel"]
+    if path.exists():
+        source = path.read_text(encoding="utf-8")
+        try:
+            ast.parse(source)
+        except SyntaxError as exc:
+            raise GeneratorError(
+                f"{path} does not parse ({exc}); fix it first"
+            ) from exc
+        if not re.search(r"^from pydantic import [^\n]*\bBaseModel\b", source, re.M):
+            raise GeneratorError(f"{path} lacks {needed}: add the import, then re-run")
+    return path
 
 
 def add_contract(module: str, name: str, where: Layout) -> list[Path]:
@@ -37,6 +97,14 @@ def add_contract(module: str, name: str, where: Layout) -> list[Path]:
     contract = f"{module}.{name}.v1"
     cls = camel(name)
     dto = f"{cls}Status"
+    path = directory / "contracts.py"
+    # Validate BOTH target files BEFORE writing either so a failure never
+    # leaves an orphaned DTO class behind in schemas.py.
+    _check_contract_dto_target(directory)
+    updated_contracts: str | None = None
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        updated_contracts = _import_dto(_ensure_contract_imports(raw, path), dto)
     created = [_contract_dto(directory, contract, dto)]
     block = f'''@contract("{contract}")
 class {cls}:
@@ -50,19 +118,13 @@ class {cls}:
     async def record(self, amount: int, operation_key: str) -> int:
         return amount
 '''
-    path = directory / "contracts.py"
     needed = ["from sandloom.sdk import command, contract"]
-    missing = _imports_present(path, needed)
-    if missing:
-        raise GeneratorError(f"{path} lacks {missing}: add the import, then re-run")
     own = f"from .schemas import {dto}"
     header = (
         f'"""Contracts the {module} module provides."""\n\n{needed[0]}\n\n{own}\n\n\n'
     )
-    if path.exists():
-        path.write_text(
-            _import_dto(path.read_text(encoding="utf-8"), dto), encoding="utf-8"
-        )
+    if updated_contracts is not None:
+        path.write_text(updated_contracts, encoding="utf-8")
     created.append(_append(path, block, header=header))
     _contract_bootstrap(where, module, name, contract)
     return created

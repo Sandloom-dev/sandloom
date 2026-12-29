@@ -1975,6 +1975,7 @@
         "src/sandloom/core/tests/test_claims_trust.py",
         "src/sandloom/core/tests/test_claims_view.py",
         "src/sandloom/core/tests/test_cli_add_help.py",
+        "src/sandloom/core/tests/test_cli_dx_fixes.py",
         "src/sandloom/core/tests/test_cli_help_noise.py",
         "src/sandloom/core/tests/test_cli_checkbox.py",
         "src/sandloom/core/tests/test_cli_mark.py",
