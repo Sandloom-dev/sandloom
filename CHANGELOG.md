@@ -13,6 +13,18 @@ website renders this same changelog.
 
 ## [Unreleased]
 
+## [0.7.0a22] — 2026-12-29
+
+### Security
+
+- **Upgrade FastAPI `0.136.3 → 0.170.1` and adapt internal routing/runtime hooks** (PR #430, closes Snyk PR #408). Resolves the DoS vulnerability via quadratic CPU processing of query/header/form/file parameters affecting FastAPI `>=0.123.2,<0.163.2`. Adds required runtime dependency `opentelemetry-api>=1.44.0` (`1.46.2` locked). Adapted `iter_routes()`, `is_api_route()`, `stamp_routes()`, `route_module()`, `route_snapshots.py`, `guard_order.py`, `generation_input.py`, `app_factory/pages.py`, `cli/admin.py`, `cli/inspection/processes.py`, `testing/observed.py`, `facade/_tenant_witness.py`, `loader/manifest.py`, and `testing/deploy_profile.py` to unwrap FastAPI `>=0.163` `_IncludedRouter` wrappers so no module route bypasses startup checks or runtime wrapping. Adapted `IndexedDispatch` / `install_route_index()` to `APIRouter.app` and `_IncludedRouter`, updated `install_route_runtime()`, `install_durable_capture()`, and `_durable_guard()` for `_EffectiveRouteContext`, guarded slotted `Dependant` in `idempotency/automatic.py`, and synced `_runtime_app()` with FastAPI `0.170.1`'s `HEAD` `StreamingResponse` fallback. Widened `VERIFIED_FASTAPI_RANGE` to `((0, 170), (0, 171))`.
+- **Upgrade `starlette`, `gunicorn`, and `joserfc`** (PR #429, closes Snyk PRs #411, #347, #412). Updated `starlette` `1.6.0 → 1.11.2` (`<1.12`), `gunicorn` `26.2.0 → 27.0.1` (`>=27.0.1,<28`), and `joserfc` `1.7.7 → 1.8.0` across locks and benchmark requirements, and updated the precompressed admin console `Vary` check for `Accept-Encoding, Origin`.
+- **Retain temporary `pip-audit` ignore for `CVE-2026-137940`** (PR #413). `pillow` `13.0.0` remains the latest release on PyPI with no upstream patch available yet.
+
+### Changed
+
+- **Disable disposable test database/cache disk-sync waits (S3) and update `writing-tests` skill** (PR #428). Configured `fsync=off`, `full_page_writes=off`, `max_wal_size=2GB`, and `checkpoint_timeout=30min` (keeping server default `synchronous_commit=on`) on disposable test PostgreSQL in `deploy/compose/test.yml`, `.github/workflows/ci.yml`, and `.github/workflows/nightly-tests.yml` with read-back checks; disabled Redis persistence (`--save "" --appendonly no`) in `deploy/compose/test.yml` and `backend-tests-isolation`; set `PRAGMA synchronous = OFF` on disposable file-backed SQLite test engines in `sandloom.core.testing.database` with a read-back test (production SQLite driver unchanged); updated `.agents/skills/writing-tests/` and `.claude/skills/writing-tests/`.
+
 ## [0.7.0a21] — 2026-12-28
 
 ### Added
