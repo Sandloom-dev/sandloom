@@ -36,7 +36,12 @@ from sandloom.core.guard_order import (
     resolution_order,
 )
 from sandloom.core.idempotency.durable import guard_mode
-from sandloom.core.route_markers import MODULE_ATTR, route_module, stamp_routes
+from sandloom.core.route_markers import (
+    MODULE_ATTR,
+    iter_routes,
+    route_module,
+    stamp_routes,
+)
 from sandloom.core.route_policy import RoutePolicy, resolve_route_policy
 
 #: File name of a module's route snapshot (in its package directory).
@@ -148,7 +153,7 @@ def route_entries(routes: Iterable[Any]) -> list[dict[str, Any]]:
             "auth": route_auth(route),
             "policy": route_policy(route, method),
         }
-        for route in routes
+        for route in iter_routes(routes)
         if getattr(route, "dependant", None) is not None
         and getattr(route, "methods", None)
         for method in sorted(route.methods)
@@ -175,7 +180,7 @@ def module_route_snapshots(
     up as a diff).
     """
     by_module: dict[str, list[Any]] = {}
-    for route in getattr(app, "routes", ()):
+    for route in iter_routes(getattr(app, "routes", ())):
         module = route_module(route)
         if module is not None:
             by_module.setdefault(module, []).append(route)
@@ -199,7 +204,9 @@ def module_route_snapshots(
 
 def kernel_routes(app: Any) -> list[dict[str, Any]]:
     """The routes the kernel mounted (no module stamp)."""
-    return route_entries(r for r in getattr(app, "routes", ()) if not route_module(r))
+    return route_entries(
+        r for r in iter_routes(getattr(app, "routes", ())) if not route_module(r)
+    )
 
 
 #: Entry key of the INFORMATIONAL effects the module's own tests saw on a

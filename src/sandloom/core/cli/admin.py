@@ -84,6 +84,10 @@ def _route_module(route: Any) -> Any:
     return import_module("sandloom.core.route_markers").route_module(route)
 
 
+def _iter_routes(routes: Any) -> list[Any]:
+    return list(import_module("sandloom.core.route_markers").iter_routes(routes))
+
+
 def _contract_call_error() -> type[Exception]:
     err: type[Exception] = import_module(
         "sandloom.core.module_api._errors"
@@ -202,7 +206,7 @@ def _page_path(core: Any) -> str | None:
     routes of that name are refused before anything is done: which one a
     link would open is ambiguous.
     """
-    routes = list(getattr(getattr(core, "app", None), "routes", ()))
+    routes = _iter_routes(getattr(getattr(core, "app", None), "routes", ()))
     named = [r for r in routes if getattr(r, "name", None) == LINK_PAGE_ROUTE]
     if len(named) > 1:
         where = ", ".join(

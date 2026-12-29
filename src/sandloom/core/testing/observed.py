@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import sandloom.core.route_snapshots as _snapshots
-from sandloom.core.route_markers import route_module
+from sandloom.core.route_markers import iter_routes, route_module
 from sandloom.core.unit_of_work import risk as _risk
 
 #: The opt-in (a test-environment switch, read by the harness only).
@@ -47,7 +47,7 @@ def observe(app: Any) -> None:
     """Observe ``app``'s requests (idempotent per application)."""
     if id(app) not in _apps:
         _apps.add(id(app))
-        for route in getattr(app, "routes", ()):
+        for route in iter_routes(getattr(app, "routes", ())):
             module = route_module(route)
             if module is None:
                 continue
