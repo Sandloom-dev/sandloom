@@ -472,7 +472,8 @@ def _match_entry(
         if entry.is_exact_api_route and entry.path_regex is not None:
             if not is_http or not (path_match := entry.path_regex.match(route_path)):
                 return Match.NONE, {}, None
-            assert _match_api_route is not None  # noqa: S101 - guarded by _FASTAPI_HAS_OWN_APP
+            if _match_api_route is None:
+                raise RuntimeError("FastAPI _match_api_route missing on APIRouter.app")
             match, child_scope = _match_api_route(entry.route, scope, path_match)
             child_scope["route"] = entry.route
             return match, child_scope, None
@@ -483,15 +484,16 @@ def _match_entry(
     if entry.path_regex is not None:
         if not is_http or not (path_match := entry.path_regex.match(route_path)):
             return Match.NONE, {}, None
-        assert _match_api_route is not None  # noqa: S101 - guarded by _APIRouteCandidateType
+        if _match_api_route is None:
+            raise RuntimeError("FastAPI _match_api_route missing for APIRouteCandidate")
         route_context = inc._get_api_route_context(candidate)
         match, child_scope = _match_api_route(route_context, scope, path_match)
         child_scope["route"] = entry.route
         return match, child_scope, route_context
 
     if entry.is_api_route_context:
-        assert _get_fastapi_scope is not None  # noqa: S101 - FastAPI >=0.163
-        assert _restore_fastapi_scope_key is not None  # noqa: S101 - FastAPI >=0.163
+        if _get_fastapi_scope is None or _restore_fastapi_scope_key is None:
+            raise RuntimeError("FastAPI scope helpers missing for route context")
         fastapi_scope = _get_fastapi_scope(scope)
         previous_context = fastapi_scope.get(
             _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY, _FASTAPI_SCOPE_MISSING
@@ -516,7 +518,8 @@ def _emit_redirect_telemetry(
     redirect_scope: Scope,
     child_scope: Scope,
 ) -> None:
-    assert _route_selected is not None  # noqa: S101 - caller checks
+    if _route_selected is None:
+        raise RuntimeError("FastAPI _route_selected helper missing")
     if matched_context is not None or entry.included_router is not None:
         _route_selected(scope=scope, path=entry.path_format)
         return

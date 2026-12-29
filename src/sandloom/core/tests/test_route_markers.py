@@ -113,7 +113,7 @@ def _executed_markers(app: FastAPI) -> list[Any]:
             walk(sub)
 
     for route in route_markers.iter_routes(app.routes):
-        if isinstance(route, APIRoute):
+        if route_markers.is_api_route(route):
             walk(route.dependant)
     return out
 
@@ -431,8 +431,8 @@ def test_create_app_prunes_every_marker() -> None:
 
     top_level = [
         sub.call
-        for route in app.routes
-        if isinstance(route, APIRoute)
+        for route in route_markers.iter_routes(app.routes)
+        if route_markers.is_api_route(route)
         for sub in route.dependant.dependencies
         if is_marker(sub.call)
     ]

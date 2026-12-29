@@ -57,9 +57,9 @@ from fastapi.routing import APIRoute
 logger = logging.getLogger("sandloom.core.route_markers")
 
 #: FastAPI versions on which pruning is verified (``[low, high)``; the
-#: project pins ``fastapi>=0.136.3,<0.137``). Widen together with the pin,
+#: project pins ``fastapi>=0.170.1,<0.171``). Widen together with the pin,
 #: after the suite (``test_route_markers.py``) passes on the new version.
-VERIFIED_FASTAPI_RANGE: tuple[tuple[int, int], tuple[int, int]] = ((0, 136), (0, 137))
+VERIFIED_FASTAPI_RANGE: tuple[tuple[int, int], tuple[int, int]] = ((0, 170), (0, 171))
 
 #: Route ``__dict__`` key holding the markers pruned from that route.
 _PRUNED_ATTR = "_sandloom_pruned_markers"
