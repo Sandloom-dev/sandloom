@@ -308,6 +308,14 @@ def fit_lines(line: str) -> list[str]:
     if len(line) <= LINE:
         return [line]
     indent = _indent(line)
+    # Match ruff format: when the RHS after " = " is a short bracket-free scalar
+    # (e.g. `kind: Literal[...] = "observation"`), parenthesise the RHS before
+    # splitting brackets on the LHS.
+    head_eq, sep, rhs = line.partition(" = ")
+    if sep and "(" not in rhs and "[" not in rhs and "{" not in rhs:
+        inner = f"{indent}    {rhs}"
+        if len(inner) <= LINE and len(f"{head_eq} = (") <= LINE:
+            return [f"{head_eq} = (", inner, f"{indent})"]
     pairs = [(o, c) for o, c in _pairs(line) if line[o + 1 : c].strip()]
     if not pairs:
         return _parenthesized(line, indent)
