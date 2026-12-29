@@ -347,14 +347,23 @@ def _import_requirement(source: str, tree: ast.Module, name: str, line: str) -> 
     lines = source.split("\n")
     module = "sandloom.sdk.module"
     for node in imports:
-        if node.module == module and node.lineno == node.end_lineno:
+        if node.module == module:
             if any(a.asname for a in node.names):
                 break  # an aliased import: a separate line keeps it readable
             comment = lines[node.lineno - 1].partition("#")[2]
             names = sorted({*(a.name for a in node.names), name})
-            new = f"from {module} import {', '.join(names)}"
-            new += f"  #{comment}" if comment else ""
-            lines[node.lineno - 1] = new
+            tail = f"  #{comment}" if comment else ""
+            one = f"from {module} import {', '.join(names)}{tail}"
+            if len(one) <= _LINE:
+                replacement = [one]
+            else:
+                replacement = [
+                    f"from {module} import ({tail}",
+                    *(f"    {item}," for item in names),
+                    ")",
+                ]
+            end = node.end_lineno or node.lineno
+            lines[node.lineno - 1 : end] = replacement
             return "\n".join(lines)
     ours = [n for n in imports if (n.module or "").split(".")[0] == "sandloom"]
     after = [n for n in ours if (n.module or "") > module]
