@@ -542,6 +542,19 @@ def test_routes_added_to_included_router_after_install_rebuild_index() -> None:
         "route": "late-outer"
     }
 
+    # Replacing an included router's .routes list object must invalidate the index.
+    dispatch = indexed.router.middleware_stack
+    assert isinstance(dispatch, IndexedDispatch)
+    prev_index = dispatch.index
+    for inner in (linear_inner, indexed_inner):
+        inner.routes = list(inner.routes)
+    assert prev_index.is_current(indexed.router.routes) is False
+    assert dispatch.index is not prev_index
+    assert _same(pair, "GET", "/api/v1/outer/inner/late-inner/4").json() == {
+        "route": "late-inner",
+        "n": 4,
+    }
+
     # In-place mount append on an included router (does not bump _routes_version
     # in FastAPI 0.170.1): indexed dispatch must still match the linear scan.
     for inner in (linear_inner, indexed_inner):

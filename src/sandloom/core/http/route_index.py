@@ -122,7 +122,7 @@ _FASTAPI_INCLUDED_ROUTER_KEY: str = getattr(
 _FASTAPI_SCOPE_MISSING: Any = getattr(_fastapi_routing, "_SCOPE_MISSING", object())
 
 _Key = tuple[str, ...]
-_Snapshot = tuple[Sequence[BaseRoute], int, tuple[BaseRoute, ...]]
+_Snapshot = tuple[Any, Sequence[BaseRoute], int, tuple[BaseRoute, ...]]
 
 
 def _path_key(path: Any) -> _Key:
@@ -318,7 +318,9 @@ def _flatten_routes(
     router_id = id(orig_router)
     if router_id not in seen_routers:
         seen_routers.add(router_id)
-        snapshots.append((orig_routes, len(orig_routes), tuple(orig_routes)))
+        snapshots.append(
+            (orig_router, orig_routes, len(orig_routes), tuple(orig_routes))
+        )
     if router_id in active_routers:
         return
     active_routers.add(router_id)
@@ -414,9 +416,12 @@ class RouteIndex:
             or not all(map(operator.is_, routes, self._all))
         ):
             return False
-        for snap_routes, snap_size, snap_all in self._snapshots:
-            if len(snap_routes) != snap_size or not all(
-                map(operator.is_, snap_routes, snap_all)
+        for snap_router, snap_routes, snap_size, snap_all in self._snapshots:
+            cur_routes = snap_router.routes
+            if (
+                cur_routes is not snap_routes
+                or len(cur_routes) != snap_size
+                or not all(map(operator.is_, cur_routes, snap_all))
             ):
                 return False
         return True
