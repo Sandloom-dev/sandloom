@@ -140,6 +140,7 @@ _WORKER_SCRIPT = textwrap.dedent(
     from types import SimpleNamespace
 
     BASE = gc.get_freeze_count()  # 3.12+: static objects start out "frozen"
+    BASE_THRESHOLD = list(gc.get_threshold())
 
     from sandloom.core import gc_tuning
     from sandloom.core.cli import gunicorn_conf as g
@@ -192,6 +193,7 @@ _WORKER_SCRIPT = textwrap.dedent(
         "before_complete": events[0][1],
         "sent": sent,
         "threshold": gc.get_threshold(),
+        "base_threshold": BASE_THRESHOLD,
         "metrics": render_metrics().decode(),
     }))
     """
@@ -251,7 +253,7 @@ def test_worker_gc_tuning_can_be_switched_off() -> None:
     assert out.returncode == 0, out.stderr[-2000:]
     doc = json.loads(out.stdout.strip().splitlines()[-1])
     assert doc["sent"][0] == ["lifespan.startup.complete", doc["base"]]
-    assert doc["threshold"] == list(gc.get_threshold())
+    assert doc["threshold"] == doc["base_threshold"]
     assert 'sandloom_gc_pause_seconds_count{generation="2"}' not in doc["metrics"]
 
 

@@ -6,9 +6,9 @@ type: how-to
 
 # Upgrade an application
 
-Sandloom is an alpha. Pin and review the versions you deploy; do not infer
-compatibility from a passing installation alone. The current published alpha
-is `0.7.0a22`. See the [changelog](../changelog.md) and <!-- sandloom-release -->
+Sandloom is a beta. Pin and review the versions you deploy; do not infer
+compatibility from a passing installation alone. The current published beta
+is `0.7.0b1`. See the [changelog](../changelog.md) and <!-- sandloom-release -->
 [versioning policy](../contributing/versioning.md).
 
 1. Record the installed kernel and optional battery versions, the application
