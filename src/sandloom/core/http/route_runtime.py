@@ -23,15 +23,18 @@ middleware's: every response without its own ``Cache-Control`` gets it.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack
 from functools import partial
 from typing import Any, cast
 
+import fastapi.routing as _fastapi_routing
 from fastapi import Depends, Request, Response, params
 from fastapi.exceptions import FastAPIError
 from starlette._exception_handler import wrap_app_handling_exceptions
+from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 import sandloom.core.auth.bearer as _bearer
@@ -214,6 +217,18 @@ def _end(scope: _request.RequestScope, plan: _Plan) -> None:
     scope.lazy = None
 
 
+def _head_fallback_hooks() -> tuple[
+    Callable[[Scope], bool] | None, Callable[[Any], Any] | None
+]:
+    """FastAPI 0.170.1's HEAD-fallback helpers, or ``(None, None)`` on older
+    FastAPI releases (e.g. 0.136.3)."""
+    head_fallback = getattr(_fastapi_routing, "_is_head_fallback", None)
+    head_stream = getattr(_fastapi_routing, "_HeadStream", None)
+    if head_fallback is None or head_stream is None:
+        return None, None
+    return head_fallback, head_stream
+
+
 def _runtime_app(
     handler: Callable[[Request], Awaitable[Response]],
     policies: dict[str, RoutePolicy],
@@ -226,13 +241,15 @@ def _runtime_app(
     through each frame).
 
     The FastAPI part is ``fastapi.routing.request_response`` (the request
-    and function exit stacks, the "response not awaited" guard, the
+    and function exit stacks, the ``HEAD`` ``StreamingResponse`` fallback
+    when FastAPI provides it, the "response not awaited" guard, the
     exception handlers); the runtime part brackets ``handler(request)``.
     """
     plans = {method: _Plan(core, policy) for method, policy in policies.items()}
     fallback = next(iter(plans.values()))
     scope_set, scope_reset = _scope_var.set, _scope_var.reset
     admission_set, admission_reset = _admission_var.set, _admission_var.reset
+    head_fallback, head_stream = _head_fallback_hooks()
 
     async def app(asgi: Scope, receive: Receive, send: Send) -> None:
         request = Request(asgi, receive, send)
@@ -268,6 +285,14 @@ def _runtime_app(
                     admission_reset(admission_token)
                     scope_reset(scope_token)
                     _end(scope, plan)
+                if (
+                    head_fallback is not None
+                    and head_stream is not None
+                    and isinstance(response, StreamingResponse)
+                    and head_fallback(asgi)
+                ):
+                    response = copy.copy(response)
+                    response.body_iterator = head_stream(response.body_iterator)
                 await response(asgi, receive, send)
                 response_awaited = True
             if not response_awaited:
