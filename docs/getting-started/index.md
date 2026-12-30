@@ -10,8 +10,8 @@ footer_previous:
 # Quickstart
 
 !!! note "Current beta"
-    The current beta is `0.7.0b1`. All five packages are available on <!-- sandloom-release -->
-    [PyPI](https://pypi.org/project/sandloom/0.7.0b1/). The source is maintained in
+    The current beta is `0.7.0b2`. All five packages are available on <!-- sandloom-release -->
+    [PyPI](https://pypi.org/project/sandloom/0.7.0b2/). The source is maintained in
     [Sandloom-dev/sandloom](https://github.com/Sandloom-dev/sandloom).
 
 You need Python 3.11+ and [uv 0.13.4+](https://docs.astral.sh/uv/). The app

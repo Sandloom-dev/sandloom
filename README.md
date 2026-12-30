@@ -2,7 +2,7 @@
 
 **Python backend framework for AI-driven development.**
 
-[![PyPI beta](https://img.shields.io/badge/PyPI-0.7.0b1-d7bd91)](https://pypi.org/project/sandloom/0.7.0b1/)
+[![PyPI beta](https://img.shields.io/badge/PyPI-0.7.0b2-d7bd91)](https://pypi.org/project/sandloom/0.7.0b2/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](docs/getting-started/installation.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 [![Known Vulnerabilities](https://snyk.io/test/github/Sandloom-dev/sandloom/badge.svg)](https://snyk.io/test/github/Sandloom-dev/sandloom)
@@ -25,7 +25,7 @@ services with the same modules. Add identity, organizations or billing as needed
 [Quickstart](#quickstart) · [See architecture checks](#see-architecture-checks-in-action) ·
 [Documentation](docs/index.md) · [Examples](examples/README.md)
 
-> **Beta:** `0.7.0b1`. <!-- sandloom-release -->
+> **Beta:** `0.7.0b2`. <!-- sandloom-release -->
 > [Release notes](https://sandloom.dev/docs/changelog/) ·
 > [Compatibility and stability](docs/contributing/versioning.md).
 
