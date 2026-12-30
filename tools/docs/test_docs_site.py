@@ -340,7 +340,8 @@ class DocumentationSiteTests(unittest.TestCase):
         # package in the app and writes the stack's files itself, so the
         # quickstart has no `add stack` step; that command is the recovery
         # `new` prints when a step failed, and the README says so.
-        self.assertRegex(commands, r'uvx --from "sandloom==[^"]+" sandloom new')
+        self.assertRegex(commands, r"\buvx sandloom new\b")
+        self.assertNotIn("sandloom==", commands)
         self.assertNotIn("add stack", commands)
         self.assertIn("Fix it and continue with:", readme)
         self.assertIn("uv run sandloom add stack", readme)
