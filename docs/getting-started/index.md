@@ -19,12 +19,12 @@ also needs PostgreSQL and Redis: Docker runs them for you, or use the
 servers you already have (see "Without Docker" below). In an empty directory, generate an application from the published beta:
 
 ```bash
-uvx --from "sandloom[standard]==0.7.0b1" sandloom new myapp --with identity,tenancy,billing
+uvx --from "sandloom[standard]" sandloom new myapp --with identity,tenancy,billing
 ```
 
 This starter selects all three [standard modules](../modules/batteries/index.md). For a
 minimal backend, use
-`uvx --from "sandloom==0.7.0b1" sandloom new myapp --no-batteries --module notes`
+`uvx sandloom new myapp --no-batteries --module notes`
 instead. That command already creates `notes`, so its printed steps add a
 different module; the other steps are the same. The
 [README](https://github.com/Sandloom-dev/sandloom#quickstart) demonstrates that minimal path.
@@ -36,7 +36,7 @@ different module; the other steps are the same. The
     already have. Last, it offers to set the app up.
 
     ```bash
-    uvx --from "sandloom[standard]==0.7.0b1" sandloom new
+    uvx --from "sandloom[standard]" sandloom new
     ```
 
     A yes to the setup runs the steps below up to the migrations. With the

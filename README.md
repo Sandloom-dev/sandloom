@@ -64,7 +64,7 @@ the framework without the optional identity, tenancy and billing packages:
 
 <!-- readme:quickstart:start -->
 ```bash
-uvx --from "sandloom==0.7.0b1" sandloom new myapp --no-batteries --module notes
+uvx sandloom new myapp --no-batteries --module notes
 cd myapp
 uv sync
 uv run sandloom generate
@@ -78,7 +78,7 @@ uv run sandloom dev run
 compose files of the stack. If it printed "Fix it and continue with:", run the
 commands it lists: `uv sync`, then `uv run sandloom add stack`.
 
-At a terminal, `uvx --from "sandloom==0.7.0b1" sandloom new` with no name asks
+At a terminal, `uvx sandloom new` with no name asks
 for the name, the modules and the coding agents, and can run the setup.
 Scripts and coding agents pass `--yes`.
 

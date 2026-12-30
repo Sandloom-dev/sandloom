@@ -14,7 +14,7 @@ release it before or together with a `sandloom` version whose `standard` extra
 requires it.
 Versions are independent. A manual run can select one package or `all` for a
 coordinated release. A per-package tag selects only that package.
-The current coordinated alpha is `0.7.0b1` for all nine packages. <!-- sandloom-release -->
+The current coordinated beta is `0.7.0b1` for all nine packages. <!-- sandloom-release -->
 
 ## Authentication and approval
 
